@@ -746,11 +746,12 @@ describe('SenateVoteService', () => {
           error: {
             code: JsonRpcErrorCode.RateLimited,
             message: RATE_LIMITED_MESSAGE,
-            data: RATE_LIMITED_DATA,
+            data: { ...RATE_LIMITED_DATA, retryable: true },
           },
         });
         const content = contentText(result);
         expect(content).toContain(RATE_LIMITED_MESSAGE);
+        expect(content).toContain('(reason rate_limited · retryable · retry after `30`)');
         expect(content).toContain(RATE_LIMITED_DATA.recovery.hint);
         expect(content).not.toContain('static/data/out');
       });

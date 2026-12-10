@@ -4,9 +4,11 @@
  * working directory, so a developer's own `.env` never reaches the assertions.
  * @module tests/config/server-config.test
  */
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getServerConfig, resetServerConfig } from '@/config/server-config.js';
 
@@ -66,12 +68,30 @@ describe('server environment configuration', () => {
   });
 
   describe('./.env', () => {
+    // The framework reads .env once per process. Disable Bun's own autoload
+    // and start fresh for each case so the assertions exercise the config loader.
+    function readConfig(): unknown {
+      const configUrl = new URL('../../src/config/server-config.ts', import.meta.url).href;
+      const result = execFileSync(
+        'bun',
+        [
+          '--no-env-file',
+          '--tsconfig-override',
+          fileURLToPath(new URL('../../tsconfig.json', import.meta.url)),
+          '-e',
+          `import { getServerConfig } from ${JSON.stringify(configUrl)}; console.log(JSON.stringify(getServerConfig()));`,
+        ],
+        { cwd: workDir, encoding: 'utf8' },
+      );
+      return JSON.parse(result);
+    }
+
     it('applies a value present only in ./.env', () => {
       writeFileSync(
         join(workDir, '.env'),
         'CONGRESS_MIRROR_ENABLED=true\nCONGRESS_MIRROR_PATH=/srv/dotenv/bills.sqlite3\n',
       );
-      expect(getServerConfig()).toMatchObject({
+      expect(readConfig()).toMatchObject({
         mirrorEnabled: true,
         mirrorPath: '/srv/dotenv/bills.sqlite3',
       });
@@ -80,11 +100,11 @@ describe('server environment configuration', () => {
     it('never overrides a variable already set', () => {
       vi.stubEnv('CONGRESS_MIRROR_PATH', '/srv/env/bills.sqlite3');
       writeFileSync(join(workDir, '.env'), 'CONGRESS_MIRROR_PATH=/srv/dotenv/bills.sqlite3\n');
-      expect(getServerConfig().mirrorPath).toBe('/srv/env/bills.sqlite3');
+      expect(readConfig()).toMatchObject({ mirrorPath: '/srv/env/bills.sqlite3' });
     });
 
     it('reads the defaults when there is no ./.env', () => {
-      expect(getServerConfig()).toMatchObject({
+      expect(readConfig()).toMatchObject({
         mirrorEnabled: false,
         mirrorPath: '.mirror/bills.sqlite3',
       });
@@ -92,7 +112,7 @@ describe('server environment configuration', () => {
 
     it("leaves a ./.env it can't read to createApp(), parsing without it", () => {
       mkdirSync(join(workDir, '.env'));
-      expect(getServerConfig()).toMatchObject({
+      expect(readConfig()).toMatchObject({
         mirrorEnabled: false,
         mirrorPath: '.mirror/bills.sqlite3',
       });
