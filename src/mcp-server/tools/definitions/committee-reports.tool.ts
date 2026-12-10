@@ -10,16 +10,20 @@ import { formatCommitteeReports } from '@/mcp-server/tools/format-helpers.js';
 import {
   anyLetterCase,
   buildEffectiveQuery,
+  clampCharacterLimit,
+  clampPageLimit,
   congressErrorContracts,
   documentErrorContracts,
   documentFormatInput,
   documentWindowInput,
+  documentWindowQuery,
   identityErrorContracts,
   listEnrichment,
   listOrDetail,
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
+  pageLimitInput,
   validateDateTimeRange,
   validateIsoDateTime,
 } from '@/mcp-server/tools/tool-helpers.js';
@@ -83,7 +87,7 @@ function partTextEntries(text: unknown[], part: number): unknown[] {
 
 const committeeReportsOutput = listOrDetail(
   { report: 'record', text: 'records', content: 'record' },
-  "the committee report (citation, title, committees, associated bill) — the selected part's record for a multi-part report; for `text`, an alternative key 'text' carries an array of {type, url} format links for the selected part; for `content`, an alternative key 'content' carries {text, format, sourceUrl, documentTitle, totalCharacters, offset, truncated, nextOffset} — one exact character window of the selected part's text.",
+  "the committee report (citation, title, committees, associated bill) — the selected part's record for a multi-part report; for `text`, an alternative key 'text' carries an array of {type, url} format links for the selected part; for `content`, an alternative key 'content' carries {text, format, sourceUrl, documentTitle, totalCharacters, offset, truncated, nextOffset} — one exact character window of the selected part's text. A search adds found; a miss omits text and the window bounds.",
   {
     parts: z
       .array(z.number().int().positive().describe('A part number.'))
@@ -137,7 +141,7 @@ export const committeeReportsTool = tool('congressgov_committee_reports', {
       .describe(
         "For 'list': true returns only conference reports, false only the others; omit for both. Ignored by other operations.",
       ),
-    limit: z.number().int().min(1).max(250).default(20).describe('Results per page (1-250).'),
+    limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
     ...documentFormatInput,
     ...documentWindowInput,
@@ -148,6 +152,8 @@ export const committeeReportsTool = tool('congressgov_committee_reports', {
 
   async handler(input, ctx) {
     const api = getCongressApi();
+    if (input.operation !== 'content')
+      noticeIgnoredInputs(ctx, input.operation, { find: input.find });
     const fromDateTime = validateIsoDateTime(
       normalizeOptionalString(input.fromDateTime),
       'fromDateTime',
@@ -177,7 +183,7 @@ export const committeeReportsTool = tool('congressgov_committee_reports', {
           fromDateTime,
           toDateTime,
           conference: input.conference,
-          limit: input.limit,
+          limit: clampPageLimit(ctx, input.limit),
           offset: input.offset,
         },
         ctx,
@@ -288,7 +294,8 @@ export const committeeReportsTool = tool('congressgov_committee_reports', {
         {
           url,
           characterOffset: input.characterOffset,
-          characterLimit: input.characterLimit,
+          characterLimit: clampCharacterLimit(ctx, input.characterLimit),
+          find: input.find,
           reading: 'gpo',
         },
         ctx,
@@ -299,9 +306,7 @@ export const committeeReportsTool = tool('congressgov_committee_reports', {
         format: input.format,
         totalCharacters: document.totalCharacters,
       });
-      ctx.enrich.echo(
-        `${label}, ${input.format} characters ${document.offset}–${document.offset + document.text.length}`,
-      );
+      ctx.enrich.echo(documentWindowQuery(label, input.format, document));
       ctx.enrich.total(document.totalCharacters);
       return {
         content: {

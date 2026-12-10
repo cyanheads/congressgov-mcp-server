@@ -203,19 +203,19 @@ describe('lawNumberIdentifier / toLawNumber', () => {
   });
 
   it('normalizes every accepted form to the bare law number', () => {
-    expect(toLawNumber(90, 118)).toBe(90);
-    expect(toLawNumber('90', 118)).toBe(90);
-    expect(toLawNumber('0090', 118)).toBe(90);
-    expect(toLawNumber('118-90', 118)).toBe(90);
+    expect(toLawNumber(90, 118, 'pub')).toBe(90);
+    expect(toLawNumber('90', 118, 'pub')).toBe(90);
+    expect(toLawNumber('0090', 118, 'pub')).toBe(90);
+    expect(toLawNumber('118-90', 118, 'pub')).toBe(90);
   });
 
   it('rejects a citation whose congress contradicts the congress input', () => {
-    expect(() => toLawNumber('119-90', 118)).toThrow(/119/);
-    expect(() => toLawNumber('119-90', 118)).toThrow(/congress=118/);
+    expect(() => toLawNumber('119-90', 118, 'pub')).toThrow(/119/);
+    expect(() => toLawNumber('119-90', 118, 'pub')).toThrow(/congress=118/);
   });
 
   it('names both recovery paths when the congress contradicts the citation', () => {
-    expect(() => toLawNumber('119-90', 118)).toThrow(/lawNumber=90/);
+    expect(() => toLawNumber('119-90', 118, 'pub')).toThrow(/lawNumber=90/);
   });
 });
 

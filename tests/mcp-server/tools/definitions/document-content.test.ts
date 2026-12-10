@@ -13,7 +13,7 @@
  */
 
 import { JsonRpcErrorCode, type McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/services/congress-api/congress-api-service.js', () => ({
@@ -31,6 +31,7 @@ import { dailyRecordTool } from '@/mcp-server/tools/definitions/daily-record.too
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 import { getCongressDocuments } from '@/services/congress-documents/congress-documents-service.js';
 import type { DocumentContent } from '@/services/congress-documents/types.js';
+import { contentText } from '../../../helpers/budget-fixtures.js';
 
 const HTM = 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1enr.htm';
 const USLM = 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1enr_uslm.xml';
@@ -771,16 +772,38 @@ describe('content rendering boundaries', () => {
     expectFencedDocument(joinText(billLookupTool.format!(result)), DOC_TEXT);
   });
 
-  it('rejects a characterLimit above the declared ceiling at the schema', () => {
-    expect(() =>
-      billLookupTool.input.parse({
-        operation: 'content',
-        congress: 119,
-        billType: 'hr',
-        billNumber: 1,
-        characterLimit: 100_001,
-      }),
-    ).toThrow();
+  it('caps oversize character windows and resumes from the returned offset', async () => {
+    const source = `${'A'.repeat(100_000)}tail`;
+    mockDocuments.fetchDocument = fakeFetch(source);
+    mockApi.getBillSubResource.mockResolvedValue({
+      data: [{ type: 'Enrolled Bill', formats: BILL_FORMATS }],
+      pagination: { count: 1, nextOffset: null },
+    });
+    const input = {
+      operation: 'content',
+      congress: 119,
+      billType: 'hr',
+      billNumber: 1,
+      characterLimit: 110_000,
+    };
+    const first = await runToolContract(billLookupTool, input);
+    const notice = 'Requested characterLimit 110000; serving up to 100000 characters per window.';
+    expect(first.structuredContent).toMatchObject({
+      content: { text: source.slice(0, 100_000), offset: 0, nextOffset: 100_000, truncated: true },
+      notice,
+    });
+    expect(contentText(first)).toContain(notice);
+    expect(contentText(first)).toContain(source.slice(0, 100_000));
+    const tail = await runToolContract(billLookupTool, { ...input, characterOffset: 100_000 });
+    expect(tail.structuredContent).toMatchObject({
+      content: { text: 'tail', offset: 100_000, nextOffset: null, truncated: false },
+      notice,
+    });
+    expect(contentText(tail)).toContain('tail');
+    expect(contentText(tail)).toContain(notice);
+  });
+
+  it('rejects negative character offsets', () => {
     expect(() =>
       billLookupTool.input.parse({
         operation: 'content',

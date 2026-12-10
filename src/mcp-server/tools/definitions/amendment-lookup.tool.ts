@@ -12,9 +12,12 @@ import { textVersionIndexSchema, textVersionPage } from '@/mcp-server/tools/text
 import {
   anyLetterCase,
   buildEffectiveQuery,
+  clampCharacterLimit,
+  clampPageLimit,
   congressErrorContracts,
   documentErrorContracts,
   documentWindowInput,
+  documentWindowQuery,
   identityErrorContracts,
   listEnrichment,
   listOrDetail,
@@ -22,6 +25,7 @@ import {
   noticeIgnoredInputs,
   notifyIfNoMatches,
   numericIdentifier,
+  pageLimitInput,
   toIdentifierNumber,
   validateDateTimeRange,
   validateIsoDateTime,
@@ -83,7 +87,7 @@ export const amendmentLookupTool = tool('congressgov_amendment_lookup', {
       .describe(
         "Sort order for 'list' (sorts by update date). 'recent' (default) is newest first; 'oldest' is ascending. Ignored by other operations.",
       ),
-    limit: z.number().int().min(1).max(250).default(20).describe('Results per page (1-250).'),
+    limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
     textVersionIndex: z
       .number()
@@ -97,7 +101,7 @@ export const amendmentLookupTool = tool('congressgov_amendment_lookup', {
   }),
   output: listOrDetail(
     { amendment: 'record', content: 'record' },
-    "Amendment record (sponsors, purpose, description, amended bill or amendment, latest action, sub-resource counts) for `get`; absent for `list` and sub-resources. For `content`, an alternative key 'content' carries {text, format, sourceUrl, documentTitle, totalCharacters, offset, truncated, nextOffset} — one exact character window of the text version's HTML read as plain text.",
+    "Amendment record (sponsors, purpose, description, amended bill or amendment, latest action, sub-resource counts) for `get`; absent for `list` and sub-resources. For `content`, an alternative key 'content' carries {text, format, sourceUrl, documentTitle, totalCharacters, offset, truncated, nextOffset} — one exact character window of the text version's HTML read as plain text. A search adds found; a miss omits text and the window bounds.",
     {
       data: z
         .array(
@@ -120,6 +124,8 @@ export const amendmentLookupTool = tool('congressgov_amendment_lookup', {
 
   async handler(input, ctx) {
     const api = getCongressApi();
+    if (input.operation !== 'content')
+      noticeIgnoredInputs(ctx, input.operation, { find: input.find });
     const fromDateTime = validateIsoDateTime(
       normalizeOptionalString(input.fromDateTime),
       'fromDateTime',
@@ -142,7 +148,7 @@ export const amendmentLookupTool = tool('congressgov_amendment_lookup', {
           fromDateTime,
           toDateTime,
           sort: input.order === 'oldest' ? 'updateDate asc' : 'updateDate desc',
-          limit: input.limit,
+          limit: clampPageLimit(ctx, input.limit),
           offset: input.offset,
         },
         ctx,
@@ -242,7 +248,8 @@ export const amendmentLookupTool = tool('congressgov_amendment_lookup', {
         {
           url: html.url,
           characterOffset: input.characterOffset,
-          characterLimit: input.characterLimit,
+          characterLimit: clampCharacterLimit(ctx, input.characterLimit),
+          find: input.find,
           reading: 'gpo',
         },
         ctx,
@@ -253,7 +260,11 @@ export const amendmentLookupTool = tool('congressgov_amendment_lookup', {
         totalCharacters: document.totalCharacters,
       });
       ctx.enrich.echo(
-        `${versionType} text of ${label} (${ordinal(input.congress)} Congress), html characters ${document.offset}–${document.offset + document.text.length}`,
+        documentWindowQuery(
+          `${versionType} text of ${label} (${ordinal(input.congress)} Congress)`,
+          'html',
+          document,
+        ),
       );
       ctx.enrich.total(document.totalCharacters);
       return {
@@ -267,7 +278,12 @@ export const amendmentLookupTool = tool('congressgov_amendment_lookup', {
     }
 
     const result = await api.getAmendmentSubResource(
-      { ...identity, subResource: input.operation, limit: input.limit, offset: input.offset },
+      {
+        ...identity,
+        subResource: input.operation,
+        limit: clampPageLimit(ctx, input.limit),
+        offset: input.offset,
+      },
       ctx,
     );
     ctx.log.info('Amendment sub-resource retrieved', {

@@ -8,15 +8,20 @@ import { validationError } from '@cyanheads/mcp-ts-core/errors';
 
 import { formatDailyRecord } from '@/mcp-server/tools/format-helpers.js';
 import {
+  clampCharacterLimit,
+  clampPageLimit,
   congressErrorContracts,
   documentErrorContracts,
   documentFormatInput,
   documentWindowInput,
+  documentWindowQuery,
   identityErrorContracts,
   listEnrichment,
   listOrDetail,
+  noticeIgnoredInputs,
   notifyIfNoMatches,
   numericIdentifier,
+  pageLimitInput,
   toIdentifierNumber,
 } from '@/mcp-server/tools/tool-helpers.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
@@ -41,7 +46,7 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
     issueNumber: numericIdentifier(
       "Issue number within a volume. Required for 'articles' and 'content'. List rows carry this as a string (e.g. \"109\") — both forms are accepted.",
     ).optional(),
-    limit: z.number().int().min(1).max(250).default(20).describe('Results per page (1-250).'),
+    limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
     articleIndex: z
       .number()
@@ -56,13 +61,15 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
   }),
   output: listOrDetail(
     { content: 'record' },
-    '{text, format, sourceUrl, documentTitle, totalCharacters, offset, truncated, nextOffset} for `content` — one exact character window of an article; absent for `list`, `issues`, and `articles`, which carry `data` + `pagination`.',
+    '{text, format, sourceUrl, documentTitle, totalCharacters, offset, truncated, nextOffset} for `content` — one exact character window of an article; absent for `list`, `issues`, and `articles`, which carry `data` + `pagination`. A search adds found; a miss omits text and the window bounds.',
   ),
   enrichment: listEnrichment,
   format: formatDailyRecord,
 
   async handler(input, ctx) {
     const api = getCongressApi();
+    if (input.operation !== 'content')
+      noticeIgnoredInputs(ctx, input.operation, { find: input.find });
 
     if (input.operation === 'list') {
       if (input.volumeNumber !== undefined) {
@@ -72,7 +79,10 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
           { field: 'volumeNumber', operation: input.operation },
         );
       }
-      const result = await api.listDailyRecord({ limit: input.limit, offset: input.offset }, ctx);
+      const result = await api.listDailyRecord(
+        { limit: clampPageLimit(ctx, input.limit), offset: input.offset },
+        ctx,
+      );
       ctx.log.info('Daily record listed');
       ctx.enrich.echo('Congressional Record volumes');
       ctx.enrich.total(result.pagination.count);
@@ -94,7 +104,7 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
       const result = await api.getDailyIssues(
         {
           volumeNumber,
-          limit: input.limit,
+          limit: clampPageLimit(ctx, input.limit),
           offset: input.offset,
         },
         ctx,
@@ -151,7 +161,8 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
         {
           url,
           characterOffset: input.characterOffset,
-          characterLimit: input.characterLimit,
+          characterLimit: clampCharacterLimit(ctx, input.characterLimit),
+          find: input.find,
           reading: 'gpo',
         },
         ctx,
@@ -168,7 +179,11 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
         totalCharacters: document.totalCharacters,
       });
       ctx.enrich.echo(
-        `article ${input.articleIndex} of volume ${volumeNumber}, issue ${issueNumber}, ${input.format} characters ${document.offset}–${document.offset + document.text.length}`,
+        documentWindowQuery(
+          `article ${input.articleIndex} of volume ${volumeNumber}, issue ${issueNumber}`,
+          input.format,
+          document,
+        ),
       );
       ctx.enrich.total(document.totalCharacters);
       return {
@@ -185,7 +200,7 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
       {
         volumeNumber,
         issueNumber,
-        limit: input.limit,
+        limit: clampPageLimit(ctx, input.limit),
         offset: input.offset,
       },
       ctx,

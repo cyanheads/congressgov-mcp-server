@@ -22,8 +22,10 @@ vi.mock('@/config/server-config.js', () => ({
   }),
 }));
 
+import { amendmentLookupTool } from '@/mcp-server/tools/definitions/amendment-lookup.tool.js';
 import { billLookupTool } from '@/mcp-server/tools/definitions/bill-lookup.tool.js';
 import { committeeReportsTool } from '@/mcp-server/tools/definitions/committee-reports.tool.js';
+import { crsReportsTool } from '@/mcp-server/tools/definitions/crs-reports.tool.js';
 import { dailyRecordTool } from '@/mcp-server/tools/definitions/daily-record.tool.js';
 import { congressErrorContracts } from '@/mcp-server/tools/tool-helpers.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
@@ -219,6 +221,224 @@ describe('CongressDocumentsService', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  describe('document search', () => {
+    it('finds overlapping hits from streamed bytes and cache replay in original code units', async () => {
+      mockFetch.mockImplementation(async () =>
+        streamedResponse('<pre>İ𐐀Σςσ tail</pre>', 'text/html', 1),
+      );
+      const params = { url: URL_BILL, characterLimit: 2, reading: 'gpo' } as const;
+      const ctx = createMockContext();
+      const supplementary = await service.fetchDocument(
+        { ...params, characterOffset: 0, find: '𐐨σ' },
+        ctx,
+      );
+      expect(supplementary).toEqual({
+        found: true,
+        text: '𐐀',
+        offset: 1,
+        nextOffset: 3,
+        truncated: true,
+        totalCharacters: 11,
+      });
+      const first = await service.fetchDocument({ ...params, characterOffset: 3, find: 'σσ' }, ctx);
+      expect(first).toEqual({
+        found: true,
+        text: 'Σς',
+        offset: 3,
+        nextOffset: 5,
+        truncated: true,
+        totalCharacters: 11,
+      });
+      const overlap = await service.fetchDocument(
+        { ...params, characterOffset: 4, find: 'σσ' },
+        ctx,
+      );
+      expect(overlap).toEqual({
+        found: true,
+        text: 'ςσ',
+        offset: 4,
+        nextOffset: 6,
+        truncated: true,
+        totalCharacters: 11,
+      });
+      const miss = await service.fetchDocument({ ...params, characterOffset: 5, find: 'σσ' }, ctx);
+      expect(miss).toEqual({ found: false, totalCharacters: 11 });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports empty searches as misses and retains the nonempty offset bound', async () => {
+      mockFetch.mockResolvedValueOnce(htmlResponse('<pre> </pre>'));
+      mockFetch.mockResolvedValueOnce(htmlResponse('<pre>body</pre>'));
+      const params = { url: URL_BILL, characterLimit: 8, reading: 'gpo', find: 'body' } as const;
+      const ctx = createMockContext();
+      await expect(service.fetchDocument({ ...params, characterOffset: 0 }, ctx)).resolves.toEqual({
+        found: false,
+        totalCharacters: 0,
+      });
+      await expect(
+        service.fetchDocument({ ...params, characterOffset: 4 }, ctx),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'offset_past_end', offset: 4 },
+      });
+    });
+
+    const textFormats = [{ type: 'Formatted Text', url: URL_BILL }];
+    const page = { count: 1, nextOffset: null };
+    const cases = [
+      {
+        name: 'bill',
+        run: (find: string, characterOffset: number) =>
+          runToolContract(billLookupTool, {
+            operation: 'content',
+            congress: 119,
+            billType: 'hr',
+            billNumber: 1,
+            find,
+            characterOffset,
+            characterLimit: 5,
+          }),
+      },
+      {
+        name: 'amendment',
+        run: (find: string, characterOffset: number) =>
+          runToolContract(amendmentLookupTool, {
+            operation: 'content',
+            congress: 119,
+            amendmentType: 'samdt',
+            amendmentNumber: 2360,
+            find,
+            characterOffset,
+            characterLimit: 5,
+          }),
+      },
+      {
+        name: 'committee report',
+        run: (find: string, characterOffset: number) =>
+          runToolContract(committeeReportsTool, {
+            operation: 'content',
+            congress: 119,
+            reportType: 'hrpt',
+            reportNumber: 1,
+            find,
+            characterOffset,
+            characterLimit: 5,
+          }),
+      },
+      {
+        name: 'Daily Record',
+        run: (find: string, characterOffset: number) =>
+          runToolContract(dailyRecordTool, {
+            operation: 'content',
+            volumeNumber: 169,
+            issueNumber: 109,
+            find,
+            characterOffset,
+            characterLimit: 5,
+          }),
+      },
+      {
+        name: 'CRS report',
+        run: (find: string, characterOffset: number) =>
+          runToolContract(crsReportsTool, {
+            operation: 'content',
+            reportNumber: 'R46406',
+            find,
+            characterOffset,
+            characterLimit: 5,
+          }),
+      },
+    ];
+
+    it.each(cases)('returns $name hits, misses and recovery on both surfaces', async ({ run }) => {
+      const api = {
+        getBillSubResource: async () => ({ data: [{ formats: textFormats }], pagination: page }),
+        getAmendmentSubResource: async () => ({
+          data: [{ formats: [{ type: 'HTML', url: URL_BILL }] }],
+          pagination: page,
+        }),
+        getCommitteeReportText: async () => ({ text: [{ formats: textFormats }] }),
+        getDailyArticles: async () => ({ data: [{ text: textFormats }], pagination: page }),
+        getCrsReport: async () => ({ report: { formats: [{ format: 'HTML', url: URL_BILL }] } }),
+      };
+      vi.mocked(getCongressApi).mockReturnValue(api as never);
+      initCongressDocuments();
+      mockFetch.mockImplementation(async () =>
+        streamedResponse('<pre>body Sec. 12. continuation</pre>', 'text/html', 1),
+      );
+
+      const hit = await run(' sec. ', 0);
+      expect(hit.structuredContent).toMatchObject({
+        content: { found: true, text: 'Sec. ', offset: 5, nextOffset: 10, totalCharacters: 26 },
+      });
+      expect(hit.content[0]).toMatchObject({ text: expect.stringContaining('**Found:** true') });
+      expect(hit.content[0]).toMatchObject({ text: expect.stringContaining('\nSec. \n') });
+
+      const miss = await run('sec.', 6);
+      expect(miss.structuredContent).toMatchObject({
+        content: { found: false, totalCharacters: 26 },
+      });
+      expect(miss.structuredContent).not.toHaveProperty('content.text');
+      expect(miss.structuredContent).not.toHaveProperty('content.nextOffset');
+      expect(miss.content[0]).toMatchObject({ text: expect.stringContaining('_No match found._') });
+
+      const pastEnd = await run('sec.', 26);
+      expect(pastEnd.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'offset_past_end',
+            recovery: { hint: expect.stringContaining('Restart the walk') },
+          },
+        },
+      });
+      expect(pastEnd.content[0]).toMatchObject({
+        text: expect.stringContaining('Restart the walk'),
+      });
+    });
+
+    it('validates supplied find before a document lookup', async () => {
+      const result = await runToolContract(billLookupTool, {
+        operation: 'content',
+        congress: 119,
+        billType: 'hr',
+        billNumber: 1,
+        find: ' x ',
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('keeps the bill summary window and reports the ignored search on both surfaces', async () => {
+      const api = {
+        getBillSubResource: async () => ({
+          data: [{ versionCode: '00', text: 'Summary body' }],
+          pagination: page,
+        }),
+      };
+      vi.mocked(getCongressApi).mockReturnValue(api as never);
+      const result = await runToolContract(billLookupTool, {
+        operation: 'summaries',
+        congress: 119,
+        billType: 'hr',
+        billNumber: 1,
+        characterOffset: 2,
+        characterLimit: 5,
+        find: 'absent',
+      });
+      const notice = "'summaries' does not use find, so it was ignored.";
+      expect(result.structuredContent).toMatchObject({
+        data: [{ text: 'mmary', textNextOffset: 7 }],
+        notice: expect.stringContaining(notice),
+      });
+      expect(
+        result.content.some((block) => block.type === 'text' && block.text.includes(notice)),
+      ).toBe(true);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
   });
 
   describe('fetching', () => {
@@ -580,7 +800,7 @@ describe('CongressDocumentsService', () => {
       let offset: number | null = 0;
 
       while (offset !== null) {
-        const page = await service.fetchDocument(
+        const page: DocumentContent = await service.fetchDocument(
           { url: URL_BILL, characterOffset: offset, characterLimit: 11, reading: 'gpo' },
           createMockContext(),
         );

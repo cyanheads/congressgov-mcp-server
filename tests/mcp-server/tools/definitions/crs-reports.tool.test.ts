@@ -774,6 +774,31 @@ describe('crsReportsTool', () => {
       expect(report.relatedMaterialsNextOffset).toBe(250);
     });
 
+    it('caps an oversized page and keeps the ignored filter and continuation notices', async () => {
+      const rows = materials(251);
+      serveReport('R46406', rows);
+      const params = { fromDateTime: '2026-10-01T00:00:00Z', limit: 500 };
+      const first = await get(params);
+      expect(reportOf(first)).toMatchObject({
+        relatedMaterials: rows.slice(0, 250),
+        relatedMaterialsCount: 251,
+        relatedMaterialsNextOffset: 250,
+      });
+      const notice =
+        "'get' does not use fromDateTime, so it was ignored. Requested limit 500; serving up to 250 rows. Related materials 1–250 of 251 returned; pass offset 250 for the next page.";
+      expect(first.structuredContent).toMatchObject({ notice });
+      expect(contentText(first)).toContain(notice);
+      const next = await get({ ...params, offset: 250 });
+      expect(reportOf(next)).toMatchObject({
+        relatedMaterials: rows.slice(250),
+        relatedMaterialsCount: 251,
+        relatedMaterialsNextOffset: null,
+      });
+      expect(contentText(next)).toContain(
+        'Related materials 251–251 of 251 returned; this is the last page.',
+      );
+    });
+
     it('adds the paging fields when offset is past 0, even on a list that fits one page', async () => {
       const rows = materials(19);
       serveReport('R47900', rows);
@@ -841,13 +866,6 @@ describe('crsReportsTool', () => {
       expect(() =>
         crsReportsTool.output.parse({ report: { id: 'R46406', relatedMaterialsCount: -1 } }),
       ).toThrow();
-    });
-
-    it('rejects a limit above 250 at the schema', () => {
-      expect(
-        crsReportsTool.input.safeParse({ operation: 'get', reportNumber: 'R46406', limit: 251 })
-          .success,
-      ).toBe(false);
     });
 
     it("leaves 'list' paging the reports and 'content' reading the document", async () => {

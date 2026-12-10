@@ -48,6 +48,7 @@ const HOUSE_COMMITTEES = [
     name: 'Coast Guard and Maritime Transportation Subcommittee',
     systemCode: 'hspw07',
     chamber: 'house',
+    parent: { systemCode: 'hspw00' },
   },
   // Noise control: on a full-name bigram match this shares enough with "transportation"
   // to surface, but its best token ("population") stays below the fuzzy threshold — it
@@ -74,7 +75,7 @@ describe('committeeLookupTool', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(getCongressApi).mockReturnValue(mockApi as any);
+    vi.mocked(getCongressApi).mockReturnValue({ ...mockApi } as any);
   });
 
   it('lists committees', async () => {
@@ -169,11 +170,12 @@ describe('committeeLookupTool', () => {
         systemCode: 'sssb00',
         chamber: 'senate',
       },
-      // Subcommittee — excluded from parent-only filter (systemCode does not end '00')
+      // Subcommittee — excluded from parent-only filtering.
       {
         name: 'Coast Guard and Maritime Transportation Subcommittee',
         systemCode: 'hspw07',
         chamber: 'house',
+        parent: { systemCode: 'hspw00' },
       },
     ];
 
@@ -316,7 +318,7 @@ describe('committeeLookupTool', () => {
         committeeCode: 'transportation infrastructure',
       });
       const result = await committeeLookupTool.handler(input, ctx);
-      // hspw00 matches; hspw07 is excluded (not ending '00')
+      // hspw00 matches; hspw07 is excluded because it has a parent.
       expect(mockApi.getCommittee).toHaveBeenCalledWith('house', 'hspw00', ctx);
       expect(result.committee).toEqual({ name: 'Transportation and Infrastructure Committee' });
     });
@@ -825,6 +827,7 @@ describe('committeeLookupTool', () => {
         systemCode: `hs${index}00`,
       }));
       for (const data of [committees.toReversed(), committees]) {
+        vi.mocked(getCongressApi).mockReturnValue({ ...mockApi } as any);
         mockApi.listCommittees.mockResolvedValue({
           data,
           pagination: { count: 7, nextOffset: null },
@@ -874,7 +877,14 @@ describe('committeeLookupTool', () => {
 
     it('resolves a multi-token parent typo and excludes matching subcommittees', async () => {
       mockApi.listCommittees.mockResolvedValue({
-        data: [HOUSE_COMMITTEES[2], { name: 'Armed Services Subcommittee', systemCode: 'hsas01' }],
+        data: [
+          HOUSE_COMMITTEES[2],
+          {
+            name: 'Armed Services Subcommittee',
+            systemCode: 'hsas01',
+            parent: { systemCode: 'hsas00' },
+          },
+        ],
         pagination: { count: 2, nextOffset: null },
       });
       mockApi.getCommittee.mockResolvedValue({ committee: HOUSE_COMMITTEES[2] });
@@ -1344,6 +1354,18 @@ describe('committeeLookupTool', () => {
     const NAMED = {
       House: [
         { name: 'Judiciary Committee', systemCode: 'hsju00', chamber: 'House' },
+        { name: 'Indian Affairs Committee', systemCode: 'n80146651', chamber: 'House' },
+        {
+          name: 'Woman Suffrage Committee',
+          systemCode: 'n95033314',
+          chamber: 'House',
+        },
+        {
+          name: 'Select Subcommittee to Investigate the Remaining Questions',
+          systemCode: 'hlqj00',
+          chamber: 'House',
+          parent: { systemCode: 'hsju00' },
+        },
         { name: 'Ways and Means Committee', systemCode: 'hswm00', chamber: 'House' },
         /** A historical House committee whose code carries no chamber prefix. */
         {
@@ -1371,6 +1393,7 @@ describe('committeeLookupTool', () => {
         { name: 'Foreign Relations Committee', systemCode: 'ssfr00', chamber: 'Senate' },
         /** Historical Senate committees whose codes are not letters + a 2-digit suffix. */
         { name: 'Indian Affairs Committee', systemCode: 'n79043125', chamber: 'Senate' },
+        { name: 'Indian Affairs Committee', systemCode: 'slia00', chamber: 'Senate' },
         {
           name: 'Year 2000 Technology Problem (Special) Committee',
           systemCode: 'sp2k00',
@@ -1439,8 +1462,8 @@ describe('committeeLookupTool', () => {
       ...rosterHits('/v3/committee/joint'),
     };
 
-    const detail = (systemCode: string, name: string) => ({
-      committee: { systemCode, name, type: 'Standing' },
+    const detail = (systemCode: string, name: string, isCurrent?: boolean) => ({
+      committee: { systemCode, name, type: 'Standing', isCurrent },
     });
 
     /**
@@ -1462,7 +1485,9 @@ describe('committeeLookupTool', () => {
                 status: 404,
                 headers: { 'content-type': 'application/json' },
               })
-            : jsonResponse(body),
+            : body instanceof Response
+              ? body.clone()
+              : jsonResponse(body),
         );
       };
       return { fetch, hits };
@@ -1485,11 +1510,165 @@ describe('committeeLookupTool', () => {
       vi.unstubAllGlobals();
     });
 
-    it('without chamber, a name both chambers use returns both committees from the cross-chamber roster', async () => {
-      const { result, hits, text } = await call({ operation: 'get', committeeCode: 'judiciary' });
+    it('resolves a literal name that starts with another chamber name', async () => {
+      const { result, text } = await call(
+        { operation: 'get', committeeCode: 'Joint Atomic Energy', chamber: 'senate' },
+        { '/v3/committee/senate/jsat00': detail('jsat00', 'Joint Atomic Energy Committee', false) },
+      );
+      expect(result.structuredContent).toMatchObject({ committee: { systemCode: 'jsat00' } });
+      expect(text).toContain('Joint Atomic Energy Committee');
+    });
 
-      expect(hits).toEqual(CROSS_CHAMBER_HITS);
-      expect(Object.keys(hits)).toHaveLength(5);
+    it.each([
+      ['Woman Suffrage', 'house', 'n95033314', 'Woman Suffrage Committee'],
+      [' House: Judiciary ', undefined, 'hsju00', 'Judiciary Committee'],
+      ['Senate Judiciary', undefined, 'ssju00', 'Judiciary Committee'],
+      ['Joint Taxation', undefined, 'jstx00', 'Joint Committee on Taxation'],
+    ] as const)('resolves %s by name in chamber %s', async (committeeCode, chamber, code, name) => {
+      const detailChamber = code === 'ssju00' ? 'senate' : code === 'jstx00' ? 'joint' : 'house';
+      const { result, text } = await call(
+        { operation: 'get', committeeCode, chamber },
+        { [`/v3/committee/${detailChamber}/${code}`]: detail(code, name) },
+      );
+      expect(result.structuredContent).toMatchObject({ committee: { systemCode: code } });
+      expect(text).toContain(name);
+    });
+
+    it('excludes a subcommittee ending in 00 from name resolution', async () => {
+      const route = '/v3/committee/house/hlqj00';
+      const { result, hits, text } = await call(
+        { operation: 'get', committeeCode: 'Remaining Questions', chamber: 'house' },
+        { [route]: detail('hlqj00', 'Select Subcommittee', true) },
+      );
+      expect(result.structuredContent).toMatchObject({ data: [], pagination: { count: 0 } });
+      expect(text).toContain('No committee code or name matched');
+      expect(hits[route]).toBeUndefined();
+    });
+
+    it('returns candidates guidance without searching outside a conflicting explicit chamber', async () => {
+      const { result, hits, text } = await call({
+        operation: 'get',
+        committeeCode: 'house judiciary',
+        chamber: 'senate',
+      });
+      expect(result.structuredContent).toMatchObject({ data: [], pagination: { count: 0 } });
+      expect(text).toContain('Remove chamber to search every chamber');
+      expect(hits).toEqual(rosterHits('/v3/committee/senate'));
+    });
+
+    const INDIAN_CURRENT = '/v3/committee/senate/slia00';
+    const INDIAN_HISTORY_SENATE = '/v3/committee/senate/n79043125';
+    const INDIAN_HISTORY_HOUSE = '/v3/committee/house/n80146651';
+    const indian = (code: string, current?: boolean) =>
+      detail(code, 'Indian Affairs Committee', current);
+
+    it('prefers the sole verified current same-name match and reuses its detail', async () => {
+      const { result, text, hits } = await call(
+        { operation: 'get', committeeCode: 'indian affairs' },
+        {
+          [INDIAN_HISTORY_HOUSE]: indian('n80146651', false),
+          [INDIAN_HISTORY_SENATE]: indian('n79043125', false),
+          [INDIAN_CURRENT]: indian('slia00', true),
+        },
+      );
+      expect(result.structuredContent).toMatchObject({
+        committee: { systemCode: 'slia00', isCurrent: true },
+      });
+      expect(text).toContain('slia00');
+      expect(hits).toEqual({
+        ...CROSS_CHAMBER_HITS,
+        [INDIAN_HISTORY_HOUSE]: 1,
+        [INDIAN_HISTORY_SENATE]: 1,
+        [INDIAN_CURRENT]: 1,
+      });
+    });
+
+    it.each([
+      [false, false],
+      [true, true],
+      [true, undefined],
+    ])('keeps same-name candidates with current flags %s and %s', async (current, historical) => {
+      const { result, text } = await call(
+        { operation: 'get', committeeCode: 'indian affairs' },
+        {
+          [INDIAN_HISTORY_HOUSE]: indian('n80146651', false),
+          [INDIAN_HISTORY_SENATE]: indian('n79043125', historical),
+          [INDIAN_CURRENT]: indian('slia00', current),
+        },
+      );
+      expect(result.structuredContent).toMatchObject({ pagination: { count: 3 } });
+      for (const code of ['n80146651', 'n79043125', 'slia00']) expect(text).toContain(code);
+    });
+
+    it('reports unknown current status when Congress.gov cannot read a roster identity', async () => {
+      const { result, text, hits } = await call(
+        { operation: 'get', committeeCode: 'indian affairs' },
+        {
+          [INDIAN_CURRENT]: indian('slia00', true),
+          [INDIAN_HISTORY_SENATE]: indian('n79043125', false),
+        },
+      );
+      expect(result.structuredContent).toMatchObject({
+        pagination: { count: 3 },
+        notice: expect.stringContaining('Congress.gov did not confirm which committee is current.'),
+      });
+      expect(text).toContain('Congress.gov did not confirm which committee is current.');
+      expect(hits[INDIAN_HISTORY_HOUSE]).toBe(1);
+    });
+
+    it.each([403, 422, 504])(
+      'keeps both Judiciary candidates when a status read returns HTTP %s',
+      async (status) => {
+        useFakeClock();
+        try {
+          const house = '/v3/committee/house/hsju00';
+          const senate = '/v3/committee/senate/ssju00';
+          const pending = call(
+            { operation: 'get', committeeCode: 'Judiciary' },
+            {
+              [house]: detail('hsju00', 'Judiciary Committee', true),
+              [senate]: new Response('{}', {
+                status,
+                headers: { 'content-type': 'application/json' },
+              }),
+            },
+          );
+          await vi.advanceTimersByTimeAsync(CLIENT_TIMEOUT_MS);
+          const { result, hits, text } = await pending;
+          const notice = 'Congress.gov did not confirm which committee is current.';
+          expect(result.isError).not.toBe(true);
+          expect(result.structuredContent).toMatchObject({
+            data: [
+              expect.objectContaining({ systemCode: 'hsju00' }),
+              expect.objectContaining({ systemCode: 'ssju00' }),
+            ],
+            pagination: { count: 2, nextOffset: null },
+            notice: expect.stringContaining(notice),
+          });
+          for (const value of [notice, 'hsju00', 'ssju00']) expect(text).toContain(value);
+          expect(hits).toEqual({
+            ...CROSS_CHAMBER_HITS,
+            [house]: 1,
+            [senate]: status === 504 ? 3 : 1,
+          });
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it('without chamber, a name both chambers use returns both committees from the cross-chamber roster', async () => {
+      const house = '/v3/committee/house/hsju00';
+      const senate = '/v3/committee/senate/ssju00';
+      const { result, hits, text } = await call(
+        { operation: 'get', committeeCode: 'judiciary' },
+        {
+          [house]: detail('hsju00', 'Judiciary Committee', true),
+          [senate]: detail('ssju00', 'Judiciary Committee', true),
+        },
+      );
+
+      expect(hits).toEqual({ ...CROSS_CHAMBER_HITS, [house]: 1, [senate]: 1 });
       const notice =
         "'judiciary' matched 2 committees. Use the systemCode from one of these results, or narrow your name.";
       expect(result.structuredContent).toMatchObject({
@@ -1737,13 +1916,17 @@ describe('committeeLookupTool', () => {
     });
 
     it("several committees sharing a name within the chamber come back as that chamber's candidates", async () => {
-      const { result, hits, text } = await call({
-        operation: 'get',
-        committeeCode: 'economic',
-        chamber: 'joint',
-      });
+      const jsec = '/v3/committee/joint/jsec00';
+      const jjec = '/v3/committee/joint/jjec00';
+      const { result, hits, text } = await call(
+        { operation: 'get', committeeCode: 'economic', chamber: 'joint' },
+        {
+          [jsec]: detail('jsec00', 'Joint Economic Committee', true),
+          [jjec]: detail('jjec00', 'Joint Economic Committee', true),
+        },
+      );
 
-      expect(hits).toEqual(rosterHits('/v3/committee/joint'));
+      expect(hits).toEqual({ ...rosterHits('/v3/committee/joint'), [jsec]: 1, [jjec]: 1 });
       const notice =
         "'economic' matched 2 committees in the joint chamber. Use the systemCode from one of these results, or narrow your name.";
       expect(result.structuredContent).toMatchObject({

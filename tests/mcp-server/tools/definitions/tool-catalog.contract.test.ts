@@ -16,6 +16,7 @@ import { committeeReportsTool } from '@/mcp-server/tools/definitions/committee-r
 import { crsReportsTool } from '@/mcp-server/tools/definitions/crs-reports.tool.js';
 import { dailyRecordTool } from '@/mcp-server/tools/definitions/daily-record.tool.js';
 import { enactedLawsTool } from '@/mcp-server/tools/definitions/enacted-laws.tool.js';
+import { hearingsTool } from '@/mcp-server/tools/definitions/hearings.tool.js';
 import { memberLookupTool } from '@/mcp-server/tools/definitions/member-lookup.tool.js';
 import { rollVotesTool } from '@/mcp-server/tools/definitions/roll-votes.tool.js';
 import { senateNominationsTool } from '@/mcp-server/tools/definitions/senate-nominations.tool.js';
@@ -24,6 +25,7 @@ const LIST_OR_DETAIL_TOOLS = [
   billLookupTool,
   amendmentLookupTool,
   enactedLawsTool,
+  hearingsTool,
   memberLookupTool,
   committeeLookupTool,
   rollVotesTool,
@@ -37,6 +39,7 @@ const EXPECTED_TITLES = {
   congressgov_bill_lookup: 'Congress.gov Bill Lookup',
   congressgov_amendment_lookup: 'Congress.gov Amendment Lookup',
   congressgov_enacted_laws: 'Congress.gov Enacted Laws',
+  congressgov_hearings: 'Congress.gov Printed Hearings',
   congressgov_member_lookup: 'Congress.gov Member Lookup',
   congressgov_committee_lookup: 'Congress.gov Committee Lookup',
   congressgov_roll_votes: 'Congress.gov Roll Votes',
@@ -52,6 +55,7 @@ const EXPECTED_DETAIL_ROOTS = {
   congressgov_bill_lookup: ['bill', 'content'],
   congressgov_amendment_lookup: ['amendment', 'content'],
   congressgov_enacted_laws: ['law'],
+  congressgov_hearings: ['hearing', 'content'],
   congressgov_member_lookup: ['member'],
   congressgov_committee_lookup: ['committee'],
   congressgov_roll_votes: ['vote'],
@@ -63,6 +67,8 @@ const EXPECTED_DETAIL_ROOTS = {
 
 type JsonSchema = {
   type?: string;
+  anyOf?: JsonSchema[];
+  pattern?: string;
   properties?: Record<string, JsonSchema>;
   required?: string[];
   items?: JsonSchema;
@@ -259,9 +265,25 @@ describe('tool catalog contract', () => {
     expect(properties.characterLimit).toMatchObject({
       default: 25_000,
       minimum: 1,
-      maximum: 100_000,
+      maximum: Number.MAX_SAFE_INTEGER,
     });
     expect(properties.characterLimit?.description).toContain("'summaries'");
+    expect(properties.characterLimit?.description).toContain('100000');
+  });
+
+  it('advertises a law citation pattern a client can apply without flags', () => {
+    const tool = tools.find(({ name }) => name === enactedLawsTool.name);
+    const lawNumber = tool?.inputSchema?.properties?.lawNumber;
+    expect(lawNumber?.description).toContain('Public Law 118-90');
+    const pattern = lawNumber?.anyOf?.find(({ type }) => type === 'string')?.pattern;
+    expect(pattern).toBeDefined();
+    const citation = new RegExp(pattern ?? '');
+    for (const value of ['118-090', 'pUb. L. nO. 119-1', 'pVT. l. 119-1', 'PL119-1']) {
+      expect(citation.test(value), value).toBe(true);
+    }
+    for (const value of ['Law 119-1', 'Private Law', 'P.L. 1']) {
+      expect(citation.test(value), value).toBe(false);
+    }
   });
 
   it('advertises committee report parts: an optional part input and an optional parts output', () => {
@@ -284,7 +306,7 @@ describe('tool catalog contract', () => {
     expect(properties.characterLimit).toMatchObject({
       default: 25_000,
       minimum: 1,
-      maximum: 100_000,
+      maximum: Number.MAX_SAFE_INTEGER,
     });
     expect(properties).not.toHaveProperty('format');
     expect(properties.reportNumber).not.toHaveProperty('maxLength');

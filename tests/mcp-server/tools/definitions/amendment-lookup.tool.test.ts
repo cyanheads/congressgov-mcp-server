@@ -1402,14 +1402,16 @@ describe("congressgov_amendment_lookup — 'content'", () => {
     });
   });
 
-  it('rejects a window above the ceiling at the schema', () => {
+  it('lets the handler cap oversized windows and preserves lower bounds and defaults', () => {
     const base = {
       operation: 'content',
       congress: 117,
       amendmentType: 'samdt',
       amendmentNumber: 2137,
     };
-    expect(() => amendmentLookupTool.input.parse({ ...base, characterLimit: 100_001 })).toThrow();
+    expect(amendmentLookupTool.input.parse({ ...base, characterLimit: 100_001 })).toMatchObject({
+      characterLimit: 100_001,
+    });
     expect(() => amendmentLookupTool.input.parse({ ...base, characterLimit: 0 })).toThrow();
     expect(() => amendmentLookupTool.input.parse({ ...base, textVersionIndex: -1 })).toThrow();
     expect(amendmentLookupTool.input.parse(base)).toMatchObject({

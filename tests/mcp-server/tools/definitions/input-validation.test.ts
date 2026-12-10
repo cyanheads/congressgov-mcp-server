@@ -85,10 +85,10 @@ describe('billLookupTool — Zod schema validation', () => {
     ).toThrow();
   });
 
-  it('rejects limit above 250', () => {
-    expect(() =>
+  it('accepts limit above 250 for the handler to cap', () => {
+    expect(
       billLookupTool.input.parse({ operation: 'list', congress: 118, limit: 251 }),
-    ).toThrow();
+    ).toMatchObject({ limit: 251 });
   });
 
   it('rejects limit of 0', () => {
@@ -129,11 +129,13 @@ describe('billLookupTool — Zod schema validation', () => {
     ).toThrow();
   });
 
-  it('keeps the character-window bounds after the summaries-aware descriptions', () => {
+  it('keeps the character-window lower bounds and accepts requests above the serving cap', () => {
     const base = { operation: 'summaries', congress: 118 };
     expect(() => billLookupTool.input.parse({ ...base, characterOffset: -1 })).toThrow();
     expect(() => billLookupTool.input.parse({ ...base, characterLimit: 0 })).toThrow();
-    expect(() => billLookupTool.input.parse({ ...base, characterLimit: 100_001 })).toThrow();
+    expect(billLookupTool.input.parse({ ...base, characterLimit: 100_001 }).characterLimit).toBe(
+      100_001,
+    );
     expect(billLookupTool.input.parse({ ...base, characterLimit: 100_000 }).characterLimit).toBe(
       100_000,
     );
@@ -474,7 +476,7 @@ describe('crsReportsTool — content window validation', () => {
   it.each([
     { characterOffset: -1 },
     { characterLimit: 0 },
-    { characterLimit: 100_001 },
+    { characterLimit: 1.5 },
     { characterOffset: 1.5 },
   ])('rejects %j at parse time', (window) => {
     expect(

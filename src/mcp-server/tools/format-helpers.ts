@@ -1992,14 +1992,18 @@ function renderDocumentContent(content: Record<string, unknown>): string {
     text.length > 0
       ? `**Characters ${(offset + 1).toLocaleString('en-US')}–${(offset + text.length).toLocaleString('en-US')} of ${total.toLocaleString('en-US')}**`
       : `**0 characters**`;
+  const format = f('Format', s(content, 'format'));
   lines.push(
-    join([
-      f('Format', s(content, 'format')),
-      range,
-      `**Truncated:** ${truncated}`,
-      `offset: ${offset}`,
-      nextOffset != null ? `next offset: ${nextOffset}` : '_end of document_',
-    ]),
+    content.found === false
+      ? join([format, '**Found:** false', `**Total characters:** ${total.toLocaleString('en-US')}`])
+      : join([
+          format,
+          content.found === true ? '**Found:** true' : '',
+          range,
+          `**Truncated:** ${truncated}`,
+          `offset: ${offset}`,
+          nextOffset != null ? `next offset: ${nextOffset}` : '_end of document_',
+        ]),
   );
 
   const sourceUrl = s(content, 'sourceUrl');
@@ -2008,7 +2012,9 @@ function renderDocumentContent(content: Record<string, unknown>): string {
   const rest = renderDetailRest(content, DOCUMENT_CONTENT_KEYS);
   if (rest) lines.push('', rest);
 
-  if (text) {
+  if (content.found === false) {
+    lines.push('', '_No match found._');
+  } else if (text) {
     let longestBacktickRun = 0;
     for (const match of text.matchAll(/`+/g)) {
       longestBacktickRun = Math.max(longestBacktickRun, match[0].length);
@@ -2023,6 +2029,7 @@ function renderDocumentContent(content: Record<string, unknown>): string {
 
 const DOCUMENT_CONTENT_KEYS = new Set([
   'documentTitle',
+  'found',
   'format',
   'sourceUrl',
   'text',
@@ -2396,6 +2403,16 @@ export function formatDailyRecord(result: Record<string, unknown>): TextBlock[] 
   const content = documentContentOf(result);
   if (content) return tb(renderDocumentContent(content));
   return tb(renderDetail(result));
+}
+
+/** Preserve the hearing's variable nested metadata and the verbatim GPO transcript window. */
+export function formatHearings(result: Record<string, unknown>): TextBlock[] {
+  const content = documentContentOf(result);
+  if (!content) return tb(JSON.stringify(result, null, 2));
+  const { content: _window, ...metadata } = result;
+  const sections = [renderDocumentContent(content)];
+  if (Object.keys(metadata).length) sections.push(JSON.stringify(metadata, null, 2));
+  return tb(sections.join('\n\n'));
 }
 
 /** Enacted public and private laws. Upstream /law mirrors /bill, so reuse bill formatters. */

@@ -19,6 +19,7 @@ import {
   addNotice,
   anyLetterCase,
   buildEffectiveQuery,
+  clampPageLimit,
   congressErrorContracts,
   identityErrorContracts,
   listEnrichment,
@@ -26,6 +27,7 @@ import {
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
+  pageLimitInput,
 } from '@/mcp-server/tools/tool-helpers.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 import { SENATE_VOTE_COVERAGE } from '@/services/senate-lis/parse.js';
@@ -183,7 +185,7 @@ export const rollVotesTool = tool('congressgov_roll_votes', {
       .describe(
         "Sort order for 'list', by roll call number in both chambers — the order votes were taken within a session. 'recent' (default) returns the session's latest vote first; 'oldest' starts at roll call 1. Ignored by 'get' and 'members'.",
       ),
-    limit: z.number().int().min(1).max(250).default(20).describe('Results per page (1-250).'),
+    limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
   }),
   output: rollVotesOutput,
@@ -218,7 +220,8 @@ export const rollVotesTool = tool('congressgov_roll_votes', {
     }
 
     if (input.operation === 'list') {
-      const result = await listHouseVotesInRollOrder(input, ctx);
+      const limit = clampPageLimit(ctx, input.limit);
+      const result = await listHouseVotesInRollOrder({ ...input, limit }, ctx);
       ctx.enrich.echo(
         buildEffectiveQuery('roll call votes', {
           congress: input.congress,
@@ -255,17 +258,15 @@ export const rollVotesTool = tool('congressgov_roll_votes', {
     }
 
     if (input.operation === 'members') {
+      const limit = clampPageLimit(ctx, input.limit);
       const membersResult = memberFilter
         ? applyMemberFilter(
             await api.getVoteMembers({ ...voteParams, ...WHOLE_ROSTER }, ctx),
             memberFilter,
             ROSTER_FIELDS.house,
-            input,
+            { limit, offset: input.offset },
           )
-        : await api.getVoteMembers(
-            { ...voteParams, limit: input.limit, offset: input.offset },
-            ctx,
-          );
+        : await api.getVoteMembers({ ...voteParams, limit, offset: input.offset }, ctx);
       ctx.log.info('Vote retrieved', { ...voteParams, operation: input.operation });
       ctx.enrich.echo(
         buildEffectiveQuery(
@@ -333,7 +334,7 @@ async function handleSenateVotes(
           congress: input.congress,
           session: input.session,
           order: input.order,
-          limit: input.limit,
+          limit: clampPageLimit(ctx, input.limit),
           offset: input.offset,
         },
         ctx,
@@ -369,19 +370,17 @@ async function handleSenateVotes(
   };
 
   if (input.operation === 'members') {
+    const limit = clampPageLimit(ctx, input.limit);
     const result = memberFilter
       ? applyMemberFilter(
           discloseSource(ctx, await senate.getVoteMembers({ ...voteParams, ...WHOLE_ROSTER }, ctx)),
           memberFilter,
           ROSTER_FIELDS.senate,
-          input,
+          { limit, offset: input.offset },
         )
       : discloseSource(
           ctx,
-          await senate.getVoteMembers(
-            { ...voteParams, limit: input.limit, offset: input.offset },
-            ctx,
-          ),
+          await senate.getVoteMembers({ ...voteParams, limit, offset: input.offset }, ctx),
         );
     ctx.log.info('Senate vote retrieved', { ...voteParams, operation: input.operation });
     ctx.enrich.echo(

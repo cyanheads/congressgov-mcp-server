@@ -9,12 +9,14 @@ import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { formatMembers } from '@/mcp-server/tools/format-helpers.js';
 import {
   buildEffectiveQuery,
+  clampPageLimit,
   congressErrorContracts,
   identityErrorContracts,
   listEnrichment,
   listOrDetail,
   noticeIgnoredInputs,
   notifyIfNoMatches,
+  pageLimitInput,
 } from '@/mcp-server/tools/tool-helpers.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 
@@ -61,7 +63,7 @@ export const memberLookupTool = tool('congressgov_member_lookup', {
       .describe(
         "Filter to currently serving members, for 'list' only. Omit to include both current and former members.",
       ),
-    limit: z.number().int().min(1).max(250).default(20).describe('Results per page (1-250).'),
+    limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
   }),
   output: listOrDetail(
@@ -94,7 +96,7 @@ export const memberLookupTool = tool('congressgov_member_lookup', {
           stateCode: input.stateCode,
           district: input.district,
           currentMember: input.currentMember,
-          limit: input.limit,
+          limit: clampPageLimit(ctx, input.limit),
           offset: input.offset,
         },
         ctx,
@@ -152,7 +154,7 @@ export const memberLookupTool = tool('congressgov_member_lookup', {
       {
         bioguideId: input.bioguideId,
         type,
-        limit: input.limit,
+        limit: clampPageLimit(ctx, input.limit),
         offset: input.offset,
       },
       ctx,

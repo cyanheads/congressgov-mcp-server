@@ -152,6 +152,21 @@ export interface GetVoteParams {
   voteNumber: number;
 }
 
+// --- Printed hearings ---
+
+export const HEARING_CHAMBERS = ['house', 'senate', 'nochamber'] as const;
+
+export interface ListHearingsParams extends PaginationParams {
+  chamber?: (typeof HEARING_CHAMBERS)[number] | undefined;
+  congress: number;
+}
+
+export interface GetHearingParams {
+  chamber: (typeof HEARING_CHAMBERS)[number];
+  congress: number;
+  jacketNumber: number;
+}
+
 // --- Nominations ---
 
 export type NominationSubResource = 'actions' | 'committees' | 'hearings';

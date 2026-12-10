@@ -10,15 +10,19 @@ import { formatCrsReports } from '@/mcp-server/tools/format-helpers.js';
 import {
   addNotice,
   buildEffectiveQuery,
+  clampCharacterLimit,
+  clampPageLimit,
   congressErrorContracts,
   documentErrorContracts,
   documentWindowInput,
+  documentWindowQuery,
   identityErrorContracts,
   listEnrichment,
   listOrDetail,
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
+  pageLimitInput,
   validateDateTimeRange,
   validateIsoDateTime,
 } from '@/mcp-server/tools/tool-helpers.js';
@@ -51,10 +55,12 @@ function toReportId(value: string | undefined): string | undefined {
 function pageRelatedMaterials(
   ctx: Context,
   report: Record<string, unknown>,
-  { offset, limit }: { offset: number; limit: number },
+  { offset, limit: requestedLimit }: { offset: number; limit: number },
 ): Record<string, unknown> {
   const all = report.relatedMaterials;
-  if (!Array.isArray(all) || (offset === 0 && all.length <= limit)) return report;
+  if (!Array.isArray(all)) return report;
+  const limit = clampPageLimit(ctx, requestedLimit);
+  if (offset === 0 && all.length <= limit) return report;
   const rows = all.slice(offset, offset + limit);
   const end = offset + rows.length;
   const nextOffset = end < all.length ? end : null;
@@ -102,13 +108,9 @@ export const crsReportsTool = tool('congressgov_crs_reports', {
       .describe(
         "End of the update-date window for 'list' (ISO 8601). Same field semantics as fromDateTime. Ignored by other operations.",
       ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(250)
-      .default(20)
-      .describe("Results per page (1-250): reports on 'list', related materials on 'get'."),
+    limit: pageLimitInput().describe(
+      "Results per page: reports on 'list', related materials on 'get'. The server serves up to 250 rows and accepts larger requests by capping them.",
+    ),
     offset: z
       .number()
       .int()
@@ -121,7 +123,7 @@ export const crsReportsTool = tool('congressgov_crs_reports', {
   }),
   output: listOrDetail(
     { report: 'record', content: 'record' },
-    "CRS report record for `get` (authors, topics, summary, formats, and one limit/offset page of related materials); absent for `list`. For `content`, an alternative key 'content' carries {text, format, sourceUrl, documentTitle, totalCharacters, offset, truncated, nextOffset} — one exact character window of the report's HTML version read as plain text.",
+    "CRS report record for `get` (authors, topics, summary, formats, and one limit/offset page of related materials); absent for `list`. For `content`, an alternative key 'content' carries {text, format, sourceUrl, documentTitle, totalCharacters, offset, truncated, nextOffset} — one exact character window of the report's HTML version read as plain text. A search adds found; a miss omits text and the window bounds.",
     {
       report: z
         .object({
@@ -155,6 +157,8 @@ export const crsReportsTool = tool('congressgov_crs_reports', {
 
   async handler(input, ctx) {
     const api = getCongressApi();
+    if (input.operation !== 'content')
+      noticeIgnoredInputs(ctx, input.operation, { find: input.find });
     const reportNumber = toReportId(input.reportNumber);
     const fromDateTime = validateIsoDateTime(
       normalizeOptionalString(input.fromDateTime),
@@ -172,7 +176,7 @@ export const crsReportsTool = tool('congressgov_crs_reports', {
         );
       }
       const result = await api.listCrsReports(
-        { limit: input.limit, offset: input.offset, fromDateTime, toDateTime },
+        { limit: clampPageLimit(ctx, input.limit), offset: input.offset, fromDateTime, toDateTime },
         ctx,
       );
       ctx.log.info('CRS reports listed', { count: result.data.length });
@@ -205,7 +209,8 @@ export const crsReportsTool = tool('congressgov_crs_reports', {
         {
           url,
           characterOffset: input.characterOffset,
-          characterLimit: input.characterLimit,
+          characterLimit: clampCharacterLimit(ctx, input.characterLimit),
+          find: input.find,
           reading: 'html',
         },
         ctx,
@@ -214,9 +219,7 @@ export const crsReportsTool = tool('congressgov_crs_reports', {
         reportNumber,
         totalCharacters: document.totalCharacters,
       });
-      ctx.enrich.echo(
-        `CRS report ${reportNumber}, html characters ${document.offset}–${document.offset + document.text.length}`,
-      );
+      ctx.enrich.echo(documentWindowQuery(`CRS report ${reportNumber}`, 'html', document));
       ctx.enrich.total(document.totalCharacters);
       return {
         content: {

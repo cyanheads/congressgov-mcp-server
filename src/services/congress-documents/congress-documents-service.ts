@@ -47,7 +47,7 @@ import {
 import { type BudgetedAttempt, withCallBudget } from '@/services/call-budget.js';
 import { type BodyCapture, DocumentBodyCache } from './document-body-cache.js';
 import { createStreamingExtractor, type ExtractedWindow } from './extract-text-stream.js';
-import type { DocumentContent, FetchDocumentParams } from './types.js';
+import type { DocumentContent, DocumentSearchMiss, FetchDocumentParams } from './types.js';
 
 /**
  * Ceiling on a single document. The largest bodies Congress.gov publishes are
@@ -137,7 +137,18 @@ export class CongressDocumentsService {
    * (`call-budget.ts`): running out throws `Timeout` (`upstream_timeout`), and a
    * caller abort ends the call at once.
    */
-  async fetchDocument(params: FetchDocumentParams, ctx: Context): Promise<DocumentContent> {
+  async fetchDocument(
+    params: FetchDocumentParams & { find?: undefined },
+    ctx: Context,
+  ): Promise<DocumentContent>;
+  async fetchDocument(
+    params: FetchDocumentParams,
+    ctx: Context,
+  ): Promise<DocumentContent | DocumentSearchMiss>;
+  async fetchDocument(
+    params: FetchDocumentParams,
+    ctx: Context,
+  ): Promise<DocumentContent | DocumentSearchMiss> {
     this.assertAllowedHost(params.url);
 
     const signal = this.getAbortSignal(ctx);
@@ -160,8 +171,11 @@ export class CongressDocumentsService {
     });
 
     const content = this.describeWindow(read.window, params);
-    /** A document the window covers to its end is never retained. */
-    if (content.nextOffset !== null) this.bodyCache.insert(params.url, read.body);
+    const mayNeedAnotherWindow =
+      content.found === false
+        ? content.totalCharacters > params.characterLimit
+        : content.nextOffset !== null;
+    if (mayNeedAnotherWindow) this.bodyCache.insert(params.url, read.body);
     return content;
   }
 
@@ -188,26 +202,34 @@ export class CongressDocumentsService {
   }
 
   /** Describe the extracted `[offset, offset + limit)` window and what remains. */
-  private describeWindow(window: ExtractedWindow, params: FetchDocumentParams): DocumentContent {
-    const { text, totalCharacters } = window;
-    const offset = params.characterOffset;
+  private describeWindow(
+    window: ExtractedWindow,
+    params: FetchDocumentParams,
+  ): DocumentContent | DocumentSearchMiss {
+    const { text, totalCharacters, matchOffset } = window;
+    const requestedOffset = params.characterOffset;
 
     /** An empty document is a real (if unusual) answer at offset 0 — not a bad offset. */
-    if (totalCharacters > 0 && offset >= totalCharacters) {
+    if (totalCharacters > 0 && requestedOffset >= totalCharacters) {
       throw validationError(
-        `characterOffset ${offset} is past the end of this document, which has ${totalCharacters} characters.`,
+        `characterOffset ${requestedOffset} is past the end of this document, which has ${totalCharacters} characters.`,
         {
           reason: OFFSET_PAST_END,
           totalCharacters,
-          offset,
+          offset: requestedOffset,
           retryable: false,
         },
       );
     }
 
+    if (params.find !== undefined && matchOffset === undefined) {
+      return { found: false, totalCharacters };
+    }
+    const offset = matchOffset ?? requestedOffset;
     const end = offset + text.length;
     const truncated = end < totalCharacters;
     return {
+      ...(matchOffset === undefined ? {} : { found: true }),
       text,
       totalCharacters,
       offset,

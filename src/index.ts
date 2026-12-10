@@ -30,6 +30,7 @@ import { committeeReportsTool } from '@/mcp-server/tools/definitions/committee-r
 import { crsReportsTool } from '@/mcp-server/tools/definitions/crs-reports.tool.js';
 import { dailyRecordTool } from '@/mcp-server/tools/definitions/daily-record.tool.js';
 import { enactedLawsTool } from '@/mcp-server/tools/definitions/enacted-laws.tool.js';
+import { hearingsTool } from '@/mcp-server/tools/definitions/hearings.tool.js';
 import { memberLookupTool } from '@/mcp-server/tools/definitions/member-lookup.tool.js';
 import { rollVotesTool } from '@/mcp-server/tools/definitions/roll-votes.tool.js';
 import { searchBillsTool } from '@/mcp-server/tools/definitions/search-bills.tool.js';
@@ -88,6 +89,7 @@ await createApp({
   title: 'congressgov-mcp-server',
   sessionMode: 'stateless',
   skills: 'skills',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   cacheHints,
   tools: [
     withSource(billLookupTool, 'tools', 'bill-lookup.tool.ts'),
@@ -97,6 +99,7 @@ await createApp({
     withSource(committeeLookupTool, 'tools', 'committee-lookup.tool.ts'),
     withSource(rollVotesTool, 'tools', 'roll-votes.tool.ts'),
     withSource(senateNominationsTool, 'tools', 'senate-nominations.tool.ts'),
+    withSource(hearingsTool, 'tools', 'hearings.tool.ts'),
     withSource(billSummariesTool, 'tools', 'bill-summaries.tool.ts'),
     withSource(crsReportsTool, 'tools', 'crs-reports.tool.ts'),
     withSource(committeeReportsTool, 'tools', 'committee-reports.tool.ts'),
@@ -114,7 +117,7 @@ await createApp({
     withSource(billAnalysisPrompt, 'prompts', 'bill-analysis.prompt.ts'),
     withSource(legislativeResearchPrompt, 'prompts', 'legislative-research.prompt.ts'),
   ],
-  instructions: `Use the congressgov_* tools to access U.S. legislative data via the Congress.gov API v3: bills, amendments, enacted laws, members, committees, roll call votes, presidential nominations, CRS reports, and the daily Congressional Record. The Congress.gov API itself has no keyword search — browse by congress number, bill/report type, date range, chamber, state, and district. An optional local FTS mirror adds congressgov_search_bills (keyword search over bill titles and summaries) when CONGRESS_MIRROR_ENABLED is set; it is off by default, and the tool is not offered at all unless that flag is set. Bills are addressed by congress + billType + billNumber (e.g. 118/hr/1234), amendments by congress + amendmentType + amendmentNumber (e.g. 118/hamdt/255), members by bioguideId, committees by the systemCode a congressgov_committee_lookup 'list' row carries (hsju00, or a historical code such as n79043125). congressgov_roll_votes serves both chambers via its 'chamber' parameter — House votes come from the Congress.gov API, Senate votes from the Senate's official LIS feed, or Voteview's published vote files when that feed can't be read.`,
+  instructions: `Use the congressgov_* tools to access U.S. legislative data via the Congress.gov API v3: bills, amendments, enacted laws, members, committees, roll call votes, presidential nominations, printed hearings, CRS reports, and the daily Congressional Record. The Congress.gov API itself has no keyword search — browse by congress number, bill/report type, date range, chamber, state, and district. An optional local FTS mirror adds congressgov_search_bills (keyword search over bill titles and summaries) when CONGRESS_MIRROR_ENABLED is set; it is off by default, and the tool is not offered at all unless that flag is set. Bills are addressed by congress + billType + billNumber (e.g. 118/hr/1234), amendments by congress + amendmentType + amendmentNumber (e.g. 118/hamdt/255), members by bioguideId, committees by the systemCode a congressgov_committee_lookup 'list' row carries (hsju00, or a historical code such as n79043125). congressgov_roll_votes serves both chambers via its 'chamber' parameter — House votes come from the Congress.gov API, Senate votes from the Senate's official LIS feed, or Voteview's published vote files when that feed can't be read.`,
   landing: {
     repoRoot: REPO_ROOT,
     tagline: 'U.S. legislative data (bills, votes, members, committees) via MCP.',

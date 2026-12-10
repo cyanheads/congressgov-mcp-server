@@ -5,13 +5,19 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
+import {
+  JsonRpcErrorCode,
+  McpError,
+  requestCancelled,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
 
 import { formatCommittees } from '@/mcp-server/tools/format-helpers.js';
 import {
   addNotice,
   anyLetterCase,
   buildEffectiveQuery,
+  clampPageLimit,
   congressErrorContracts,
   identityErrorContracts,
   listEnrichment,
@@ -19,6 +25,7 @@ import {
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
+  pageLimitInput,
   validateDateTimeRange,
   validateIsoDateTime,
 } from '@/mcp-server/tools/tool-helpers.js';
@@ -76,22 +83,31 @@ type ApiRecord = Record<string, unknown>;
  *
  * Never throws — no match returns an empty array.
  */
-function filterCommittees(items: ApiRecord[], filter: string): ApiRecord[] {
-  const normFilter = normalizeForMatch(filter);
-  const tokens = normFilter.split(' ').filter(Boolean);
+function filterCommittees<T extends ApiRecord>(items: T[], filter: string): T[] {
+  const tokens = normalizeForMatch(filter).split(' ').filter(Boolean);
   if (tokens.length === 0) return items;
 
-  // Primary: all-token match (order-independent, partial-word OK)
-  const primary = items.filter((item) => {
-    const name = typeof item.name === 'string' ? normalizeForMatch(item.name) : '';
-    return tokens.every((tok) => name.includes(tok));
-  });
-  if (primary.length > 0) return primary;
+  const primary = primaryCommitteeMatches(items, tokens);
+  return primary.length > 0 ? primary : fuzzyCommitteeMatches(items, tokens);
+}
 
+function normalizedCommitteeName(item: ApiRecord): string {
+  return typeof item.name === 'string' ? normalizeForMatch(item.name) : '';
+}
+
+/** All tokens appear in the name, in any order. */
+function primaryCommitteeMatches<T extends ApiRecord>(items: T[], tokens: string[]): T[] {
+  return items.filter((item) => {
+    const name = normalizedCommitteeName(item);
+    return tokens.every((token) => name.includes(token));
+  });
+}
+
+function fuzzyCommitteeMatches<T extends ApiRecord>(items: T[], tokens: string[]): T[] {
   const queryBigrams = tokens.map(bigrams);
   const scored = items
     .map((item) => {
-      const name = typeof item.name === 'string' ? normalizeForMatch(item.name) : '';
+      const name = normalizedCommitteeName(item);
       const nameBigrams = name.split(' ').filter(Boolean).map(bigrams);
       const tokenScores = queryBigrams.map((query) =>
         Math.max(0, ...nameBigrams.map((candidate) => diceCoeff(query, candidate))),
@@ -176,7 +192,7 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
       .describe(
         "End of the update-date window for 'bills' and 'reports' (ISO 8601). Same semantics as fromDateTime. Ignored by 'list', 'get', and 'nominations'.",
       ),
-    limit: z.number().int().min(1).max(250).default(20).describe('Results per page (1-250).'),
+    limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
     order: z
       .enum(['recent', 'oldest'])
@@ -214,6 +230,7 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
       }
       noticeIgnoredInputs(ctx, input.operation, { fromDateTime, toDateTime });
       const filter = normalizeOptionalString(input.filter);
+      const limit = clampPageLimit(ctx, input.limit);
       // When filtering, page through the complete scoped committee set before
       // matching client-side — the roster (455 House, 818 all chambers) exceeds
       // the 250-row request cap, so a single fetch drops matches past row 250.
@@ -223,7 +240,7 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
             {
               congress: input.congress,
               chamber: input.chamber,
-              limit: input.limit,
+              limit,
               offset: input.offset,
             },
             ctx,
@@ -233,7 +250,7 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
       // The filtered set is matched against every fetched row, so it is paginated
       // here rather than upstream — `count` stays the full match total while `data`
       // carries only the caller's window. Resolves cyanheads/congressgov-mcp-server#44.
-      const windowEnd = input.offset + input.limit;
+      const windowEnd = input.offset + limit;
       const listResult = filter
         ? {
             ...result,
@@ -243,7 +260,7 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
               nextOffset: windowEnd < matched.length ? windowEnd : null,
             },
           }
-        : { ...result, data: matched };
+        : result;
       ctx.log.info('Committees listed', {
         count: matched.length,
         shown: listResult.data.length,
@@ -293,6 +310,7 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
 
     let committeeCode = input.committeeCode.trim();
     let resolvedChamber: Chamber | undefined;
+    let resolvedDetail: CommitteeDetail | undefined;
     const direct = COMMITTEE_CODE_SHAPE.test(committeeCode);
     if (direct) {
       committeeCode = committeeCode.toLowerCase();
@@ -301,7 +319,7 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
       // with filter does, else every chamber's — so a roster code or a name matches
       // rows past the 250-row request cap. Resolves cyanheads/congressgov-mcp-server#108.
       const all = await fetchAllCommittees({ chamber: input.chamber }, ctx);
-      const resolution = resolveCommittee(all.data, committeeCode, input.chamber);
+      const resolution = await resolveCommittee(all.data, committeeCode, input.chamber, ctx);
       if (resolution.kind === 'candidates') {
         ctx.enrich.echo(
           buildEffectiveQuery('committee name resolution', {
@@ -322,6 +340,7 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
         };
       }
       if (resolution.kind === 'name') {
+        resolvedDetail = resolution.detail;
         ctx.log.info('Committee name resolved', {
           name: committeeCode,
           chamber: input.chamber,
@@ -377,20 +396,23 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
         : `No ${noun} found for committee ${committeeCode}.`;
 
     if (input.operation === 'get') {
-      const result = await readIn((inChamber) => api.getCommittee(inChamber, committeeCode, ctx));
+      const result =
+        resolvedDetail ??
+        (await readIn((inChamber) => api.getCommittee(inChamber, committeeCode, ctx)));
       ctx.log.info('Committee retrieved', { committeeCode });
       ctx.enrich.echo(`committee ${committeeCode}`);
       ctx.enrich.total(1);
       return result;
     }
 
+    const limit = clampPageLimit(ctx, input.limit);
     if (input.operation === 'bills' && input.order === 'recent') {
       const recentResult = await readIn((inChamber) =>
         fetchCommitteeBillsRecent(
           {
             chamber: inChamber,
             committeeCode,
-            limit: input.limit,
+            limit,
             offset: input.offset,
             ...window,
           },
@@ -412,7 +434,7 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
           chamber: inChamber,
           committeeCode,
           subResource,
-          limit: input.limit,
+          limit,
           offset: input.offset,
           ...window,
         },
@@ -427,6 +449,9 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
   },
 });
 
+type CommitteeDetail = Awaited<ReturnType<ReturnType<typeof getCongressApi>['getCommittee']>>;
+type NamedCommittee = ApiRecord & { name: string; systemCode: string };
+
 /** What a `committeeCode` value outside the code shape names among the roster rows in scope. */
 type CommitteeResolution =
   | { kind: 'code'; code: string; chamber: Chamber | undefined }
@@ -436,6 +461,7 @@ type CommitteeResolution =
       chamber: Chamber | undefined;
       name: string;
       approximate: boolean;
+      detail: CommitteeDetail | undefined;
     }
   | { kind: 'candidates'; matches: ApiRecord[]; notice: string };
 
@@ -443,56 +469,132 @@ type CommitteeResolution =
  * Resolve a `committeeCode` value outside the code shape against the roster rows
  * in scope. A row whose systemCode equals it makes it a code (`n79043125`,
  * `sp2k00`), read in the chamber that row lists (#114). Anything else is a
- * committee name, matched with the primary (all-token) pass 'list' + filter
- * uses, restricted to parent committees (systemCode ending '00'), and one match
- * resolves to its code and its row's chamber.
- *
- * Zero or several matches, or a lone approximate one within `chamber`, come back
- * as candidates so the caller can choose. Zero covers both a name nothing answers
- * to and a code the roster lacks ('ssbk'); its notice points at a systemCode from
- * 'list' and the name→code route so neither dead-ends, and a chamber-scoped miss
- * points at dropping chamber. A lone approximate match within `chamber` is offered
- * rather than read: a name no committee there carries ('forestry' in the House)
- * can still clear the fuzzy floor against an unrelated one (Oversight, via
- * 'reform') while the committee meant sits in another chamber.
+ * committee name. Match top-level rows, preserving literal names such as
+ * Senate's Joint Atomic Energy Committee before interpreting a leading chamber
+ * as a qualifier. A scoped approximate hit remains a candidate (#108).
  */
-function resolveCommittee(
+async function resolveCommittee(
   rows: ApiRecord[],
   value: string,
   chamber: Chamber | undefined,
-): CommitteeResolution {
+  ctx: Context,
+): Promise<CommitteeResolution> {
   const listed = findRosterRow(rows, value);
   if (listed) {
     return {
       kind: 'code',
-      code: (listed.systemCode as string).toLowerCase(),
+      code: value.toLowerCase(),
       chamber: rosterChamber(listed),
     };
   }
 
   const parents = rows.filter(
-    (c) => typeof c.systemCode === 'string' && c.systemCode.endsWith('00'),
+    (row): row is NamedCommittee =>
+      row.parent == null && typeof row.systemCode === 'string' && typeof row.name === 'string',
   );
-  const matches = filterCommittees(parents, value);
-  const lone = matches.length === 1 ? matches[0] : undefined;
-  if (lone && !(chamber && lone.approximate === true)) {
-    return {
-      kind: 'name',
-      code: lone.systemCode as string,
-      chamber: rosterChamber(lone),
-      name: lone.name as string,
-      approximate: lone.approximate === true,
-    };
+  const tokens = normalizeForMatch(value).split(' ').filter(Boolean);
+  const [first, ...remaining] = tokens;
+  let matches = primaryCommitteeMatches(parents, tokens);
+  let nameChamber = chamber;
+  if (matches.length === 0) {
+    if (
+      remaining.length > 0 &&
+      (first === 'house' || first === 'senate' || first === 'joint') &&
+      (!chamber || chamber === first)
+    ) {
+      nameChamber = first;
+      matches = filterCommittees(
+        parents.filter((row) => rosterChamber(row) === first),
+        remaining.join(' '),
+      );
+    } else {
+      // An explicit chamber can contain a literal name beginning with a different chamber word.
+      matches = fuzzyCommitteeMatches(parents, tokens);
+    }
   }
 
-  const scope = chamber ? ` in the ${chamber} chamber` : '';
+  const lone = matches[0];
+  if (lone && matches.length === 1 && !(nameChamber && lone.approximate === true)) {
+    return resolvedCommitteeName(lone);
+  }
+  let statusUnknown = false;
+  if (
+    lone &&
+    matches.length > 1 &&
+    matches.every(
+      (match) =>
+        match.approximate !== true &&
+        normalizedCommitteeName(match) === normalizedCommitteeName(lone),
+    )
+  ) {
+    const current = await resolveCurrentCommittee(matches, ctx);
+    if (current && current !== 'unknown') return current;
+    statusUnknown = current === 'unknown';
+  }
+
+  const scope = nameChamber ? ` in the ${nameChamber} chamber` : '';
+  const widen = chamber
+    ? ' Remove chamber to search every chamber.'
+    : nameChamber
+      ? ' Remove the chamber qualifier to search every chamber.'
+      : '';
   const notice =
     matches.length === 0
-      ? `No committee code or name matched '${value}'${scope}.${chamber ? ' Remove chamber to search every chamber.' : ''} Pass a systemCode from operation:'list' (e.g. 'hsju00'), or use operation:'list' with filter to find a committee by name.`
-      : lone
-        ? `No committee name matched '${value}'${scope}; the committee listed is an approximate match. Use its systemCode if it is the one you meant, or remove chamber to search every chamber.`
-        : `'${value}' matched ${matches.length} committees${scope}. Use the systemCode from one of these results, or narrow your name.`;
+      ? `No committee code or name matched '${value}'${scope}.${widen} Pass a systemCode from operation:'list' (e.g. 'hsju00'), or use operation:'list' with filter to find a committee by name.`
+      : matches.length === 1
+        ? `No committee name matched '${value}'${scope}; the committee listed is an approximate match. Use its systemCode if it is the one you meant, or remove ${chamber ? 'chamber' : 'the chamber qualifier'} to search every chamber.`
+        : `'${value}' matched ${matches.length} committees${scope}.${statusUnknown ? ' Congress.gov did not confirm which committee is current.' : ''} Use the systemCode from one of these results, or narrow your name.`;
   return { kind: 'candidates', matches, notice };
+}
+
+function resolvedCommitteeName(row: NamedCommittee, detail?: CommitteeDetail) {
+  return {
+    kind: 'name',
+    code: row.systemCode,
+    chamber: rosterChamber(row),
+    name: row.name,
+    approximate: row.approximate === true,
+    detail,
+  } as const;
+}
+
+/**
+ * The roster has no current flag. Read only the tied identities, stopping on a
+ * second current committee or on uncertainty. The reads share the originating
+ * call's budget and never guess status from an update date or code shape.
+ */
+async function resolveCurrentCommittee(matches: NamedCommittee[], ctx: Context) {
+  const api = getCongressApi();
+  let current: ReturnType<typeof resolvedCommitteeName> | undefined;
+  for (const row of matches) {
+    const chamber = rosterChamber(row);
+    if (!chamber) return 'unknown';
+    let detail: CommitteeDetail;
+    try {
+      detail = await api.getCommittee(chamber, row.systemCode, ctx);
+    } catch (error) {
+      if (
+        !ctx.signal?.aborted &&
+        error instanceof McpError &&
+        (error.code === JsonRpcErrorCode.NotFound ||
+          error.code === JsonRpcErrorCode.ServiceUnavailable ||
+          error.code === JsonRpcErrorCode.RateLimited ||
+          error.code === JsonRpcErrorCode.Timeout ||
+          (error.code === JsonRpcErrorCode.InvalidParams &&
+            error.data?.reason === 'invalid_request'))
+      ) {
+        return 'unknown';
+      }
+      throw error;
+    }
+    if (ctx.signal?.aborted) throw requestCancelled('The committee detail read was cancelled.');
+    const isCurrent = detail.committee?.isCurrent;
+    if (isCurrent === false) continue;
+    if (isCurrent !== true) return 'unknown';
+    if (current) return;
+    current = resolvedCommitteeName(row, detail);
+  }
+  return current;
 }
 
 function noticeListedChamber(ctx: Context, code: string, listed: Chamber, prefix: Chamber): void {

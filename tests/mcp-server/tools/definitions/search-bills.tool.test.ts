@@ -130,6 +130,20 @@ describe('congressgov_search_bills', () => {
     const enrichment = getEnrichment(ctx);
     expect(enrichment.totalCount).toBe(1);
     expect(String(enrichment.effectiveQuery)).toContain('semiconductor');
+
+    const search = vi.spyOn(getCongressMirror(), 'search');
+    const capped = await runToolContract(searchBillsTool, {
+      query: 'semiconductor',
+      limit: 150,
+    });
+    const notice = 'Requested limit 150; serving up to 100 rows.';
+    expect(search).toHaveBeenCalledWith(expect.objectContaining({ limit: 100 }), expect.anything());
+    expect(capped.structuredContent).toMatchObject({
+      data: result.data,
+      pagination: result.pagination,
+      notice,
+    });
+    expect(capped.content).toContainEqual({ type: 'text', text: expect.stringContaining(notice) });
   });
 
   it('leaves notice unset when the offset runs past the matched set (#49)', async () => {

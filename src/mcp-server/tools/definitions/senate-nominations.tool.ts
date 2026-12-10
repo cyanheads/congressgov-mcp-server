@@ -10,6 +10,7 @@ import { formatNominations } from '@/mcp-server/tools/format-helpers.js';
 import { rollVotePointer } from '@/mcp-server/tools/roll-vote-pointer.js';
 import {
   buildEffectiveQuery,
+  clampPageLimit,
   congressErrorContracts,
   identityErrorContracts,
   listEnrichment,
@@ -17,6 +18,7 @@ import {
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
+  pageLimitInput,
   validateDateTimeRange,
   validateIsoDateTime,
 } from '@/mcp-server/tools/tool-helpers.js';
@@ -144,7 +146,7 @@ function withRollVote(action: UpstreamRecord, congress: number): UpstreamRecord 
 
 export const senateNominationsTool = tool('congressgov_senate_nominations', {
   title: 'Congress.gov Senate Nominations',
-  description: `Browse presidential nominations to federal positions and track the Senate confirmation process. Use 'list' to browse, 'get' for nomination detail, 'actions'/'committees'/'hearings' for confirmation pipeline data, or 'nominees' to retrieve individual appointees in a multi-nominee batch. Nominations use 'PN' (Presidential Nomination) numbering. Most nominations carry confirmation activity on the parent (e.g., PN1000); multi-part parents (e.g., PN851) carry no activity of their own — their actions, committees, hearings, and nominees live on partitioned children (PN851-1, PN851-2, …). 'get' on a parent that has no \`nominees\` array signals the partitioned form is needed for everything below it. nominationNumber takes either form bare or as its citation (1000 or PN1000, 730-2 or PN730-2). 'list' runs newest update first and takes fromDateTime/toDateTime, which filter on the date Congress.gov last updated a nomination record — not its received date or latest action date. An action that cites its own Senate record vote — an \`actions\` row, or \`latestAction\` on \`list\` and \`get\` — carries \`rollVote\`, the congressgov_roll_votes arguments for that vote.`,
+  description: `Browse presidential nominations to federal positions and track the Senate confirmation process. Use 'list' to browse, 'get' for nomination detail, 'actions'/'committees'/'hearings' for confirmation pipeline data (pass a printed hearing's jacketNumber and chamber to congressgov_hearings for its transcript), or 'nominees' to retrieve individual appointees in a multi-nominee batch. Nominations use 'PN' (Presidential Nomination) numbering. Most nominations carry confirmation activity on the parent (e.g., PN1000); multi-part parents (e.g., PN851) carry no activity of their own — their actions, committees, hearings, and nominees live on partitioned children (PN851-1, PN851-2, …). 'get' on a parent that has no \`nominees\` array signals the partitioned form is needed for everything below it. nominationNumber takes either form bare or as its citation (1000 or PN1000, 730-2 or PN730-2). 'list' runs newest update first and takes fromDateTime/toDateTime, which filter on the date Congress.gov last updated a nomination record — not its received date or latest action date. An action that cites its own Senate record vote — an \`actions\` row, or \`latestAction\` on \`list\` and \`get\` — carries \`rollVote\`, the congressgov_roll_votes arguments for that vote.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   errors: [...congressErrorContracts, ...identityErrorContracts],
   input: z.object({
@@ -182,7 +184,7 @@ export const senateNominationsTool = tool('congressgov_senate_nominations', {
       .describe(
         "End of the update-date window for 'list' (ISO 8601). Same field semantics as fromDateTime. Ignored by other operations.",
       ),
-    limit: z.number().int().min(1).max(250).default(20).describe('Results per page (1-250).'),
+    limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
   }),
   output: nominationOutput,
@@ -210,7 +212,7 @@ export const senateNominationsTool = tool('congressgov_senate_nominations', {
       const result = await api.listNominations(
         {
           congress: input.congress,
-          limit: input.limit,
+          limit: clampPageLimit(ctx, input.limit),
           offset: input.offset,
           fromDateTime,
           toDateTime,
@@ -268,7 +270,7 @@ export const senateNominationsTool = tool('congressgov_senate_nominations', {
         nominationNumber,
         input.ordinal,
         {
-          limit: input.limit,
+          limit: clampPageLimit(ctx, input.limit),
           offset: input.offset,
         },
         ctx,
@@ -289,7 +291,7 @@ export const senateNominationsTool = tool('congressgov_senate_nominations', {
         congress: input.congress,
         nominationNumber,
         subResource: input.operation,
-        limit: input.limit,
+        limit: clampPageLimit(ctx, input.limit),
         offset: input.offset,
       },
       ctx,

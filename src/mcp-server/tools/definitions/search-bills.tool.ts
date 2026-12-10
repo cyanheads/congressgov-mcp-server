@@ -18,9 +18,11 @@ import {
   addNotice,
   anyLetterCase,
   buildEffectiveQuery,
+  clampPageLimit,
   listEnrichment,
   listOutput,
   notifyIfNoMatches,
+  pageLimitInput,
 } from '@/mcp-server/tools/tool-helpers.js';
 import { BILL_TYPE_CODES } from '@/services/congress-api/types.js';
 import { getCongressMirror } from '@/services/congress-mirror/congress-mirror-service.js';
@@ -70,6 +72,8 @@ function exclusionNotice(forms: readonly ExclusionForm[]): string {
   return `The query's ${MARK_LIST.format(readings.map((reading) => reading.name))} ${forms.length === 1 ? 'was read as an exclusion' : 'were read as exclusions'}; ${readings.map((reading) => reading.advice).join(', and ')}.`;
 }
 
+const SEARCH_PAGE_CAP = 100;
+
 const searchBillsDef = tool('congressgov_search_bills', {
   title: 'Congress.gov Bill Search',
   description: `Keyword-search U.S. bills by title and CRS summary text — the discovery path the Congress.gov API itself lacks (it has no keyword search). Backed by a local full-text index over a bounded window of congresses, which every response names in mirroredCongresses; title and summary are indexed, but policy area and full bill text are not. Returns BM25-ranked matches, each with the bill's derived id (congress/billType/billNumber) for follow-up congressgov_bill_lookup calls and a truncated summary preview. Every query word must match unless OR offers alternatives; "quoted words" match as a phrase, word* as a prefix, -word or NOT word excludes, and parentheses group terms (see query). Narrow with the optional congress, billType, and originChamber filters; a congress outside mirroredCongresses returns an empty result with a notice, not a no-match. Searches the local mirror, not the live API — if the mirror has not finished its initial build it returns an empty result with a notice, not an error.`,
@@ -107,13 +111,7 @@ const searchBillsDef = tool('congressgov_search_bills', {
     originChamber: anyLetterCase(z.enum(['House', 'Senate']), 'title')
       .optional()
       .describe('Restrict to the originating chamber.'),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(100)
-      .default(20)
-      .describe('Results per page (1–100, default 20).'),
+    limit: pageLimitInput(20, SEARCH_PAGE_CAP),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
   }),
   output: listOutput,
@@ -175,7 +173,7 @@ const searchBillsDef = tool('congressgov_search_bills', {
         congress: input.congress,
         billType: input.billType,
         originChamber: input.originChamber,
-        limit: input.limit,
+        limit: clampPageLimit(ctx, input.limit, SEARCH_PAGE_CAP),
         offset: input.offset,
       },
       ctx,

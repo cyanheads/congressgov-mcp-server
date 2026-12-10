@@ -46,6 +46,8 @@ export interface FetchDocumentParams {
   characterLimit: number;
   /** First character of the document to return, 0-based. */
   characterOffset: number;
+  /** Optional literal whose first match selects the start of the returned window. */
+  find?: string | undefined;
   /** The reading the body gets — named by the caller that resolved the URL. */
   reading: DocumentReading;
   /** Absolute URL resolved from upstream metadata — never caller-supplied. */
@@ -59,9 +61,11 @@ export interface FetchDocumentParams {
  * `nextOffset` back walks the document with no overlap and no gap.
  */
 export interface DocumentContent {
+  /** Present only when a search selected this window. */
+  found?: true;
   /** Offset to pass next, or null at the end of the document. */
   nextOffset: number | null;
-  /** Echo of the requested start offset. */
+  /** The window's start, either the requested start offset or the match position. */
   offset: number;
   /** The requested character window, verbatim. */
   text: string;
@@ -69,4 +73,10 @@ export interface DocumentContent {
   totalCharacters: number;
   /** True when characters remain past this window. */
   truncated: boolean;
+}
+
+/** A search miss has document length but no window metadata or text. */
+export interface DocumentSearchMiss {
+  found: false;
+  totalCharacters: number;
 }

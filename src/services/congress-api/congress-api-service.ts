@@ -35,6 +35,7 @@ import type {
   GetCrsReportParams,
   GetDailyArticlesParams,
   GetDailyIssuesParams,
+  GetHearingParams,
   GetLawParams,
   GetMemberLegislationParams,
   GetVoteParams,
@@ -44,6 +45,7 @@ import type {
   ListCommitteesParams,
   ListCrsReportsParams,
   ListDailyRecordParams,
+  ListHearingsParams,
   ListLawsParams,
   ListMembersParams,
   ListNominationsParams,
@@ -629,6 +631,44 @@ export class CongressApiService {
       vote,
       pagination: { count: allResults.length, nextOffset },
     };
+  }
+
+  // --- Printed hearings ---
+
+  async listHearings(params: ListHearingsParams, ctx?: Context): Promise<FetchListResult> {
+    const path = params.chamber
+      ? apiPath`/hearing/${params.congress}/${params.chamber}`
+      : apiPath`/hearing/${params.congress}`;
+    const raw = await this.get(path, ctx, this.buildQuery(params));
+    if (
+      !Array.isArray(raw.hearings) ||
+      !raw.hearings.every((row: unknown) => isApiRecord(row) && !Array.isArray(row)) ||
+      !Number.isSafeInteger(raw.pagination?.count) ||
+      raw.pagination.count < 0
+    ) {
+      throw serviceUnavailable('Congress.gov returned an incomplete hearing list.', {
+        path,
+        ...UPSTREAM_ERROR_RECOVERY,
+      });
+    }
+    const data = raw.hearings.slice(0, params.limit);
+    return { data, pagination: this.extractPagination(raw.pagination, data.length, params) };
+  }
+
+  async getHearing(params: GetHearingParams, ctx?: Context): Promise<EntityResult<'hearing'>> {
+    const path = apiPath`/hearing/${params.congress}/${params.chamber}/${params.jacketNumber}`;
+    const raw = await this.tryNotFound(
+      () => this.get(path, ctx),
+      `Printed hearing ${params.congress}/${params.chamber}/${params.jacketNumber} was not found. Use a jacketNumber and chamber from 'list'.`,
+      { ...params },
+    );
+    if (!isApiRecord(raw.hearing) || Array.isArray(raw.hearing)) {
+      throw serviceUnavailable('Congress.gov returned an incomplete hearing detail response.', {
+        path,
+        ...UPSTREAM_ERROR_RECOVERY,
+      });
+    }
+    return { hearing: raw.hearing };
   }
 
   // --- Nominations ---

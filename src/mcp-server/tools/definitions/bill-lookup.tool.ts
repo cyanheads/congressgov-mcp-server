@@ -18,10 +18,14 @@ import {
   addNotice,
   anyLetterCase,
   buildEffectiveQuery,
+  CONGRESS_PAGE_CAP,
+  clampCharacterLimit,
+  clampPageLimit,
   congressErrorContracts,
   documentErrorContracts,
   documentFormatInput,
   documentWindowInput,
+  documentWindowQuery,
   identityErrorContracts,
   listEnrichment,
   listOrDetail,
@@ -30,6 +34,7 @@ import {
   noticeIgnoredInputs,
   notifyIfNoMatches,
   numericIdentifier,
+  pageLimitInput,
   toIdentifierNumber,
   validateDateTimeRange,
   validateIsoDateTime,
@@ -71,7 +76,7 @@ const SUB_RESOURCE_MAP: Record<string, string> = {
 /** The bill envelope with `rollVote` and `textVersionIndex` declared on its rows. */
 const billOutput = listOrDetail(
   { bill: 'record', content: 'record' },
-  "Bill record (sponsor, policy area, latest action, CBO estimates, law citation) for `get`; absent for `list` and sub-resources. For `content`, an alternative key 'content' carries {text, format, sourceUrl, documentTitle, totalCharacters, offset, truncated, nextOffset} — one exact character window of the document.",
+  "Bill record (sponsor, policy area, latest action, CBO estimates, law citation) for `get`; absent for `list` and sub-resources. For `content`, an alternative key 'content' carries {text, format, sourceUrl, documentTitle, totalCharacters, offset, truncated, nextOffset} — one exact character window of the document. A search adds found; a miss omits text and the window bounds.",
   {
     data: z
       .array(
@@ -123,7 +128,7 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
       .describe(
         "Sort order for 'list' (sorts by update date). 'recent' (default) is newest first; 'oldest' is ascending. Ignored by other operations.",
       ),
-    limit: z.number().int().min(1).max(250).default(20).describe('Results per page (1-250).'),
+    limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
     textVersionIndex: z
       .number()
@@ -140,11 +145,12 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
         "Which summary version 'summaries' returns — the versionCode a summary row carries ('00' introduced, '49' public law). Selection runs over the bill's whole summary list, which Congress.gov publishes no filter for, and limit/offset then page the matching rows. Omit to return every version. Ignored by other operations.",
       ),
     ...documentFormatInput,
+    find: documentWindowInput.find,
     characterOffset: documentWindowInput.characterOffset.describe(
       "First character to return, 0-based — of the document on 'content', and of every returned row's summary text on 'summaries'. Offsets are exact and are never snapped to a section or paragraph break, so feeding back the response's nextOffset (or a summary row's textNextOffset) walks the whole text with every character returned exactly once.",
     ),
     characterLimit: documentWindowInput.characterLimit.describe(
-      `Maximum characters to return (1-${MAX_CONTENT_CHARACTERS}) — for the document window on 'content', and for each row's summary text on 'summaries'. Legislative documents run past a million characters and an enacted bill's summary past two hundred thousand, so either takes several windows.`,
+      `Characters requested for the document on 'content' or for each row's text on 'summaries'. The server serves up to ${MAX_CONTENT_CHARACTERS} characters per window and accepts larger requests by capping them.`,
     ),
   }),
   output: billOutput,
@@ -153,6 +159,8 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
 
   async handler(input, ctx) {
     const api = getCongressApi();
+    if (input.operation !== 'content')
+      noticeIgnoredInputs(ctx, input.operation, { find: input.find });
     const fromDateTime = validateIsoDateTime(
       normalizeOptionalString(input.fromDateTime),
       'fromDateTime',
@@ -175,7 +183,7 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
           fromDateTime,
           toDateTime,
           sort: input.order === 'oldest' ? 'updateDate asc' : 'updateDate desc',
-          limit: input.limit,
+          limit: clampPageLimit(ctx, input.limit),
           offset: input.offset,
         },
         ctx,
@@ -283,7 +291,8 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
         {
           url,
           characterOffset: input.characterOffset,
-          characterLimit: input.characterLimit,
+          characterLimit: clampCharacterLimit(ctx, input.characterLimit),
+          find: input.find,
           reading: 'gpo',
         },
         ctx,
@@ -298,7 +307,11 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
         totalCharacters: document.totalCharacters,
       });
       ctx.enrich.echo(
-        `${versionType} of ${input.billType.toUpperCase()} ${billNumber} (${ordinal(input.congress)} Congress), ${input.format} characters ${document.offset}–${document.offset + document.text.length}`,
+        documentWindowQuery(
+          `${versionType} of ${input.billType.toUpperCase()} ${billNumber} (${ordinal(input.congress)} Congress)`,
+          input.format,
+          document,
+        ),
       );
       ctx.enrich.total(document.totalCharacters);
       return {
@@ -315,6 +328,7 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
       /** Narrowed above; a closure below reads it, where the narrowing is lost. */
       const billType = input.billType;
       const versionCode = normalizeOptionalString(input.versionCode);
+      const limit = clampPageLimit(ctx, input.limit);
       /**
        * Congress.gov publishes no version filter on the summaries sub-resource,
        * so a selection reads the bill's whole list — the API's own page ceiling
@@ -327,7 +341,7 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
           billType: input.billType,
           billNumber,
           subResource: 'summaries',
-          limit: versionCode ? 250 : input.limit,
+          limit: versionCode ? CONGRESS_PAGE_CAP : limit,
           offset: versionCode ? 0 : input.offset,
         },
         ctx,
@@ -336,7 +350,7 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
       let page = result;
       if (versionCode) {
         const matched = result.data.filter((row) => row.versionCode === versionCode);
-        const selected = matched.slice(input.offset, input.offset + input.limit);
+        const selected = matched.slice(input.offset, input.offset + limit);
         page = {
           ...result,
           data: selected,
@@ -352,7 +366,7 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
 
       const bounded = windowSummaryPage(page, {
         characterOffset: input.characterOffset,
-        characterLimit: input.characterLimit,
+        characterLimit: clampCharacterLimit(ctx, input.characterLimit),
       });
 
       if (bounded.offsetPastEnd) {
@@ -434,7 +448,7 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
         billType: input.billType,
         billNumber,
         subResource: subResource as BillSubResource,
-        limit: input.limit,
+        limit: clampPageLimit(ctx, input.limit),
         offset: input.offset,
       },
       ctx,

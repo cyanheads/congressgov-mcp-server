@@ -160,7 +160,12 @@ describe('existing operation behavior', () => {
       description: 'Bill type code. Required for get and sub-resource operations.',
     });
     expect(schema.required).toEqual(['operation', 'congress']);
-    expect(schema.properties?.limit).toMatchObject({ default: 20, minimum: 1, maximum: 250 });
+    expect(schema.properties?.limit).toMatchObject({
+      default: 20,
+      minimum: 1,
+      maximum: Number.MAX_SAFE_INTEGER,
+      description: expect.stringContaining('250'),
+    });
     expect(schema.properties).not.toHaveProperty('type');
     expect(schema.properties).not.toHaveProperty('number');
   });
@@ -180,7 +185,12 @@ describe('existing operation behavior', () => {
       anyOf: [{ type: 'integer' }, { type: 'string', pattern: '^0*[1-9]\\d*$' }],
     });
     expect(schema.required).toEqual(['operation', 'congress']);
-    expect(schema.properties?.limit).toMatchObject({ default: 20, minimum: 1, maximum: 250 });
+    expect(schema.properties?.limit).toMatchObject({
+      default: 20,
+      minimum: 1,
+      maximum: Number.MAX_SAFE_INTEGER,
+      description: expect.stringContaining('250'),
+    });
     expect(schema.properties?.textVersionIndex).toMatchObject({ default: 0, minimum: 0 });
     expect(schema.properties).not.toHaveProperty('type');
     expect(schema.properties).not.toHaveProperty('number');

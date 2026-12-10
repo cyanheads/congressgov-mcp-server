@@ -98,6 +98,65 @@ const CORPUS: Record<string, string> = {
 };
 
 describe('createStreamingExtractor', () => {
+  it('keeps the exact GPO window through nested speculative rewinds', () => {
+    const body = 'discard<pre>İ😀text<!-- fake--><b>One</b></pre>tail';
+    expect(runIncremental(body, 1, 3, 5)).toEqual({ text: 'textO', totalCharacters: 10 });
+  });
+
+  it.each([
+    {
+      reading: 'gpo' as const,
+      body: 'discard İ😀Sec. &amp;<pre>İ😀<!-- Sec. &amp; --><a x="Sec. &amp;">SEC.</a> &amp; end</pre>tail',
+    },
+    {
+      reading: 'html' as const,
+      body: 'İ😀<script>Sec. &amp;</script><a x="Sec. &amp;">SEC.</a> &amp; end',
+    },
+  ])('matches final $reading text at every chunk split', ({ body, reading }) => {
+    for (const size of CHUNK_SIZES) {
+      const extractor = createStreamingExtractor({
+        reading,
+        characterOffset: 0,
+        characterLimit: 5,
+        find: 'sec. &',
+      });
+      for (let start = 0; start < body.length; start += size) {
+        extractor.push(body.slice(start, start + size));
+      }
+      expect(extractor.finish()).toEqual({ text: 'SEC. ', totalCharacters: 13, matchOffset: 3 });
+    }
+  });
+
+  it('searches GPO XML boundaries and discards a match past the last pre close', () => {
+    const cases = [
+      {
+        body: '<section>aaAA</section><section>aab</section>',
+        find: 'aaa aab',
+        expected: { text: 'aAA aab', totalCharacters: 8, matchOffset: 1 },
+      },
+      {
+        body: '<pre>kept</pre>trailing match',
+        find: 'trailing match',
+        expected: { text: '', totalCharacters: 4 },
+      },
+      {
+        body: '<pre>aaaaaab</pre>',
+        find: 'aaab',
+        expected: { text: 'aaab', totalCharacters: 7, matchOffset: 3 },
+      },
+    ];
+    for (const { body, find, expected } of cases) {
+      const extractor = createStreamingExtractor({
+        reading: 'gpo',
+        characterOffset: 0,
+        characterLimit: 7,
+        find,
+      });
+      for (const character of body) extractor.push(character);
+      expect(extractor.finish()).toEqual(expected);
+    }
+  });
+
   describe('matches the whole-string extractor', () => {
     for (const [name, body] of Object.entries(CORPUS)) {
       it(name, () => {

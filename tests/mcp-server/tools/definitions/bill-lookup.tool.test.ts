@@ -402,6 +402,41 @@ describe('billLookupTool', () => {
       );
     });
 
+    it('composes both cap notices and keeps row and text continuations independent', async () => {
+      const source = summaryRow('49', 'Public Law', 100_005);
+      mockApi.getBillSubResource.mockResolvedValue({
+        data: [source],
+        pagination: { count: 300, nextOffset: 250 },
+      });
+      const result = await runToolContract(
+        billLookupTool,
+        summariesInput({
+          limit: 300,
+          characterLimit: 120_000,
+          fromDateTime: '2026-10-01T00:00:00Z',
+        }),
+      );
+      expect(result.isError).not.toBe(true);
+      const payload = result.structuredContent;
+      const text = joinText(result.content);
+      expect(payload).toMatchObject({
+        data: [{ textNextOffset: 100_000, textTotalCharacters: 100_005 }],
+        pagination: { count: 300, nextOffset: 250 },
+      });
+      for (const notice of [
+        'fromDateTime, so it was ignored',
+        'Requested limit 300; serving up to 250 rows.',
+        'Requested characterLimit 120000; serving up to 100000 characters per window.',
+      ]) {
+        expect(payload).toMatchObject({ notice: expect.stringContaining(notice) });
+        expect(text).toContain(notice);
+      }
+      expect(mockApi.getBillSubResource).toHaveBeenCalledWith(
+        expect.objectContaining({ subResource: 'summaries', limit: 250, offset: 0 }),
+        expect.anything(),
+      );
+    });
+
     it("selects one version over the bill's whole summary list", async () => {
       const ctx = createMockContext({ errors: billLookupTool.errors });
       mockApi.getBillSubResource.mockResolvedValue({

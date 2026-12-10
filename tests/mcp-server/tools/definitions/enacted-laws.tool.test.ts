@@ -5,7 +5,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/services/congress-api/congress-api-service.js', () => ({
@@ -15,6 +15,7 @@ vi.mock('@/services/congress-api/congress-api-service.js', () => ({
 
 import { enactedLawsTool } from '@/mcp-server/tools/definitions/enacted-laws.tool.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
+import { contentText } from '../../../helpers/budget-fixtures.js';
 
 describe('enactedLawsTool', () => {
   const mockApi = {
@@ -52,6 +53,48 @@ describe('enactedLawsTool', () => {
     });
     await enactedLawsTool.handler(input, ctx);
     expect(mockApi.listLaws).toHaveBeenCalledWith(expect.objectContaining({ lawType: 'pub' }), ctx);
+  });
+
+  it.each([0, 1])(
+    'caps a filtered final page with %i rows and preserves its notices',
+    async (size) => {
+      const data = [{ number: '3377', laws: [{ number: '119-1', type: 'Private Law' }] }].slice(
+        0,
+        size,
+      );
+      const pagination = { count: size, nextOffset: null };
+      mockApi.listLaws.mockResolvedValue({ data, pagination });
+      const input = { operation: 'list', congress: 119, lawType: 'priv' } as const;
+      const capped = await runToolContract(enactedLawsTool, { ...input, limit: 250 });
+      const over = await runToolContract(enactedLawsTool, { ...input, limit: 500 });
+
+      expect(capped.structuredContent).toMatchObject({ data, pagination, totalCount: size });
+      const response = z.looseObject({ notice: z.string().optional() });
+      const { notice, ...payload } = response.parse(over.structuredContent);
+      const { notice: priorNotice, ...cappedPayload } = response.parse(capped.structuredContent);
+      expect(payload).toEqual(cappedPayload);
+      expect(mockApi.listLaws.mock.calls.map(([query]) => query)).toEqual([
+        { congress: 119, lawType: 'priv', limit: 250, offset: 0 },
+        { congress: 119, lawType: 'priv', limit: 250, offset: 0 },
+      ]);
+      expect(notice).toMatch(/500.*250/);
+      expect(contentText(over)).toContain(String(notice));
+      if (size === 0) expect(notice).toContain(String(priorNotice));
+    },
+  );
+
+  it('does not announce a cap on an unused get limit', async () => {
+    mockApi.getLaw.mockResolvedValue({ law: { title: 'Laken Riley Act' } });
+    const result = await runToolContract(enactedLawsTool, {
+      operation: 'get',
+      congress: 119,
+      lawType: 'pub',
+      lawNumber: 1,
+      limit: 500,
+    });
+    expect(result.structuredContent).toMatchObject({ law: { title: 'Laken Riley Act' } });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(result)).not.toContain('500');
   });
 
   it('gets a specific law', async () => {
@@ -118,6 +161,58 @@ describe('enactedLawsTool', () => {
         lawNumber,
       });
 
+    it.each([
+      ['P.L. 119-1', 'pub', 'Public Law', '5', 'Laken Riley Act'],
+      ['pub. l. no. 119-1', 'pub', 'Public Law', '5', 'Laken Riley Act'],
+      ['Public Law 119-1', 'pub', 'Public Law', '5', 'Laken Riley Act'],
+      ['PL119-1', 'pub', 'Public Law', '5', 'Laken Riley Act'],
+      ['Private Law 119-1', 'priv', 'Private Law', '3377', 'Medal of Honor'],
+      ['Priv. L. 119-1', 'priv', 'Private Law', '3377', 'Medal of Honor'],
+      ['Pvt. L. No. 0119-001', 'priv', 'Private Law', '3377', 'Medal of Honor'],
+    ])('reads %s as the matching law', async (lawNumber, lawType, type, number, title) => {
+      const law = { number, title, laws: [{ number: '119-1', type }] };
+      mockApi.getLaw.mockResolvedValue({ law });
+      const result = await runToolContract(enactedLawsTool, {
+        operation: 'get',
+        congress: 119,
+        lawType,
+        lawNumber,
+      });
+      expect(result.structuredContent).toMatchObject({ law });
+      expect(contentText(result)).toContain(`${type} 119-1`);
+      expect(contentText(result)).toContain(title);
+      expect(mockApi.getLaw).toHaveBeenCalledWith(
+        { congress: 119, lawType, lawNumber: 1 },
+        expect.anything(),
+      );
+    });
+
+    it.each([
+      ['Private Law 119-1', 'pub', 119, /priv.*lawType=pub/],
+      ['P.L. 119-1', 'priv', 119, /pub.*lawType=priv/],
+      ['Pub. L. No. 119-1', 'pub', 118, /119.*congress=118/],
+      ['Private Law 119-1', 'pub', 118, /priv in congress 119.*lawType=pub and congress=118/],
+    ])(
+      'refuses conflicting citations before fetching: %s',
+      async (lawNumber, lawType, congress, message) => {
+        const result = await runToolContract(enactedLawsTool, {
+          operation: 'get',
+          congress,
+          lawType,
+          lawNumber,
+        });
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            message: expect.stringMatching(message),
+            data: { field: 'lawNumber' },
+          },
+        });
+        expect(contentText(result)).toMatch(message);
+        expect(mockApi.getLaw).not.toHaveBeenCalled();
+      },
+    );
+
     it('accepts the citation a list row carries and normalizes it to the law number', async () => {
       const ctx = createMockContext({ errors: enactedLawsTool.errors });
       mockApi.getLaw.mockResolvedValue({
@@ -161,7 +256,8 @@ describe('enactedLawsTool', () => {
       ['a zero law number', '118-0'],
       ['a three-part citation', '118-90-1'],
       ['an en-dash citation', '118–90'],
-      ['non-numeric text', 'Public Law 118-90'],
+      ['an unrecognized law type', 'Law 118-90'],
+      ['a recognized law type with no number', 'Public Law'],
       ['a padded citation', ' 118-90 '],
       ['zero', 0],
     ])('rejects %s at schema parse time', (_label, value) => {

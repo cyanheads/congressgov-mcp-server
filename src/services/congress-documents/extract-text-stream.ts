@@ -40,6 +40,7 @@
  */
 
 import { decodeCharacterReference } from '@/utils/character-references.js';
+import { DocumentSearch } from './document-search.js';
 import {
   HTML_TAG_ROLES,
   HtmlLayout,
@@ -56,16 +57,27 @@ export interface TextWindowRequest {
   characterLimit: number;
   /** First character of the extracted text to keep, 0-based. */
   characterOffset: number;
+  /** A literal search whose first match becomes the window start. */
+  find?: string | undefined;
   /** The reading the body gets — named by the caller, never sniffed from the body. */
   reading: DocumentReading;
 }
 
 /** The retained window plus the length of the whole extracted text. */
 export interface ExtractedWindow {
+  /** Present only when a search matched, in original UTF-16 code units. */
+  matchOffset?: number;
   /** The requested window of the extracted text. */
   text: string;
   /** Characters in the whole extracted document, not this window. */
   totalCharacters: number;
+}
+
+function finishSearch(search: DocumentSearch, totalCharacters: number): ExtractedWindow {
+  const match = search.finish(totalCharacters);
+  return match
+    ? { text: match.text, totalCharacters, matchOffset: match.offset }
+    : { text: '', totalCharacters };
 }
 
 /** Consumes a document body in chunks and yields one character window. */
@@ -311,6 +323,7 @@ interface SinkMark {
   pendingCloseRunStructural: boolean;
   pendingSiblingSeparator: boolean;
   reference: ReferenceState;
+  search: ReturnType<DocumentSearch['mark']> | undefined;
   started: boolean;
   tagKind: number;
   tagMark: SinkMark | null;
@@ -352,13 +365,18 @@ class WindowSink {
   private trailingWs = 0;
   private readonly windowChars: string[] = [];
   private readonly windowEnd: number;
+  private readonly search: DocumentSearch | undefined;
+  private readonly windowStart: number;
 
   constructor(
-    private readonly windowStart: number,
-    windowLimit: number,
+    request: TextWindowRequest,
     private readonly normalizeSiblingBoundaries = false,
   ) {
-    this.windowEnd = windowStart + windowLimit;
+    const { characterOffset, characterLimit, find } = request;
+    this.windowStart = characterOffset;
+    this.windowEnd = characterOffset + characterLimit;
+    this.search =
+      find === undefined ? undefined : new DocumentSearch(find, characterOffset, characterLimit);
   }
 
   write(text: string): void {
@@ -391,6 +409,7 @@ class WindowSink {
       pendingCloseRunStructural: this.pendingCloseRunStructural,
       pendingSiblingSeparator: this.pendingSiblingSeparator,
       reference: this.reference.mark(),
+      search: this.search?.mark(),
       started: this.started,
       tagKind: this.tagKind,
       tagMark: this.tagMark,
@@ -430,6 +449,7 @@ class WindowSink {
     this.pendingCloseRunStructural = mark.pendingCloseRunStructural;
     this.pendingSiblingSeparator = mark.pendingSiblingSeparator;
     this.reference.restore(mark.reference);
+    if (mark.search) this.search?.restore(mark.search);
     this.started = mark.started;
     this.tagKind = mark.tagKind;
     this.tagMark = mark.tagMark;
@@ -452,6 +472,7 @@ class WindowSink {
   finish(): ExtractedWindow {
     this.reference.flush();
     const totalCharacters = this.emitted - this.trailingWs;
+    if (this.search) return finishSearch(this.search, totalCharacters);
     const overshoot = this.windowStart + this.windowChars.length - totalCharacters;
     const take = overshoot > 0 ? this.windowChars.length - overshoot : this.windowChars.length;
     return {
@@ -581,7 +602,8 @@ class WindowSink {
     this.lastEmittedWhitespace = isWhitespace(ch);
     if (this.lastEmittedWhitespace) this.trailingWs++;
     else this.trailingWs = 0;
-    if (index >= this.windowStart && index < this.windowEnd) this.windowChars.push(ch);
+    if (this.search) this.search.append(ch, 0, ch.length, index);
+    else if (index >= this.windowStart && index < this.windowEnd) this.windowChars.push(ch);
   }
 
   /** Bulk path for a run with no markup, no entity, and no whitespace in it. */
@@ -599,6 +621,10 @@ class WindowSink {
     this.emitted = start + (to - from);
     this.lastEmittedWhitespace = false;
     this.trailingWs = 0;
+    if (this.search) {
+      this.search.append(text, from, to, start);
+      return;
+    }
     if (start >= this.windowEnd || this.emitted <= this.windowStart) return;
     const sliceFrom = Math.max(from, from + (this.windowStart - start));
     const sliceTo = Math.min(to, from + (this.windowEnd - start));
@@ -654,13 +680,9 @@ class DocumentTextStream implements StreamingExtractor {
   private pre: WindowSink | null = null;
   private preDecided = false;
   private preStart = 0;
-  private readonly windowLimit: number;
-  private readonly windowStart: number;
 
-  constructor(request: TextWindowRequest) {
-    this.windowStart = request.characterOffset;
-    this.windowLimit = request.characterLimit;
-    this.noPre = new WindowSink(this.windowStart, this.windowLimit, true);
+  constructor(private readonly request: TextWindowRequest) {
+    this.noPre = new WindowSink(request, true);
   }
 
   push(chunk: string): void {
@@ -820,7 +842,7 @@ class DocumentTextStream implements StreamingExtractor {
   private openPre(): void {
     this.openState = OPEN_DONE;
     this.preStart = this.position + 1;
-    this.pre = new WindowSink(this.windowStart, this.windowLimit);
+    this.pre = new WindowSink(this.request);
     if (!this.inComment) this.preDecided = true;
   }
 
@@ -947,19 +969,27 @@ function asciiLower(ch: string): string {
  */
 class HtmlWindow implements HtmlTextSink {
   private emitted = 0;
+  private readonly search: DocumentSearch | undefined;
   private readonly windowEnd: number;
   private readonly windowParts: string[] = [];
   private readonly windowStart: number;
 
   constructor(request: TextWindowRequest) {
-    this.windowStart = request.characterOffset;
-    this.windowEnd = request.characterOffset + request.characterLimit;
+    const { characterOffset, characterLimit, find } = request;
+    this.windowStart = characterOffset;
+    this.windowEnd = characterOffset + characterLimit;
+    this.search =
+      find === undefined ? undefined : new DocumentSearch(find, characterOffset, characterLimit);
   }
 
   /** Count `source[from, to)` as written, keeping whatever of it falls in the window. */
   append(source: string, from: number, to: number): void {
     const start = this.emitted;
     this.emitted = start + (to - from);
+    if (this.search) {
+      this.search.append(source, from, to, start);
+      return;
+    }
     if (start >= this.windowEnd || this.emitted <= this.windowStart) return;
     this.windowParts.push(
       source.slice(
@@ -970,6 +1000,7 @@ class HtmlWindow implements HtmlTextSink {
   }
 
   result(): ExtractedWindow {
+    if (this.search) return finishSearch(this.search, this.emitted);
     return { text: this.windowParts.join(''), totalCharacters: this.emitted };
   }
 }

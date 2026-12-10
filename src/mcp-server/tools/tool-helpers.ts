@@ -11,6 +11,7 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { DOCUMENT_FORMATS } from '@/services/congress-documents/document-formats.js';
+import type { DocumentContent, DocumentSearchMiss } from '@/services/congress-documents/types.js';
 
 /**
  * Shared output-schema building blocks. Upstream Congress.gov responses are
@@ -140,11 +141,12 @@ export function toIdentifierNumber(value: number | string): number {
   return typeof value === 'number' ? value : Number(value);
 }
 
-/**
- * A law number, written either bare (`90`, leading zeros allowed) or as the
- * `{congress}-{lawNumber}` citation Congress.gov publishes (`118-90`).
- */
-const LAW_NUMBER_PATTERN = /^(?:\d+-)?0*[1-9]\d*$/;
+/** Explicit letter cases keep the advertised JSON Schema pattern case-insensitive. */
+const PUBLIC_LAW_PREFIX = String.raw`[Pp](?:[Uu][Bb])?\.?\s*[Ll]\.?|[Pp][Uu][Bb][Ll][Ii][Cc]\s*[Ll][Aa][Ww]`;
+const PRIVATE_LAW_PREFIX = String.raw`[Pp](?:[Rr][Ii][Vv]|[Vv][Tt])\.?\s*[Ll]\.?|[Pp][Rr][Ii][Vv][Aa][Tt][Ee]\s*[Ll][Aa][Ww]`;
+const LAW_NUMBER_PATTERN = new RegExp(
+  String.raw`^(?:(?:(${PUBLIC_LAW_PREFIX})|(${PRIVATE_LAW_PREFIX}))\s*(?:[Nn][Oo]\.?\s*)?(?=\d+-))?(?:(\d+)-)?(0*[1-9]\d*)$`,
+);
 
 /**
  * Schema for the law number a `/law/{congress}/{lawType}/{lawNumber}` lookup
@@ -154,10 +156,8 @@ const LAW_NUMBER_PATTERN = /^(?:\d+-)?0*[1-9]\d*$/;
  * `number` is the origin bill. Accepting the citation removes the undocumented
  * split-on-the-hyphen step from the list → get chain.
  *
- * Same plain-union-plus-handler-normalization shape as `numericIdentifier` —
- * `.transform()` is not JSON-Schema-serializable. Pass the parsed value through
- * `toLawNumber`, which cross-checks a citation's prefix against `congress`.
- * Resolves cyanheads/congressgov-mcp-server#54.
+ * Keep the string form in the advertised schema. Call `toLawNumber` with the
+ * parsed value to cross-check the cited congress and law type before fetching.
  */
 export function lawNumberIdentifier(description: string) {
   return z
@@ -167,29 +167,44 @@ export function lawNumberIdentifier(description: string) {
         .string()
         .regex(
           LAW_NUMBER_PATTERN,
-          'Must be a law number (90) or a full law citation (118-90), digits only and greater than zero.',
+          'Pass a positive law number (90), a congress-law citation (118-90), or a citation with a public/private prefix (Public Law 118-90, Pvt. L. No. 119-1).',
         )
-        .describe('String form — the law number ("90") or the full citation ("118-90").'),
+        .describe(
+          'Law number or citation. Prefixes are case-insensitive: P.L., PL, Pub. L., Public Law, Priv. L., Pvt. L., Private Law. Spaces, periods, and No. are optional.',
+        ),
     ])
     .describe(description);
 }
 
 /**
  * Normalize a `lawNumberIdentifier` value to the bare law number the service
- * layer takes, rejecting a citation that names a different congress than the
- * one supplied — the two would otherwise disagree silently and resolve to a law
- * the caller never asked for.
+ * layer takes. Reject conflicting congress or law type; the same number can
+ * identify two different laws in the same congress.
  */
-export function toLawNumber(value: number | string, congress: number): number {
+export function toLawNumber(
+  value: number | string,
+  congress: number,
+  lawType: 'pub' | 'priv',
+): number {
   if (typeof value === 'number') return value;
-  const hyphen = value.indexOf('-');
-  if (hyphen === -1) return Number(value);
-
-  const citedCongress = Number(value.slice(0, hyphen));
-  const lawNumber = Number(value.slice(hyphen + 1));
-  if (citedCongress !== congress) {
+  const [, publicPrefix, privatePrefix, congressDigits, numberDigits] = value.match(
+    LAW_NUMBER_PATTERN,
+  ) as RegExpMatchArray;
+  const citedLawType = publicPrefix ? 'pub' : privatePrefix ? 'priv' : undefined;
+  const citedCongress = congressDigits === undefined ? undefined : Number(congressDigits);
+  const lawNumber = Number(numberDigits);
+  if (citedLawType !== undefined && citedLawType !== lawType) {
     throw validationError(
-      `Law citation '${value}' is from congress ${citedCongress}, but congress=${congress} was supplied. Pass congress=${citedCongress}, or drop the prefix and pass lawNumber=${lawNumber}.`,
+      `Law citation '${value}' names law type ${citedLawType} in congress ${citedCongress}, but lawType=${lawType} and congress=${congress} were supplied. Pass lawType=${citedLawType} and congress=${citedCongress} to retrieve the cited law.`,
+      { field: 'lawNumber', lawNumber: value, lawType, congress, citedLawType, citedCongress },
+    );
+  }
+  if (citedCongress !== undefined && citedCongress !== congress) {
+    const correction = citedLawType
+      ? `Pass congress=${citedCongress} to retrieve the cited law.`
+      : `Pass congress=${citedCongress}, or drop the prefix and pass lawNumber=${lawNumber}.`;
+    throw validationError(
+      `Law citation '${value}' is from congress ${citedCongress}, but congress=${congress} was supplied. ${correction}`,
       { field: 'lawNumber', lawNumber: value, congress },
     );
   }
@@ -415,6 +430,38 @@ export const DEFAULT_CONTENT_CHARACTERS = 25_000;
 /** Ceiling on one `content` window. A full bill takes several windows regardless. */
 export const MAX_CONTENT_CHARACTERS = 100_000;
 
+/** Congress.gov's maximum page size. */
+export const CONGRESS_PAGE_CAP = 250;
+
+/** Shared row-limit input. The serving cap is disclosed when the operation uses the limit. */
+export function pageLimitInput(defaultLimit = 20, cap = CONGRESS_PAGE_CAP) {
+  return z
+    .number()
+    .int()
+    .min(1)
+    .default(defaultLimit)
+    .describe(
+      `Results per page. The server serves up to ${cap} rows and accepts larger requests by capping them.`,
+    );
+}
+
+/** Clamp a consumed row limit and disclose the adjustment alongside other notices. */
+export function clampPageLimit(ctx: Context, requested: number, cap = CONGRESS_PAGE_CAP): number {
+  if (requested <= cap) return requested;
+  addNotice(ctx, `Requested limit ${requested}; serving up to ${cap} rows.`);
+  return cap;
+}
+
+/** Clamp a consumed character limit, including an independent window for each summary row. */
+export function clampCharacterLimit(ctx: Context, requested: number): number {
+  if (requested <= MAX_CONTENT_CHARACTERS) return requested;
+  addNotice(
+    ctx,
+    `Requested characterLimit ${requested}; serving up to ${MAX_CONTENT_CHARACTERS} characters per window.`,
+  );
+  return MAX_CONTENT_CHARACTERS;
+}
+
 /**
  * Characters of one summary row's `text` a response returns when the caller
  * names no window. Matches `DEFAULT_CONTENT_CHARACTERS` deliberately — a row
@@ -444,14 +491,17 @@ export const documentFormatInput = {
  * The character window every `content` operation returns.
  *
  * The window is deliberately **not** the tools' existing `offset`/`limit` pair.
- * Those are the Congress.gov pagination params, capped at `limit ≤ 250` because
- * that is the API's own page ceiling — a cap that would make a character window
- * useless, and one that cannot be widened per-operation on a flat input object
- * without breaking every list operation's validation. The idiom is preserved
- * (an offset, a limit, and a `nextOffset` to feed back); only the names differ,
- * so the two ranges can carry the bounds each actually needs.
+ * Rows and characters use separate windows and continuation offsets.
  */
 export const documentWindowInput = {
+  find: z
+    .string()
+    .trim()
+    .min(2)
+    .optional()
+    .describe(
+      "For 'content', a case-insensitive literal search of extracted text. Returns a window starting at the first match at or after characterOffset, or found: false. To search for another match, set characterOffset to the match offset plus one. Omit find to walk windows by nextOffset. Ignored by other operations.",
+    ),
   characterOffset: z
     .number()
     .int()
@@ -464,12 +514,21 @@ export const documentWindowInput = {
     .number()
     .int()
     .min(1)
-    .max(MAX_CONTENT_CHARACTERS)
     .default(DEFAULT_CONTENT_CHARACTERS)
     .describe(
-      `Maximum characters to return for 'content' (1-${MAX_CONTENT_CHARACTERS}). Legislative documents run past a million characters, so a full bill takes several windows.`,
+      `Characters requested for 'content'. The server serves up to ${MAX_CONTENT_CHARACTERS} characters per window and accepts larger requests by capping them. Legislative documents run past a million characters, so a full bill takes several windows.`,
     ),
 };
+
+/** Describe the actual window or search miss in the effective query. */
+export function documentWindowQuery(
+  label: string,
+  format: string,
+  document: DocumentContent | DocumentSearchMiss,
+): string {
+  if (document.found === false) return `${label}, ${format} search found no match`;
+  return `${label}, ${format} characters ${document.offset}–${document.offset + document.text.length}`;
+}
 
 /**
  * Failure modes of the `content` operation on `congressgov_amendment_lookup`,
