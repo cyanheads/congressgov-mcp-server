@@ -21,6 +21,7 @@ Annotations on every tool: `readOnlyHint: true`, `idempotentHint: true`, `openWo
 | `congressgov_crs_reports` | Browse and retrieve nonpartisan CRS policy analysis reports. | `operation`, `reportNumber`, `fromDateTime`, `toDateTime` |
 | `congressgov_committee_reports` | Browse and retrieve committee reports that accompany reported legislation. | `operation`, `congress`, `reportType`, `reportNumber`, `part`, `conference` |
 | `congressgov_daily_record` | Browse daily Congressional Record issues — floor speeches, debates, proceedings. | `operation`, `volumeNumber`, `issueNumber` |
+| `congressgov_hearings` | Browse printed hearings, retrieve their publication records, and search GPO transcripts. | `operation`, `congress`, `chamber`, `jacketNumber`, `find`, character window |
 | `congressgov_amendment_lookup` | Browse and retrieve House and Senate amendments: sponsor, amended bill, actions, cosponsors, text. | `operation`, `congress`, `amendmentType`, `amendmentNumber`, `textVersionIndex`, date range |
 
 ### Resources
@@ -170,7 +171,7 @@ operation: z.enum([
 | `operation` | all | Which data to retrieve. |
 | `congress` | all | Congress number. Required. |
 | `lawType` | list (optional), get | `pub` (public law) or `priv` (private law), in any letter case (CRS related materials carry `PUB`). Required for `get`. |
-| `lawNumber` | get | Law number, as a list row's `laws[].number` (`118-90`) or its bare number (`90`). Required for `get`; `list` refuses it. |
+| `lawNumber` | get | Law number, as a list row's `laws[].number` (`118-90`) or its bare number (`90`). A public or private prefix is accepted when its designation and congress agree with the supplied identity. Required for `get`; `list` refuses it. |
 | `limit` | list | Results per page (1-250, default 20). |
 | `offset` | list | Pagination offset. |
 
@@ -418,7 +419,7 @@ one nomination follow different confirmation paths.
 - **nominees**: `nominees[]` — `ordinal`, `name`, `state`, `position`, `organization`
 - **actions**: `actions[]` — `date`, `text`, `actionCode`
 - **committees**: `committees[]` — `systemCode`, `name`, `chamber`, `referralDate`
-- **hearings**: `hearings[]` — `date`, `committee`, `number`
+- **hearings**: published hearing references, including the jacket number for `congressgov_hearings` when supplied
 - **rollVote**: on an `actions` row, and on `latestAction` for `list` and `get`, when the action text cites its own Senate record vote (`Record Vote Number: 225.`) — `{ chamber: 'senate', congress, session, voteNumber }`, the `congressgov_roll_votes` arguments for that vote; none before the 101st Congress (Senate roll call coverage)
 
 **Format**: List → markdown table (PN number, description, organization, latest action). Sub-resources → appropriate table format.
@@ -639,6 +640,12 @@ For the permanent edited compilation, use 'congressgov_bound_record' instead.
 - Issue not found: "Issue {issueNumber} not found in volume {volumeNumber}. Use 'issues' to see available issues within this volume."
 
 ---
+
+### Printed hearings
+
+`congressgov_hearings list` pages `/hearing/{congress}` or its chamber subset. A result’s `chamber` and `jacketNumber` identify the hearing for `get` and `content`. Joint publications can use `NoChamber`. `get` preserves the supplied publication fields, including dates, committees and formats. `content` reads the Formatted Text document through the same GPO extractor as bill text. A missing transcript leaves the hearing metadata available.
+
+All six document readers accept `find` for a case-insensitive literal search. The first match at or after `characterOffset` starts the returned window. If the literal is absent, the reader returns `found: false` with the extracted length. Match and continuation offsets index the same text as ordinary reads.
 
 ### 11. `congressgov_amendment_lookup`
 
@@ -914,6 +921,8 @@ The Congress.gov API exposes House votes but no Senate vote namespace. `congress
 
 ### The committee roster is read chamber by chamber
 
+Only complete rosters are cached, for five minutes and up to 32 scopes per client. A known code still takes the direct detail path. Name resolution uses the upstream parent relationship to include historical committees and exclude subcommittees. A shared precise name resolves only when detail records establish one current committee among historical matches. When status cannot be established, the caller gets candidates and can follow a returned code.
+
 Name resolution, codes outside the letters-plus-two-digits shape, and `list` with `filter` on `congressgov_committee_lookup`, and `congress://committee/{committeeCode}`, read the whole roster. Every committee list orders rows by update date, 250 a request, and Congress.gov orders the rows that share an update instant afresh on each request, so a page boundary inside such a group can return one row on both pages and another on neither. Every read of the cross-chamber `/committee` list repeats `n79043123` and loses `no94026591` (Senate Printing).
 
 - **Three chamber lists, read together.** With no `chamber` and no `congress`, the roster is `/committee/house`, `/committee/senate`, and `/committee/joint`, read concurrently (five requests, two deep, where `/committee` took four in sequence) and merged newest-updated first, the cross-chamber order. A congress-scoped read without `chamber` stays on `/committee/{congress}`, one request for any recent congress.
@@ -1047,5 +1056,5 @@ Congress.gov API requests send `X-Api-Key`; a configured key is optional and oth
 
 - **Bound Congressional Record**: Date-based lookup into the permanent edited compilation. Niche archival use case — daily record covers active needs. Add as `congressgov_bound_record` if demand warrants.
 - **Full-text search**: Delivered via `congressgov_search_bills` — keyword search over a local FTS mirror of bill title + summary (opt-in, `CONGRESS_MIRROR_ENABLED`); Congress.gov itself still exposes no search API
-- **Treaties and hearings**: Lower-frequency endpoints, add as separate tools if demand warrants
+- **Treaties**: Lower-frequency endpoints, add as separate tools if demand warrants
 - **House/Senate communications**: Niche endpoints — add only for specific use cases

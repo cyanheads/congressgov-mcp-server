@@ -2,7 +2,7 @@
 
 **Server:** congressgov-mcp-server
 **Version:** 0.10.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
 **Zod:** ^4.6.7
@@ -65,16 +65,17 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 ## MCP Surface
 
-### Tools (12)
+### Tools (13)
 
 | Name | Description |
 |:-----|:------------|
 | `congressgov_bill_lookup` | Browse, filter, and retrieve bill data (actions, sponsors, summaries, text, related bills) + bounded document text via `content`; `summaries` takes `versionCode` and the shared `characterOffset`/`characterLimit` window; `fromDateTime`/`toDateTime` apply to `list` only; an `actions` row recording exactly one roll call carries `rollVote` (House from the 115th Congress, Senate from the 101st); a `text` row carries `textVersionIndex`, the index `content` reads it by |
 | `congressgov_amendment_lookup` | Browse and retrieve amendments (`list`, `get`, `actions`, `cosponsors`, `amendments`, `text`, `content`) keyed by `congress` + `amendmentType` (`hamdt`/`samdt`/`suamdt`, any letter case; `suamdt` only in the 97th–98th) + `amendmentNumber` (number or digit string); `list` takes `fromDateTime`/`toDateTime` on update date and `order`; an `actions` row recording exactly one roll call carries `rollVote`; a `text` row carries `textVersionIndex`, which `content` reads that version by as a character window — the Congressional Record page that prints the amendment, often far longer than the amendment |
-| `congressgov_enacted_laws` | Browse enacted public and private laws by congress |
+| `congressgov_enacted_laws` | Browse enacted public and private laws by congress. Printed citation prefixes must agree with `lawType` and `congress`. |
 | `congressgov_member_lookup` | Discover members by state/district/congress, retrieve legislative portfolios |
-| `congressgov_committee_lookup` | Browse committees and retrieve legislation, reports, nominations; a `committeeCode` outside the letters + two-digit shape (`n79043125`, `sp2k00`) is matched against the roster's codes before names, and a name resolves among the committees of `chamber` when it is set (all chambers otherwise); either is fetched in the chamber its roster row names; `bills`/`reports` take `fromDateTime`/`toDateTime` on update date |
+| `congressgov_committee_lookup` | Browse committees and retrieve legislation, reports, nominations; a `committeeCode` outside the letters + two-digit shape (`n79043125`, `sp2k00`) is matched against the roster's codes before names, and a name resolves among the committees of `chamber` when it is set (all chambers otherwise); either is fetched in the chamber its roster row names. Shared names return candidates unless the records establish a unique current match. Historical parent committees remain addressable by name or code; `bills`/`reports` take `fromDateTime`/`toDateTime` on update date |
 | `congressgov_roll_votes` | Retrieve House and Senate roll call votes and member voting positions; `chamber` in any letter case; `members` filters `bioguideId` (House only; Senate fails `unsupported_filter`), `stateCode`, `party` at the tool layer before paging (`pagination.count` counts matches, `memberFilter.rosterCount` is the roster size); House votes from the 115th Congress (`get`/`members` below it fail `not_found` before any request, pointing at the Clerk vote XML in bill actions' `recordedVotes`); Senate calls the LIS feed can't answer are served from Voteview, with `source` (name, url, `latestVote`, citation) on both surfaces |
+| `congressgov_hearings` | Browse printed hearings by congress and optional chamber. Read metadata or search transcript text with `congress`, `chamber`, and `jacketNumber` from a list row. |
 | `congressgov_senate_nominations` | Browse presidential nominations, track Senate confirmation pipeline; `nominationNumber` accepts `PN730-2` / `pn730-2` / `730-2`; `list` takes `fromDateTime`/`toDateTime` on update date; an action citing its own Senate record vote (`actions` rows, `latestAction` on `list`/`get`) carries `rollVote`, the `congressgov_roll_votes` arguments for it, from the 101st Congress on |
 | `congressgov_bill_summaries` | Browse recent CRS bill summaries — the "what's happening" feed; `limit` rows per page, each row's text bounded by the per-row window |
 | `congressgov_crs_reports` | Browse and retrieve nonpartisan CRS policy analysis reports; IDs are letters then digits (`R40097`) or two digit groups joined by a hyphen (`96-548`), case-insensitive; `list` takes `fromDateTime`/`toDateTime` on update date; `get` pages related materials by `limit`/`offset` (`relatedMaterialsCount`/`relatedMaterialsNextOffset` when a page leaves rows out); `content` reads the report's HTML as text in character windows (PDF-only fails `format_unavailable` naming its URL) |
@@ -119,7 +120,7 @@ src/
   services/
     call-budget.ts                      # One 50 s upstream budget per tool call / resource read, shared by the three HTTP services
     congress-api/
-      committee-roster.ts               # Committee roster — the three chamber lists read together, a page boundary re-read when its pages repeat a row — + the chamber a code is read in; shared by committee lookup and congress://committee
+      committee-roster.ts               # Committee roster — complete scopes cached for five minutes per API client (32 entries); the three chamber lists read together, a page boundary re-read when its pages repeat a row — + the chamber a code is read in; shared by committee lookup and congress://committee
       congress-api-service.ts           # API client — auth, pagination, rate limiting
       types.ts                          # API response types
     congress-documents/
@@ -153,6 +154,7 @@ src/
       member-lookup.tool.ts            # congressgov_member_lookup
       committee-lookup.tool.ts         # congressgov_committee_lookup
       roll-votes.tool.ts              # congressgov_roll_votes
+      hearings.tool.ts                  # congressgov_hearings
       senate-nominations.tool.ts       # congressgov_senate_nominations
       bill-summaries.tool.ts           # congressgov_bill_summaries
       crs-reports.tool.ts             # congressgov_crs_reports
@@ -177,7 +179,7 @@ src/
 
 ## Services
 
-Four services. `CongressApiService` backs ten tools and the House branch of `congressgov_roll_votes`; `SenateVoteService` backs only the Senate branch of `congressgov_roll_votes` (the Congress.gov API exposes no Senate vote namespace); `CongressMirrorService` backs `congressgov_search_bills` only; `CongressDocumentsService` backs the `content` operation on `congressgov_bill_lookup`, `congressgov_committee_reports`, `congressgov_daily_record`, `congressgov_crs_reports`, and `congressgov_amendment_lookup`.
+Four services. `CongressApiService` backs eleven tools and the House branch of `congressgov_roll_votes`; `SenateVoteService` backs only the Senate branch of `congressgov_roll_votes` (the Congress.gov API exposes no Senate vote namespace); `CongressMirrorService` backs `congressgov_search_bills` only; `CongressDocumentsService` backs the `content` operation on `congressgov_bill_lookup`, `congressgov_committee_reports`, `congressgov_daily_record`, `congressgov_crs_reports`, `congressgov_amendment_lookup`, and `congressgov_hearings`. Each supports literal `find` over the extracted document, returning a window at the first match from `characterOffset` or `found: false` with the total character count.
 
 **Call budget** (`call-budget.ts`, `withCallBudget`) — every upstream request a tool call or resource read makes through `CongressApiService`, `SenateVoteService`, or `CongressDocumentsService` spends one 50 s budget (`CALL_BUDGET_MS`) counted from the call's start (`ctx.timestamp`), so chained and parallel requests (the committee roster's three chamber lists, two pages deep, then the request it resolves; a `content` lookup and then its document) end together before the 60 s default MCP client timeout:
 - Each request's retry ladder gets what is left as `withRetry` `deadlineMs`; each attempt's timeout (10 s API, 12 s Senate, 30 s document) is clamped to the remainder and its I/O carries the budget's signal
@@ -242,7 +244,7 @@ async handler(input, ctx) {
 
 ## Error Patterns
 
-`identityErrorContracts` declares `incompatible_identity` (`ValidationError`, -32007) on ten tools: bill lookup, amendment lookup, roll votes, nominations, CRS reports, committee reports, daily record, member lookup, enacted laws, and committee lookup. Their `list` handlers reject meaningful entity identifiers before any service call (bill `billNumber`, amendment `amendmentNumber`, vote `voteNumber`, member `bioguideId`, law `lawNumber`, committee `committeeCode` — a name is pointed at `filter` — nomination `nominationNumber`, CRS and committee report `reportNumber`, committee report `part`, Record `volumeNumber`), preserving the explicit operation and harmless pagination/defaulted selectors. Optional blank string identities remain unset. Bill `type`/`number` and CRS `id`/`reportId`/`report_id` aliases normalize before that check, CRS `reportNumber` is trimmed and upper-cased, and `nominationNumber` has `PN` stripped; collisions retain the framework's rejection policy. Codes rows carry in another letter case — bill, amendment, report, and law types, both `chamber` inputs, `originChamber`, and the `congress://bill`, `congress://member`, and `congress://committee` params — pass through `anyLetterCase` (`tool-helpers.ts`), a preprocessor inside the schema that leaves the advertised enum or pattern unchanged, so an unknown value still fails naming the field; `relatedbills` normalizes through bill lookup's own preprocessor. `committeeCode` must contain a letter or digit.
+`identityErrorContracts` declares `incompatible_identity` (`ValidationError`, -32007) on eleven tools: hearings, bill lookup, amendment lookup, roll votes, nominations, CRS reports, committee reports, daily record, member lookup, enacted laws, and committee lookup. Their `list` handlers reject meaningful entity identifiers before any service call (bill `billNumber`, amendment `amendmentNumber`, vote `voteNumber`, member `bioguideId`, law `lawNumber`, committee `committeeCode` — a name is pointed at `filter` — nomination `nominationNumber`, CRS and committee report `reportNumber`, committee report `part`, Record `volumeNumber`), preserving the explicit operation and harmless pagination/defaulted selectors. Optional blank string identities remain unset. Bill `type`/`number` and CRS `id`/`reportId`/`report_id` aliases normalize before that check, CRS `reportNumber` is trimmed and upper-cased, and `nominationNumber` has `PN` stripped; collisions retain the framework's rejection policy. Codes rows carry in another letter case — bill, amendment, report, and law types, both `chamber` inputs, `originChamber`, and the `congress://bill`, `congress://member`, and `congress://committee` params — pass through `anyLetterCase` (`tool-helpers.ts`), a preprocessor inside the schema that leaves the advertised enum or pattern unchanged, so an unknown value still fails naming the field; `relatedbills` normalizes through bill lookup's own preprocessor. `committeeCode` must contain a letter or digit.
 
 Inputs an operation doesn't use (member `congress`/`stateCode`/`district`/`currentMember`, committee `congress`/`filter` and its `fromDateTime`/`toDateTime` on `list`/`get`/`nominations`, bill_lookup `fromDateTime`/`toDateTime`, roll_votes `bioguideId`/`stateCode`/`party` on `list`/`get`, the date pair on amendment, CRS, nomination, and committee-report detail operations, committee-report `conference` outside `list`) are served with a composed notice via `noticeIgnoredInputs`/`addNotice`. `ctx.enrich.notice` is last-wins, so every notice in a handler goes through `addNotice`. `unsupported_filter` (`ValidationError`) is raised by a Senate `members` call that filters by `bioguideId`, whichever source answers (the LIS feed identifies senators by its own member IDs). A House `get`/`members` below `HOUSE_VOTE_FIRST_CONGRESS` (115) fails `not_found` before any request, naming the coverage and pointing at the Clerk vote XML in bill actions' `recordedVotes`.
 
@@ -369,7 +371,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
 | `bun run lint:mcp` | Validate MCP tool/resource/prompt definitions |
-| `bun run lint:packaging` | Validate bundle exclusions, plugin manifests, published skills, env var alignment, and version parity |
+| `bun run lint:packaging` | Validate package author, bundle exclusions, plugin manifests, published skills, env var alignment, and version parity |
 | `bun run bundle` | Build and pack as `.mcpb` for one-click Claude Desktop install |
 | `bun run changelog:build` | Regenerate `CHANGELOG.md` from `changelog/*.md` |
 | `bun run changelog:check` | Verify `CHANGELOG.md` is in sync (used by devcheck) |
@@ -441,7 +443,7 @@ The `release-and-publish` run handles npm, MCP Registry, bundle, GitHub Release,
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()` and serialize to JSON Schema in their advertised direction. Input transforms may normalize a serializable input. Output transforms cannot be advertised.
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
