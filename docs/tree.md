@@ -1,6 +1,6 @@
 # congressgov-mcp-server - Directory Structure
 
-Generated on: 2026-11-11 17:43:10
+Generated on: 2026-12-10 14:30:00
 
 ```text
 congressgov-mcp-server/
@@ -26,6 +26,7 @@ congressgov-mcp-server/
 ├── changelog/
 │   ├── 0.1.x/
 │   ├── 0.10.x/
+│   ├── 0.11.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
@@ -178,6 +179,7 @@ congressgov-mcp-server/
 │   │       │   ├── crs-reports.tool.ts
 │   │       │   ├── daily-record.tool.ts
 │   │       │   ├── enacted-laws.tool.ts
+│   │       │   ├── hearings.tool.ts
 │   │       │   ├── member-lookup.tool.ts
 │   │       │   ├── roll-votes.tool.ts
 │   │       │   ├── search-bills.tool.ts
@@ -196,6 +198,7 @@ congressgov-mcp-server/
 │   │   │   ├── congress-documents-service.ts
 │   │   │   ├── document-body-cache.ts
 │   │   │   ├── document-formats.ts
+│   │   │   ├── document-search.ts
 │   │   │   ├── extract-text-stream.ts
 │   │   │   ├── extract-text.ts
 │   │   │   └── types.ts
@@ -251,6 +254,7 @@ congressgov-mcp-server/
 │   │       │   ├── document-recovery-contract.test.ts
 │   │       │   ├── enacted-laws.tool.test.ts
 │   │       │   ├── exhausted-page-notice.test.ts
+│   │       │   ├── hearings.tool.test.ts
 │   │       │   ├── input-validation.test.ts
 │   │       │   ├── member-lookup.tool.test.ts
 │   │       │   ├── operation-input.contract.test.ts

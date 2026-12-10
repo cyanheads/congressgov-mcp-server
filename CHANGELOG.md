@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.0](changelog/0.11.x/0.11.0.md) — 2026-12-10
+
+Browse printed hearings and search published transcripts. Committee lookup handles historical names, and enacted-law lookup accepts prefixed citations.
+
 ## [0.10.1](changelog/0.10.x/0.10.1.md) — 2026-11-11
 
 Committee codes resolve from the House, Senate, and joint committee lists; congressgov_search_bills reads AND, OR, NOT, -word, phrase, prefix, and group syntax; CRS related materials page by limit and offset; and mirror init and refresh resume after an interruption.
