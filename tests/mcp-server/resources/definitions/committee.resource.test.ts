@@ -4,7 +4,7 @@
  */
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { jsonResponse } from '../../../helpers/budget-fixtures.js';
 import { committeeListRoutes, losingRow } from '../../../helpers/committee-lists.js';
@@ -23,6 +23,7 @@ vi.mock('@/config/server-config.js', () => ({
 }));
 
 import { committeeResource } from '@/mcp-server/resources/definitions/committee.resource.js';
+import { committeeLookupTool } from '@/mcp-server/tools/definitions/committee-lookup.tool.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 
 /** The real API client, for the cases where the requests a read spends are under test. */
@@ -283,6 +284,21 @@ describe('committeeResource over the committee roster', () => {
       systemCode: 'no94026591',
     });
     expect(hits).toEqual({ ...ROSTER_HITS, '/v3/committee/senate/no94026591': 1 });
+  });
+
+  it('shares the complete roster with tool calls but still reads committee detail each time', async () => {
+    const upstream = congressGov();
+    vi.stubGlobal('fetch', upstream.fetch);
+    const committeeCode = 'no94026591';
+    const input = { operation: 'get', committeeCode } as const;
+    for (let request = 0; request < 2; request++) {
+      const result = await runToolContract(committeeLookupTool, input);
+      expect(result.structuredContent).toMatchObject({ committee: { systemCode: committeeCode } });
+    }
+    await expect(
+      committeeResource.handler({ committeeCode }, createMockContext()),
+    ).resolves.toMatchObject({ chamber: 'senate', systemCode: committeeCode });
+    expect(upstream.hits).toEqual({ ...ROSTER_HITS, '/v3/committee/senate/no94026591': 3 });
   });
 
   it.each([

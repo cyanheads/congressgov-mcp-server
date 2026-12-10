@@ -137,6 +137,7 @@ describe('fetchAllCommittees', () => {
   });
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 
   it('the fixture loses rows the way the live cross-chamber list does', async () => {
@@ -250,6 +251,81 @@ describe('fetchAllCommittees', () => {
     expect(upstream.requests).toEqual(['/v3/committee/119?offset=0']);
   });
 
+  it('reuses a complete scope until expiry without mixing congress and chamber scopes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    serve({
+      ...LISTS,
+      '/v3/committee/119': [SENATE[0]!],
+      '/v3/committee/119/house': [HOUSE[0]!],
+    });
+    const ctx = () => createMockContext();
+    const senate = await fetchAllCommittees({ chamber: 'senate' }, ctx());
+    const congress = await fetchAllCommittees({ congress: 119 }, ctx());
+    const house = await fetchAllCommittees({ congress: 119, chamber: 'house' }, ctx());
+    expect(codesOf(congress.data)).toEqual(['sx000']);
+    expect(codesOf(house.data)).toEqual(['hx000']);
+    expect(await fetchAllCommittees({ chamber: 'senate' }, ctx())).toEqual(senate);
+    expect(upstream.requests).toEqual([
+      '/v3/committee/senate?offset=0',
+      '/v3/committee/119?offset=0',
+      '/v3/committee/119/house?offset=0',
+    ]);
+    vi.setSystemTime(Date.now() + 5 * 60 * 1000 + 1);
+    await fetchAllCommittees({ chamber: 'senate' }, ctx());
+    expect(upstream.requests.at(-1)).toBe('/v3/committee/senate?offset=0');
+    expect(upstream.requests).toHaveLength(4);
+  });
+
+  it('does not retain a roster with fewer identified rows than the advertised count', async () => {
+    const scope = { chamber: 'house' } as const;
+    serve(LISTS, {
+      '/v3/committee/house': () =>
+        jsonResponse({ committees: [HOUSE[0]], pagination: { count: 5 } }),
+    });
+    expect((await fetchAllCommittees(scope, createMockContext())).data).toHaveLength(1);
+    serve(LISTS);
+    expect((await fetchAllCommittees(scope, createMockContext())).data).toHaveLength(202);
+    expect(upstream.requests).toEqual(['/v3/committee/house?offset=0']);
+  });
+
+  it('a cancelled caller cannot read an already warm roster', async () => {
+    const scope = { chamber: 'house' } as const;
+    await fetchAllCommittees(scope, createMockContext());
+    await expect(
+      fetchAllCommittees(scope, createMockContext({ signal: AbortSignal.abort() })),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    expect(upstream.requests).toEqual(['/v3/committee/house?offset=0']);
+  });
+
+  it('keeps concurrent cold reads independent when one caller cancels', async () => {
+    const scope = { chamber: 'house' } as const;
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    const fetch = vi.fn(async (url: string | URL) => {
+      if (fetch.mock.calls.length === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return upstream.fetch(url);
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const cancelled = fetchAllCommittees(scope, createMockContext({ signal: controller.signal }));
+    const cancellation = expect(cancelled).rejects.toMatchObject({
+      code: JsonRpcErrorCode.RequestCancelled,
+    });
+    await started.promise;
+    controller.abort();
+    const independent = fetchAllCommittees(scope, createMockContext());
+    release.resolve();
+    await cancellation;
+    const roster = await independent;
+    expect(roster.data).toHaveLength(202);
+    expect(await fetchAllCommittees(scope, createMockContext())).toEqual(roster);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('fails the roster with the classified error when one chamber list fails, with no partial roster', async () => {
     serve(LISTS, {
       '/v3/committee/senate': () =>
@@ -267,5 +343,9 @@ describe('fetchAllCommittees', () => {
     expect(upstream.requests.filter((key) => key.startsWith('/v3/committee/senate'))).toEqual([
       '/v3/committee/senate?offset=0',
     ]);
+    serve(LISTS);
+    const recovered = await fetchAllCommittees({}, createMockContext());
+    expect(codesOf(recovered.data).toSorted()).toEqual(EVERY_CODE);
+    expect(upstream.requests).toHaveLength(3);
   });
 });

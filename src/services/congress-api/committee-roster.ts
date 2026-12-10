@@ -8,19 +8,35 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError, notFound } from '@cyanheads/mcp-ts-core/errors';
+import {
+  JsonRpcErrorCode,
+  McpError,
+  notFound,
+  requestCancelled,
+} from '@cyanheads/mcp-ts-core/errors';
 
-import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
+import {
+  type CongressApiService,
+  getCongressApi,
+} from '@/services/congress-api/congress-api-service.js';
 import type { Chamber } from '@/services/congress-api/types.js';
 
 type ApiRecord = Record<string, unknown>;
 
 const PAGE_SIZE = 250;
+const ROSTER_TTL_MS = 5 * 60 * 1000;
+const MAX_CACHED_SCOPES = 32;
 
 /** The chamber lists the cross-chamber roster is read from. */
 const CHAMBERS = ['house', 'senate', 'joint'] as const satisfies readonly Chamber[];
 
 type RosterScope = { congress?: number | undefined; chamber?: Chamber | undefined };
+type Roster = { data: ApiRecord[]; pagination: { count: number; nextOffset: null } };
+type CachedRoster = { roster: Roster; expiresAt: number; loadOrder: number };
+
+/** Roster entries belong to the API client that served them. Concurrent misses keep their own call context. */
+const rosterCaches = new WeakMap<CongressApiService, Map<string, CachedRoster>>();
+let nextLoadOrder = 0;
 
 /** The chamber a code's first letter names (h=House, s=Senate, j=Joint); undefined for any other letter. */
 export function inferChamberFromCode(code: string): Chamber | undefined {
@@ -63,14 +79,42 @@ export function rosterChamber(record: ApiRecord): Chamber | undefined {
  * with no chamber or congress is read as the three chamber lists, concurrently,
  * and any scope whose pages repeat a row is read again at its boundaries.
  */
-export async function fetchAllCommittees(params: RosterScope, ctx: Context) {
+export async function fetchAllCommittees(params: RosterScope, ctx: Context): Promise<Roster> {
+  if (ctx.signal?.aborted) throw requestCancelled('The committee roster read was cancelled.');
+  const api = getCongressApi();
+  let cache = rosterCaches.get(api);
+  if (!cache) {
+    cache = new Map();
+    rosterCaches.set(api, cache);
+  }
+
+  const key = `${params.congress ?? ''}/${params.chamber ?? ''}`;
+  const cached = cache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return structuredClone(cached.roster);
+
+  const loadOrder = ++nextLoadOrder;
   const scopes =
     params.chamber === undefined && params.congress === undefined
-      ? await Promise.all(CHAMBERS.map((chamber) => fetchScope({ chamber }, ctx)))
-      : [await fetchScope(params, ctx)];
+      ? await Promise.all(CHAMBERS.map((chamber) => fetchScope(api, { chamber }, ctx)))
+      : [await fetchScope(api, params, ctx)];
+  if (ctx.signal?.aborted) throw requestCancelled('The committee roster read was cancelled.');
+
   const data = distinctRows(scopes.flatMap((scope) => scope.data)).toSorted(newestFirst);
   const count = scopes.reduce((total, scope) => total + scope.count, 0);
-  return { data, pagination: { count, nextOffset: null } };
+  const roster: Roster = { data, pagination: { count, nextOffset: null } };
+  if (scopes.every((scope) => scope.complete) && (cache.get(key)?.loadOrder ?? 0) < loadOrder) {
+    const now = Date.now();
+    for (const [cachedKey, entry] of cache) {
+      if (entry.expiresAt <= now) cache.delete(cachedKey);
+    }
+    cache.delete(key);
+    if (cache.size >= MAX_CACHED_SCOPES) {
+      const oldest = cache.keys().next();
+      if (!oldest.done) cache.delete(oldest.value);
+    }
+    cache.set(key, { roster: structuredClone(roster), expiresAt: now + ROSTER_TTL_MS, loadOrder });
+  }
+  return roster;
 }
 
 /**
@@ -80,18 +124,21 @@ export async function fetchAllCommittees(params: RosterScope, ctx: Context) {
  * centred on it, which holds the whole group, and the rows it adds are kept.
  */
 async function fetchScope(
+  api: CongressApiService,
   scope: RosterScope,
   ctx: Context,
-): Promise<{ data: ApiRecord[]; count: number }> {
-  const api = getCongressApi();
+): Promise<{ data: ApiRecord[]; count: number; complete: boolean }> {
   const pages: ApiRecord[][] = [];
   const boundaries: number[] = [];
   let count = 0;
+  let consistent = true;
 
   for (let offset = 0; ; ) {
     const page = await api.listCommittees({ ...scope, limit: PAGE_SIZE, offset }, ctx);
-    pages.push(page.data as ApiRecord[]);
+    if (offset > 0 && page.pagination.count !== count) consistent = false;
     count = page.pagination.count;
+    if (page.data.length !== Math.min(PAGE_SIZE, count - offset)) consistent = false;
+    pages.push(page.data);
     if (page.pagination.nextOffset == null) break;
     offset = page.pagination.nextOffset;
     boundaries.push(offset);
@@ -99,21 +146,43 @@ async function fetchScope(
 
   const read = pages.flat();
   const data = distinctRows(read);
-  if (data.length === read.length) return { data, count };
+  if (data.length === read.length) return scopedRoster(data, count, consistent);
 
   const centred = await Promise.all(
     boundaries.map((boundary) =>
       api.listCommittees({ ...scope, limit: PAGE_SIZE, offset: boundary - PAGE_SIZE / 2 }, ctx),
     ),
   );
-  const repaired = distinctRows([...data, ...centred.flatMap((page) => page.data as ApiRecord[])]);
+  const repaired = distinctRows([...data, ...centred.flatMap((page) => page.data)]);
   ctx.log.info('Committee roster re-read at its page boundaries', {
     ...scope,
     boundaries,
     repeatedRows: read.length - data.length,
     restoredRows: repaired.length - data.length,
   });
-  return { data: repaired, count };
+  return scopedRoster(
+    repaired,
+    count,
+    consistent && centred.every((page) => page.pagination.count === count),
+  );
+}
+
+/** Check per-scope completeness before cross-chamber de-duplication. Sparse results still follow the live path. */
+function scopedRoster(data: ApiRecord[], count: number, consistent: boolean) {
+  return {
+    data,
+    count,
+    complete:
+      consistent &&
+      data.length === count &&
+      new Set(
+        data.flatMap((row) =>
+          typeof row.systemCode === 'string' && row.systemCode.length > 0
+            ? [row.systemCode.toLowerCase()]
+            : [],
+        ),
+      ).size === count,
+  };
 }
 
 /** `rows` with each `systemCode` kept at its first appearance. */
