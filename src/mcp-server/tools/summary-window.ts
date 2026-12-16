@@ -182,6 +182,7 @@ export function windowSummaryPage(
 export interface SummaryContinuation {
   billNumber: number | string;
   billType: string;
+  characterLimit?: number | undefined;
   characterOffset: number;
   congress: number | string;
   versionCode?: string | undefined;
@@ -202,6 +203,9 @@ export function summaryContinuationCall(continuation: SummaryContinuation): stri
     billNumber: String(continuation.billNumber),
     ...(continuation.versionCode ? { versionCode: continuation.versionCode } : {}),
     characterOffset: continuation.characterOffset,
+    ...(continuation.characterLimit !== undefined
+      ? { characterLimit: continuation.characterLimit }
+      : {}),
   };
   return `congressgov_bill_lookup ${JSON.stringify(args)}`;
 }

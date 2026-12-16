@@ -263,12 +263,47 @@ describe('tool catalog contract', () => {
     /** Re-describing a defaulted field must not drop its default or its bounds. */
     expect(properties.characterOffset).toMatchObject({ default: 0, minimum: 0 });
     expect(properties.characterLimit).toMatchObject({
-      default: 25_000,
+      type: 'integer',
       minimum: 1,
       maximum: Number.MAX_SAFE_INTEGER,
     });
+    expect(properties.characterLimit).not.toHaveProperty('default');
+    expect(advertised?.inputSchema?.required ?? []).not.toContain('characterLimit');
     expect(properties.characterLimit?.description).toContain("'summaries'");
+    expect(properties.characterLimit?.description).toContain("'content'");
+    expect(properties.characterLimit?.description).toContain('5000');
+    expect(properties.characterLimit?.description).toContain('25000');
     expect(properties.characterLimit?.description).toContain('100000');
+
+    for (const contentTool of [
+      amendmentLookupTool,
+      committeeReportsTool,
+      crsReportsTool,
+      dailyRecordTool,
+      hearingsTool,
+    ]) {
+      const other = tools.find(({ name }) => name === contentTool.name);
+      expect(other?.inputSchema?.properties?.characterLimit, contentTool.name).toMatchObject({
+        default: 25_000,
+        minimum: 1,
+        maximum: Number.MAX_SAFE_INTEGER,
+      });
+    }
+
+    for (const contentTool of [
+      billLookupTool,
+      amendmentLookupTool,
+      committeeReportsTool,
+      crsReportsTool,
+      dailyRecordTool,
+      hearingsTool,
+    ]) {
+      const findSchema = tools.find(({ name }) => name === contentTool.name)?.inputSchema
+        ?.properties?.find;
+      expect(findSchema, contentTool.name).toMatchObject({ type: 'string', minLength: 2 });
+      expect(findSchema, contentTool.name).not.toHaveProperty('pattern');
+      expect(findSchema?.description, contentTool.name).toContain('[[Page ...]]');
+    }
   });
 
   it('advertises a law citation pattern a client can apply without flags', () => {

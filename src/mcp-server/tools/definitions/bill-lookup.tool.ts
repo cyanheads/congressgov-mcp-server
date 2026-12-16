@@ -4,7 +4,6 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
 
 import { formatBills } from '@/mcp-server/tools/format-helpers.js';
 import { recordedRollVote, recordedRollVoteSchema } from '@/mcp-server/tools/roll-vote-pointer.js';
@@ -22,14 +21,19 @@ import {
   clampCharacterLimit,
   clampPageLimit,
   congressErrorContracts,
+  DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS,
+  DEFAULT_CONTENT_CHARACTERS,
+  DEFAULT_SUMMARY_TEXT_CHARACTERS,
   documentErrorContracts,
   documentFormatInput,
   documentWindowInput,
   documentWindowQuery,
   identityErrorContracts,
+  invalidDateRangeErrorContract,
   listEnrichment,
   listOrDetail,
   MAX_CONTENT_CHARACTERS,
+  missingIdentityErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
@@ -97,9 +101,15 @@ const billOutput = listOrDetail(
 
 export const billLookupTool = tool('congressgov_bill_lookup', {
   title: 'Congress.gov Bill Lookup',
-  description: `Browse and retrieve U.S. legislative bill data from Congress.gov. Discover bills by filtering on congress, bill type, and date range — there is no keyword search. Use 'list' to browse (requires congress, defaults to most-recently-updated first), 'get' for full bill detail (sponsor, policy area, CBO estimates, law info), or drill into a specific bill with 'actions', 'amendments', 'cosponsors', 'committees', 'subjects', 'summaries', 'text', 'titles', or 'related' (each requires congress + billType + billNumber). 'text' lists the published versions and their format URLs; 'content' then reads one version's actual text, a bounded character window at a time. 'summaries' takes an optional versionCode selector and returns each row's text a bounded character window at a time — a row past the window carries textTotalCharacters/textTruncated/textNextOffset, and characterOffset reads on from there. An 'actions' row that records a roll call vote carries rollVote — the chamber, congress, session, and voteNumber congressgov_roll_votes takes to return that vote and each member's position. An 'amendments' row's type and number, with congress, are the amendmentType and amendmentNumber congressgov_amendment_lookup takes to return that amendment's sponsor, actions, cosponsors, and text.`,
+  description: `Browse and retrieve U.S. legislative bill data from Congress.gov. Discover bills by filtering on congress, bill type, and date range — there is no keyword search. Use 'list' to browse (requires congress, defaults to most-recently-updated first), 'get' for full bill detail (sponsor, policy area, CBO estimates, law info), or drill into a specific bill with 'actions', 'amendments', 'cosponsors', 'committees', 'subjects', 'summaries', 'text', 'titles', or 'related' (each requires congress + billType + billNumber). 'text' lists the published versions and their format URLs; 'content' then reads one version's actual text, a bounded character window at a time (default ${DEFAULT_CONTENT_CHARACTERS} characters). 'summaries' takes an optional versionCode selector and returns each row's text a bounded character window at a time (default ${DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS} characters per row when versionCode is omitted, ${DEFAULT_SUMMARY_TEXT_CHARACTERS} when versionCode is supplied) — a row past the window carries textTotalCharacters/textTruncated/textNextOffset, and characterOffset reads on from there. An 'actions' row that records a roll call vote carries rollVote — the chamber, congress, session, and voteNumber congressgov_roll_votes takes to return that vote and each member's position. An 'amendments' row's type and number, with congress, are the amendmentType and amendmentNumber congressgov_amendment_lookup takes to return that amendment's sponsor, actions, cosponsors, and text.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  errors: [...congressErrorContracts, ...documentErrorContracts, ...identityErrorContracts],
+  errors: [
+    ...congressErrorContracts,
+    ...documentErrorContracts,
+    ...identityErrorContracts,
+    missingIdentityErrorContract,
+    invalidDateRangeErrorContract,
+  ],
   inputAliases: { type: 'billType', number: 'billNumber' },
   input: z.object({
     operation: OperationEnum.describe('Which data to retrieve.'),
@@ -114,13 +124,13 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
       .string()
       .optional()
       .describe(
-        "Start of date range filter (ISO 8601), for 'list' only. Filters by the bill's update date — when Congress.gov last touched the record — not by the bill's latest legislative action. Other operations ignore it and say so in the notice.",
+        "Start of date range filter (ISO 8601 date, e.g. 2026-05-01, or UTC date-time, e.g. 2026-05-01T00:00:00Z; a plain date expands to T00:00:00Z), for 'list' only. Filters by the bill's update date — when Congress.gov last touched the record — not by the bill's latest legislative action. Other operations ignore it and say so in the notice.",
       ),
     toDateTime: z
       .string()
       .optional()
       .describe(
-        "End of date range filter (ISO 8601), for 'list' only. Same field semantics as fromDateTime.",
+        "End of date range filter (ISO 8601 date, e.g. 2026-05-01, or UTC date-time, e.g. 2026-05-01T23:59:59Z; a plain date expands to T23:59:59Z), for 'list' only. Same field semantics as fromDateTime.",
       ),
     order: z
       .enum(['recent', 'oldest'])
@@ -149,9 +159,12 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
     characterOffset: documentWindowInput.characterOffset.describe(
       "First character to return, 0-based — of the document on 'content', and of every returned row's summary text on 'summaries'. Offsets are exact and are never snapped to a section or paragraph break, so feeding back the response's nextOffset (or a summary row's textNextOffset) walks the whole text with every character returned exactly once.",
     ),
-    characterLimit: documentWindowInput.characterLimit.describe(
-      `Characters requested for the document on 'content' or for each row's text on 'summaries'. The server serves up to ${MAX_CONTENT_CHARACTERS} characters per window and accepts larger requests by capping them.`,
-    ),
+    characterLimit: documentWindowInput.characterLimit
+      .unwrap()
+      .optional()
+      .describe(
+        `Characters requested for the document on 'content' or for each row's text on 'summaries'. Defaults to ${DEFAULT_CONTENT_CHARACTERS} on 'content', ${DEFAULT_SUMMARY_TEXT_CHARACTERS} on 'summaries' when versionCode is supplied, and ${DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS} on 'summaries' when versionCode is omitted. The server serves up to ${MAX_CONTENT_CHARACTERS} characters per window and accepts larger requests by capping them.`,
+      ),
   }),
   output: billOutput,
   enrichment: listEnrichment,
@@ -207,7 +220,8 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
     }
 
     if (!input.billType || !input.billNumber) {
-      throw validationError(
+      throw ctx.fail(
+        'missing_identity',
         `The '${input.operation}' operation requires congress, billType, and billNumber. Use 'list' first to find the bill, then request its ${input.operation}.`,
         { operation: input.operation, billType: input.billType, billNumber: input.billNumber },
       );
@@ -291,7 +305,10 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
         {
           url,
           characterOffset: input.characterOffset,
-          characterLimit: clampCharacterLimit(ctx, input.characterLimit),
+          characterLimit: clampCharacterLimit(
+            ctx,
+            input.characterLimit ?? DEFAULT_CONTENT_CHARACTERS,
+          ),
           find: input.find,
           reading: 'gpo',
         },
@@ -364,9 +381,13 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
         };
       }
 
+      const defaultSummaryLimit = versionCode
+        ? DEFAULT_SUMMARY_TEXT_CHARACTERS
+        : DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS;
+      const characterLimit = clampCharacterLimit(ctx, input.characterLimit ?? defaultSummaryLimit);
       const bounded = windowSummaryPage(page, {
         characterOffset: input.characterOffset,
-        characterLimit: clampCharacterLimit(ctx, input.characterLimit),
+        characterLimit,
       });
 
       if (bounded.offsetPastEnd) {
@@ -427,6 +448,7 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
         `No summaries found for ${input.billType.toUpperCase()} ${billNumber}.`,
       );
 
+      const continuationLimit = input.characterLimit !== undefined ? characterLimit : undefined;
       const notice = summaryWindowNotice(bounded, (row) =>
         summaryContinuationCall({
           congress: input.congress,
@@ -434,6 +456,7 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
           billNumber,
           versionCode: typeof row.row.versionCode === 'string' ? row.row.versionCode : versionCode,
           characterOffset: row.nextOffset ?? 0,
+          characterLimit: continuationLimit,
         }),
       );
       if (notice) addNotice(ctx, notice);

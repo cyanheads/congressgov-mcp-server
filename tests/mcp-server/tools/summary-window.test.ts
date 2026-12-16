@@ -309,6 +309,41 @@ describe('summaryContinuationCall', () => {
       'congressgov_bill_lookup {"operation":"summaries","congress":119,"billType":"sconres","billNumber":"38","characterOffset":0}',
     );
   });
+
+  it('emits characterLimit only when defined', () => {
+    expect(
+      summaryContinuationCall({
+        congress: 119,
+        billType: 'HR',
+        billNumber: 1,
+        versionCode: '49',
+        characterOffset: 5_000,
+        characterLimit: 12_000,
+      }),
+    ).toBe(
+      'congressgov_bill_lookup {"operation":"summaries","congress":119,"billType":"hr","billNumber":"1","versionCode":"49","characterOffset":5000,"characterLimit":12000}',
+    );
+    expect(
+      summaryContinuationCall({
+        congress: 119,
+        billType: 'HR',
+        billNumber: 1,
+        characterOffset: 25_000,
+        characterLimit: 25_000,
+      }),
+    ).toBe(
+      'congressgov_bill_lookup {"operation":"summaries","congress":119,"billType":"hr","billNumber":"1","characterOffset":25000,"characterLimit":25000}',
+    );
+    expect(
+      summaryContinuationCall({
+        congress: 119,
+        billType: 'HR',
+        billNumber: 1,
+        characterOffset: 5_000,
+        characterLimit: undefined,
+      }),
+    ).not.toContain('characterLimit');
+  });
 });
 
 describe('summaryWindowNotice', () => {

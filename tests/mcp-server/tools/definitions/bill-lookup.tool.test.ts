@@ -20,6 +20,7 @@ vi.mock('@/config/server-config.js', () => ({
 
 import { billLookupTool } from '@/mcp-server/tools/definitions/bill-lookup.tool.js';
 import {
+  DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS,
   DEFAULT_CONTENT_CHARACTERS,
   DEFAULT_SUMMARY_TEXT_CHARACTERS,
 } from '@/mcp-server/tools/tool-helpers.js';
@@ -624,7 +625,10 @@ describe('billLookupTool', () => {
         pagination: { count: 12, nextOffset: null },
       });
 
-      const result = await billLookupTool.handler(summariesInput({ limit: 12 }), ctx);
+      const result = await billLookupTool.handler(
+        summariesInput({ limit: 12, characterLimit: DEFAULT_SUMMARY_TEXT_CHARACTERS }),
+        ctx,
+      );
 
       expect(JSON.stringify(result.data).length).toBeGreaterThan(70_000);
       expect(result.data).toEqual(rows);
@@ -658,12 +662,13 @@ describe('billLookupTool', () => {
         expect(row).toMatchObject({
           textTotalCharacters: lengths[index],
           textTruncated: true,
-          textNextOffset: DEFAULT_SUMMARY_TEXT_CHARACTERS,
+          textNextOffset: DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS,
         });
       }
       const notice = (result.structuredContent as { notice: string }).notice;
       expect(notice).toMatch(/^Summary text on row 1 runs 104,405 characters; /);
       expect(notice).toContain('5 rows on this page carry windowed text');
+      expect(notice).not.toContain('characterLimit');
       expect(notice).not.toMatch(/budget|rows requested/);
       const content = joinText(result.content as Array<{ type: string; text?: string }>);
       expect(content).toContain('Version 0');
@@ -723,6 +728,98 @@ describe('billLookupTool', () => {
         billNumber: '2882',
         characterOffset: 25_000,
       });
+    });
+
+    it('defaults to 5,000 characters when characterLimit and versionCode are omitted or blank', async () => {
+      for (const versionCode of [undefined, '', '   ']) {
+        mockApi.getBillSubResource.mockResolvedValue({
+          data: [
+            summaryRow('00', 'Introduced in House', DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS),
+            summaryRow('49', 'Public Law', DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS + 1_500),
+          ],
+          pagination: { count: 2, nextOffset: null },
+        });
+        const result = await runToolContract(billLookupTool, {
+          operation: 'summaries',
+          congress: 119,
+          billType: 'hr',
+          billNumber: 1,
+          ...(versionCode !== undefined ? { versionCode } : {}),
+        });
+        expect(result.isError).toBeFalsy();
+        const structured = result.structuredContent as {
+          data: Array<Record<string, unknown>>;
+          notice: string;
+        };
+        expect(structured.data[0]).not.toHaveProperty('textTotalCharacters');
+        expect(structured.data[1]).toMatchObject({
+          textTotalCharacters: DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS + 1_500,
+          textTruncated: true,
+          textNextOffset: DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS,
+        });
+        expect(structured.notice).toBe(
+          'Summary text on row 2 runs 6,500 characters; characters 1–5,000 returned. Continue with: congressgov_bill_lookup {"operation":"summaries","congress":119,"billType":"hr","billNumber":"1","versionCode":"49","characterOffset":5000}',
+        );
+        expect(joinText(result.content)).toContain('characters 1–5,000 of 6,500');
+      }
+    });
+
+    it('forwards explicit and clamped characterLimit in summary continuations only when supplied', async () => {
+      mockApi.getBillSubResource.mockResolvedValue({
+        data: [summaryRow('49', 'Public Law', 120_000)],
+        pagination: { count: 1, nextOffset: null },
+      });
+
+      const explicit = await runToolContract(billLookupTool, {
+        operation: 'summaries',
+        congress: 119,
+        billType: 'hr',
+        billNumber: 1,
+        characterLimit: 12_000,
+      });
+      expect((explicit.structuredContent as { notice: string }).notice).toContain(
+        '{"operation":"summaries","congress":119,"billType":"hr","billNumber":"1","versionCode":"49","characterOffset":12000,"characterLimit":12000}',
+      );
+
+      const clamped = await runToolContract(billLookupTool, {
+        operation: 'summaries',
+        congress: 119,
+        billType: 'hr',
+        billNumber: 1,
+        versionCode: '49',
+        characterLimit: 150_000,
+      });
+      const clampedNotice = (clamped.structuredContent as { notice: string }).notice;
+      expect(clampedNotice).toContain(
+        'Requested characterLimit 150000; serving up to 100000 characters per window.',
+      );
+      expect(clampedNotice).toContain(
+        '{"operation":"summaries","congress":119,"billType":"hr","billNumber":"1","versionCode":"49","characterOffset":100000,"characterLimit":100000}',
+      );
+
+      const byVersion = await runToolContract(billLookupTool, {
+        operation: 'summaries',
+        congress: 119,
+        billType: 'hr',
+        billNumber: 1,
+        versionCode: '49',
+      });
+      const byVersionNotice = (byVersion.structuredContent as { notice: string }).notice;
+      expect(byVersionNotice).toContain('"characterOffset":25000}');
+      expect(byVersionNotice).not.toContain('characterLimit');
+    });
+
+    it('emits no ignored-input notice for characterLimit on other operations', async () => {
+      mockApi.listBills.mockResolvedValue({
+        data: [{ number: '1' }],
+        pagination: { count: 1, nextOffset: null },
+      });
+      const list = await runToolContract(billLookupTool, {
+        operation: 'list',
+        congress: 119,
+        characterLimit: 1_000,
+      });
+      expect(list.structuredContent).not.toHaveProperty('notice');
     });
 
     it('ignores versionCode on the other sub-resource operations', async () => {
@@ -904,7 +1001,7 @@ describe('billLookupTool', () => {
             congress: 118,
             billType: 'hr',
             billNumber: 2,
-            toDateTime: '2024-12-31',
+            toDateTime: '2024-12-31T23:59:59',
           }),
           ctx,
         ),
@@ -920,18 +1017,23 @@ describe('billLookupTool', () => {
   });
 
   describe('document window inputs', () => {
-    it('keeps the shared defaults after the summaries-aware descriptions', () => {
+    it('leaves characterLimit unset until the operation selects its default', () => {
       const input = billLookupTool.input.parse({ operation: 'list', congress: 118 });
       expect(input.characterOffset).toBe(0);
-      expect(input.characterLimit).toBe(DEFAULT_CONTENT_CHARACTERS);
+      expect(input.characterLimit).toBeUndefined();
     });
 
-    it('describes both operations that read the window', () => {
+    it('describes both operations and both defaults that read the window', () => {
       const shape = billLookupTool.input.shape;
       expect(shape.characterOffset.description).toContain("'summaries'");
       expect(shape.characterOffset.description).toContain("'content'");
       expect(shape.characterLimit.description).toContain("'summaries'");
+      expect(shape.characterLimit.description).toContain("'content'");
+      expect(shape.characterLimit.description).toContain('5000');
+      expect(shape.characterLimit.description).toContain('25000');
       expect(shape.characterLimit.description).toContain('100000');
+      expect(billLookupTool.description).toContain('5000');
+      expect(billLookupTool.description).toContain('25000');
     });
   });
 });
@@ -1026,16 +1128,41 @@ describe('billLookupTool — actions roll vote pointer (issue #102)', () => {
     });
   });
 
-  it('gives H.R. 2029 (114th) House rows none — Congress.gov serves House votes from the 115th — and its Senate rows one', async () => {
+  it('points H.R. 2029 (114th) House and Senate rows, and omits H.R. 1 (108th) House rows while keeping Senate', async () => {
+    const house703 = { ...house369, recordedVotes: [recorded('House', 114, 1, 703)] };
     const house705 = { ...house369, recordedVotes: [recorded('House', 114, 1, 705)] };
     const senate339 = { ...senate314, recordedVotes: [recorded('Senate', 114, 1, 339)] };
-    const [house, senate] = await actionsOf(114, 2029, [house705, senate339]);
-    expect(house).toEqual(house705);
-    expect(senate?.rollVote).toEqual({
+    const [h703, h705, s339] = await actionsOf(114, 2029, [house703, house705, senate339]);
+    expect(h703?.rollVote).toEqual({
+      chamber: 'house',
+      congress: 114,
+      session: 1,
+      voteNumber: 703,
+    });
+    expect(h705?.rollVote).toEqual({
+      chamber: 'house',
+      congress: 114,
+      session: 1,
+      voteNumber: 705,
+    });
+    expect(s339?.rollVote).toEqual({
       chamber: 'senate',
       congress: 114,
       session: 1,
       voteNumber: 339,
+    });
+
+    const house669 = { ...house369, recordedVotes: [recorded('House', 108, 1, 669)] };
+    const house670 = { ...house369, recordedVotes: [recorded('House', 108, 1, 670)] };
+    const senate459 = { ...senate314, recordedVotes: [recorded('Senate', 108, 1, 459)] };
+    const [h669, h670, s459] = await actionsOf(108, 1, [house669, house670, senate459]);
+    expect(h669).toEqual(house669);
+    expect(h670).toEqual(house670);
+    expect(s459?.rollVote).toEqual({
+      chamber: 'senate',
+      congress: 108,
+      session: 1,
+      voteNumber: 459,
     });
   });
 
@@ -1280,5 +1407,41 @@ describe("billLookupTool — 'text' rows carry the index 'content' reads", () =>
         pagination: { count: 6, nextOffset: null },
       }),
     ).toThrow();
+  });
+
+  it("defaults 'content' characterLimit to 25,000 when omitted", async () => {
+    const longDoc = 'b'.repeat(DEFAULT_CONTENT_CHARACTERS + 1_000);
+    const url = PUBLIC_LAW.formats[0]!.url;
+    const fetchSpy = vi.fn((input: string | URL | Request) => {
+      const parsed = new URL(input instanceof Request ? input.url : String(input));
+      if (parsed.pathname === '/v3/bill/119/hr/1/text') {
+        return Promise.resolve(
+          new Response(JSON.stringify(textVersionsBody(parsed, ENACTED_PAGED, PUBLIC_LAW)), {
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }
+      if (parsed.href === url) {
+        return Promise.resolve(
+          new Response(`<pre>${longDoc}</pre>`, { headers: { 'content-type': 'text/html' } }),
+        );
+      }
+      return Promise.reject(new Error(`unmocked fetch: ${parsed.href}`));
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    initCongressDocuments();
+
+    const result = await content('enacted', 5);
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      content: {
+        offset: 0,
+        nextOffset: DEFAULT_CONTENT_CHARACTERS,
+        truncated: true,
+        totalCharacters: longDoc.length,
+        text: 'b'.repeat(DEFAULT_CONTENT_CHARACTERS),
+      },
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 });

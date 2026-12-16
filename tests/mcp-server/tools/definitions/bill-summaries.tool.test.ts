@@ -325,5 +325,40 @@ describe('billSummariesTool', () => {
       expect(notice).toContain('characters 1–');
       expect(notice).not.toContain('Continue with:');
     });
+
+    it('passes characterLimit 25000 in the continuation only when versionCode is absent or blank', async () => {
+      for (const versionCode of [undefined, '', '   ']) {
+        const base = summaryRow(7, DEFAULT_SUMMARY_TEXT_CHARACTERS + 2_000);
+        const row =
+          versionCode === undefined
+            ? (({ versionCode: _vc, ...rest }) => rest)(base)
+            : { ...base, versionCode };
+        mockApi.listSummaries.mockResolvedValue({
+          data: [row],
+          pagination: { count: 1, nextOffset: null },
+        });
+
+        const result = await runToolContract(billSummariesTool, {});
+        expect(result.isError).toBeFalsy();
+        const notice = (result.structuredContent as { notice: string }).notice;
+        expect(notice).toContain(
+          `Continue with: congressgov_bill_lookup {"operation":"summaries","congress":119,"billType":"hr","billNumber":"1007","characterOffset":${DEFAULT_SUMMARY_TEXT_CHARACTERS},"characterLimit":${DEFAULT_SUMMARY_TEXT_CHARACTERS}}`,
+        );
+        expect(joinText(result.content)).toContain(
+          `next characterOffset: ${DEFAULT_SUMMARY_TEXT_CHARACTERS}`,
+        );
+        expect(continuationFromNotice(notice).characterLimit).toBe(DEFAULT_SUMMARY_TEXT_CHARACTERS);
+      }
+
+      mockApi.listSummaries.mockResolvedValue({
+        data: [summaryRow(7, DEFAULT_SUMMARY_TEXT_CHARACTERS + 2_000)],
+        pagination: { count: 1, nextOffset: null },
+      });
+      const withCode = await runToolContract(billSummariesTool, {});
+      expect((withCode.structuredContent as { notice: string }).notice).not.toContain(
+        'characterLimit',
+      );
+      expect(billSummariesTool.description).toContain(String(DEFAULT_SUMMARY_TEXT_CHARACTERS));
+    });
   });
 });

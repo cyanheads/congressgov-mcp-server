@@ -4,7 +4,6 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
 
 import { formatSummaries } from '@/mcp-server/tools/format-helpers.js';
 import {
@@ -18,8 +17,11 @@ import {
   buildEffectiveQuery,
   clampPageLimit,
   congressErrorContracts,
+  DEFAULT_SUMMARY_TEXT_CHARACTERS,
+  invalidDateRangeErrorContract,
   listEnrichment,
   listOutput,
+  missingScopeErrorContract,
   normalizeOptionalString,
   notifyIfNoMatches,
   pageLimitInput,
@@ -33,9 +35,9 @@ const DEFAULT_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const billSummariesTool = tool('congressgov_bill_summaries', {
   title: 'Congress.gov Bill Summaries',
-  description: `Browse recent CRS (Congressional Research Service) bill summaries — plain-language summaries of bills at each legislative stage, useful for answering "what's happening in Congress?". The fromDateTime/toDateTime filters apply to the summary's update time, not the bill's action date, so results include recently rewritten summaries of older bills. Defaults to summaries updated in the last 7 days. Each item shows both the bill's action date and the summary update date. A page returns limit rows, and a summary longer than the per-row window arrives as an exact character window carrying textTotalCharacters/textTruncated/textNextOffset; pagination.nextOffset continues the page and a row's textNextOffset continues its text. For summaries of one specific bill — and to read a windowed summary to the end — use congressgov_bill_lookup with operation='summaries' instead.`,
+  description: `Browse recent CRS (Congressional Research Service) bill summaries — plain-language summaries of bills at each legislative stage, useful for answering "what's happening in Congress?". The fromDateTime/toDateTime filters apply to the summary's update time, not the bill's action date, so results include recently rewritten summaries of older bills. Defaults to summaries updated in the last 7 days. Each item shows both the bill's action date and the summary update date. A page returns limit rows, and a summary longer than the ${DEFAULT_SUMMARY_TEXT_CHARACTERS}-character per-row window arrives as an exact character window carrying textTotalCharacters/textTruncated/textNextOffset; pagination.nextOffset continues the page and a row's textNextOffset continues its text. For summaries of one specific bill — and to read a windowed summary to the end — use congressgov_bill_lookup with operation='summaries' instead.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  errors: congressErrorContracts,
+  errors: [...congressErrorContracts, missingScopeErrorContract, invalidDateRangeErrorContract],
   input: z.object({
     congress: z
       .number()
@@ -50,13 +52,13 @@ export const billSummariesTool = tool('congressgov_bill_summaries', {
       .string()
       .optional()
       .describe(
-        'Start of date range (ISO 8601), filtered on the summary update time. Defaults to 7 days ago if neither date param is set.',
+        'Start of date range (ISO 8601 date, e.g. 2026-05-01, or UTC date-time, e.g. 2026-05-01T00:00:00Z; a plain date expands to T00:00:00Z), filtered on the summary update time. Defaults to 7 days ago if neither date param is set.',
       ),
     toDateTime: z
       .string()
       .optional()
       .describe(
-        'End of date range (ISO 8601), filtered on the summary update time. Defaults to now.',
+        'End of date range (ISO 8601 date, e.g. 2026-05-01, or UTC date-time, e.g. 2026-05-01T23:59:59Z; a plain date expands to T23:59:59Z), filtered on the summary update time. Defaults to now.',
       ),
     limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
@@ -81,7 +83,8 @@ export const billSummariesTool = tool('congressgov_bill_summaries', {
     validateDateTimeRange(fromDateTimeInput, toDateTimeInput);
 
     if (input.billType && !input.congress) {
-      throw validationError(
+      throw ctx.fail(
+        'missing_scope',
         "The 'billType' filter requires 'congress'. Provide both or omit billType to browse across all types.",
         { field: 'congress', billType: input.billType },
       );
@@ -135,12 +138,17 @@ export const billSummariesTool = tool('congressgov_bill_summaries', {
       if (!bill || typeof bill !== 'object' || Array.isArray(bill)) return;
       const { congress, type, number } = bill as Record<string, unknown>;
       if (congress == null || type == null || number == null) return;
+      const versionCode =
+        typeof row.row.versionCode === 'string'
+          ? normalizeOptionalString(row.row.versionCode)
+          : undefined;
       return summaryContinuationCall({
         congress: Number(congress),
         billType: String(type),
         billNumber: String(number),
-        versionCode: typeof row.row.versionCode === 'string' ? row.row.versionCode : undefined,
+        versionCode,
         characterOffset: row.nextOffset ?? 0,
+        ...(versionCode === undefined ? { characterLimit: DEFAULT_SUMMARY_TEXT_CHARACTERS } : {}),
       });
     });
     if (notice) addNotice(ctx, notice);
