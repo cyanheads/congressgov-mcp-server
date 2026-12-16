@@ -22,6 +22,7 @@ import { committeeReportsTool } from '@/mcp-server/tools/definitions/committee-r
 import { crsReportsTool } from '@/mcp-server/tools/definitions/crs-reports.tool.js';
 import { dailyRecordTool } from '@/mcp-server/tools/definitions/daily-record.tool.js';
 import { enactedLawsTool } from '@/mcp-server/tools/definitions/enacted-laws.tool.js';
+import { hearingsTool } from '@/mcp-server/tools/definitions/hearings.tool.js';
 import { memberLookupTool } from '@/mcp-server/tools/definitions/member-lookup.tool.js';
 import { rollVotesTool } from '@/mcp-server/tools/definitions/roll-votes.tool.js';
 import { searchBillsTool } from '@/mcp-server/tools/definitions/search-bills.tool.js';
@@ -219,7 +220,7 @@ describe('billLookupTool — handler validation', () => {
     const input = billLookupTool.input.parse({
       operation: 'list',
       congress: 118,
-      fromDateTime: '2024-01-01',
+      fromDateTime: '2024-01-01T00:00:00',
     });
     await expect(billLookupTool.handler(input, ctx)).rejects.toThrow(/ISO 8601/);
   });
@@ -431,7 +432,7 @@ describe('committeeLookupTool — handler validation', () => {
       const input = committeeLookupTool.input.parse({
         operation,
         ...rest,
-        fromDateTime: '2025-03-01',
+        fromDateTime: '2025-03-01T00:00:00',
       });
       await expect(committeeLookupTool.handler(input, ctx)).rejects.toThrow(/ISO 8601/);
       expect(mockApi.listCommittees).not.toHaveBeenCalled();
@@ -721,6 +722,7 @@ describe('error contracts', () => {
     crs_reports: crsReportsTool,
     daily_record: dailyRecordTool,
     enacted_laws: enactedLawsTool,
+    hearings: hearingsTool,
     member_lookup: memberLookupTool,
     roll_votes: rollVotesTool,
     senate_nominations: senateNominationsTool,
@@ -739,6 +741,7 @@ describe('error contracts', () => {
     ['committee_reports', committeeReportsTool],
     ['crs_reports', crsReportsTool],
     ['daily_record', dailyRecordTool],
+    ['hearings', hearingsTool],
   ] as const)(
     '%s advertises the document error contract its content operation raises',
     (_name, contentTool) => {
@@ -752,6 +755,115 @@ describe('error contracts', () => {
           'offset_past_end',
         ]),
       );
+    },
+  );
+
+  const ARGUMENT_REFUSAL_REASONS = new Set([
+    'missing_identity',
+    'missing_scope',
+    'invalid_date_range',
+    'conflicting_identity',
+    'incompatible_chamber',
+    'invalid_filter',
+    'ambiguous_date',
+  ]);
+  const SERVICE_THROWN_REFUSALS = new Set([
+    'amendment_lookup.invalid_date_range',
+    'bill_lookup.invalid_date_range',
+    'bill_summaries.invalid_date_range',
+    'committee_lookup.invalid_date_range',
+    'committee_reports.invalid_date_range',
+    'crs_reports.invalid_date_range',
+    'senate_nominations.invalid_date_range',
+    'enacted_laws.conflicting_identity',
+  ]);
+  const EXPECTED_REFUSAL_SUBSETS: Record<keyof typeof contractTools, readonly string[]> = {
+    amendment_lookup: ['missing_identity', 'invalid_date_range'],
+    bill_lookup: ['missing_identity', 'invalid_date_range'],
+    bill_summaries: ['missing_scope', 'invalid_date_range'],
+    committee_lookup: [
+      'missing_identity',
+      'missing_scope',
+      'invalid_date_range',
+      'incompatible_chamber',
+    ],
+    committee_reports: ['missing_identity', 'invalid_date_range'],
+    crs_reports: ['missing_identity', 'invalid_date_range'],
+    daily_record: [
+      'missing_identity',
+      'invalid_date_range',
+      'conflicting_identity',
+      'ambiguous_date',
+    ],
+    enacted_laws: ['missing_identity', 'conflicting_identity'],
+    hearings: ['missing_identity', 'invalid_filter'],
+    member_lookup: ['missing_identity', 'missing_scope', 'invalid_filter'],
+    roll_votes: ['missing_identity'],
+    senate_nominations: ['missing_identity', 'invalid_date_range'],
+  };
+
+  for (const [name, contractTool] of Object.entries(contractTools) as Array<
+    [keyof typeof contractTools, (typeof contractTools)[keyof typeof contractTools]]
+  >) {
+    it(`${name} advertises only the argument-refusal reasons it can raise`, () => {
+      const entries = contractTool.errors ?? [];
+      const reasons = entries.map((entry) => entry.reason);
+      expect(new Set(reasons).size).toBe(reasons.length);
+      const declaredRefusals = reasons.filter((reason) => ARGUMENT_REFUSAL_REASONS.has(reason));
+      expect(declaredRefusals.toSorted()).toEqual(EXPECTED_REFUSAL_SUBSETS[name].toSorted());
+      for (const entry of entries) {
+        if (!ARGUMENT_REFUSAL_REASONS.has(entry.reason)) continue;
+        expect(entry.code, `${name}.${entry.reason}`).toBe(JsonRpcErrorCode.ValidationError);
+        expect(entry.retryable, `${name}.${entry.reason}`).toBe(false);
+        expect('severity' in entry ? entry.severity : undefined, `${name}.${entry.reason}`).toBe(
+          undefined,
+        );
+        expect(entry.when, `${name}.${entry.reason}`).toMatch(/[A-Za-z]\.$/);
+        expect(
+          entry.recovery.trim().split(/\s+/).filter(Boolean).length,
+          `${name}.${entry.reason}`,
+        ).toBeGreaterThanOrEqual(5);
+        expect('thrownBy' in entry ? entry.thrownBy : undefined, `${name}.${entry.reason}`).toBe(
+          SERVICE_THROWN_REFUSALS.has(`${name}.${entry.reason}`) ? 'service' : undefined,
+        );
+      }
+    });
+  }
+
+  it('leaves congressgov_search_bills error contract unchanged', () => {
+    expect((searchBillsTool.errors ?? []).map((entry) => entry.reason)).toEqual(['invalid_query']);
+  });
+
+  it.each([
+    ['amendment_lookup', amendmentLookupTool],
+    ['bill_lookup', billLookupTool],
+    ['bill_summaries', billSummariesTool],
+    ['committee_lookup', committeeLookupTool],
+    ['committee_reports', committeeReportsTool],
+    ['crs_reports', crsReportsTool],
+    ['senate_nominations', senateNominationsTool],
+  ] as const)(
+    '%s keeps fromDateTime/toDateTime as unconstrained strings describing both ISO 8601 forms',
+    (_name, dateTool) => {
+      const json = z.toJSONSchema(dateTool.input, { io: 'input' }) as {
+        properties: Record<
+          string,
+          { type?: string; pattern?: string; format?: string; description?: string }
+        >;
+      };
+      for (const [field, suffix] of [
+        ['fromDateTime', 'T00:00:00Z'],
+        ['toDateTime', 'T23:59:59Z'],
+      ] as const) {
+        const prop = json.properties[field];
+        expect(prop?.type).toBe('string');
+        expect(prop?.pattern).toBeUndefined();
+        expect(prop?.format).toBeUndefined();
+        expect(prop?.description).toContain('ISO 8601');
+        expect(prop?.description).toContain('date');
+        expect(prop?.description).toContain('date-time');
+        expect(prop?.description).toContain(suffix);
+      }
     },
   );
 });

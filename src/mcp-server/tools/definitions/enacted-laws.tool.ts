@@ -4,7 +4,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 
 import { formatLaws } from '@/mcp-server/tools/format-helpers.js';
 import {
@@ -16,6 +16,7 @@ import {
   lawNumberIdentifier,
   listEnrichment,
   listOrDetail,
+  missingIdentityErrorContract,
   notifyIfNoMatches,
   pageLimitInput,
   toLawNumber,
@@ -26,7 +27,20 @@ export const enactedLawsTool = tool('congressgov_enacted_laws', {
   title: 'Congress.gov Enacted Laws',
   description: `Browse enacted public and private laws from Congress.gov by congress and law type ('pub' for public laws, 'priv' for private). 'list' filters by enactment status and law type — the discovery path 'bill_lookup' does not offer. 'get' returns the origin bill record (sponsor, actions, summaries, text), with the public/private law citation on the bill's 'laws' array (e.g. {"number":"118-2","type":"Public Law"}).`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  errors: [...congressErrorContracts, ...identityErrorContracts],
+  errors: [
+    ...congressErrorContracts,
+    ...identityErrorContracts,
+    missingIdentityErrorContract,
+    {
+      code: JsonRpcErrorCode.ValidationError,
+      reason: 'conflicting_identity',
+      thrownBy: 'service',
+      retryable: false,
+      when: 'A law citation names a law type or congress that disagrees with the supplied arguments.',
+      recovery:
+        'Pass the congress and lawType named in the law citation, or remove the conflicting prefix from lawNumber.',
+    },
+  ],
   input: z.object({
     operation: z.enum(['list', 'get']).describe('Which data to retrieve.'),
     congress: z.number().int().positive().describe('Congress number.'),
@@ -82,7 +96,8 @@ export const enactedLawsTool = tool('congressgov_enacted_laws', {
     }
 
     if (!input.lawType || !input.lawNumber) {
-      throw validationError(
+      throw ctx.fail(
+        'missing_identity',
         "The 'get' operation requires lawType ('pub' or 'priv') and lawNumber. Use 'list' to browse laws by congress.",
         { lawType: input.lawType, lawNumber: input.lawNumber },
       );

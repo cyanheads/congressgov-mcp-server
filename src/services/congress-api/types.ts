@@ -221,6 +221,12 @@ export interface GetDailyIssuesParams extends PaginationParams {
   volumeNumber: number;
 }
 
+export interface GetDailyIssuesByDateParams {
+  day: number;
+  month: number;
+  year: number;
+}
+
 export interface GetDailyArticlesParams extends PaginationParams {
   issueNumber: number;
   volumeNumber: number;

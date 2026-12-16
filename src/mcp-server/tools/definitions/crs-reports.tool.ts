@@ -4,7 +4,6 @@
  */
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
 
 import { formatCrsReports } from '@/mcp-server/tools/format-helpers.js';
 import {
@@ -17,8 +16,10 @@ import {
   documentWindowInput,
   documentWindowQuery,
   identityErrorContracts,
+  invalidDateRangeErrorContract,
   listEnrichment,
   listOrDetail,
+  missingIdentityErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
@@ -82,7 +83,13 @@ export const crsReportsTool = tool('congressgov_crs_reports', {
   title: 'Congress.gov CRS Reports',
   description: `Browse, retrieve, and read CRS (Congressional Research Service) reports — nonpartisan policy analyses by subject-matter experts at the Library of Congress, covering policy areas, legislative proposals, and legal questions. Report IDs are letters then digits (R40097, RL33612, IF12345) or, for older reports, two digit groups joined by a hyphen (96-548). Use 'list' to browse available reports, newest update first, 'get' for full detail (authors, topics, summary, download formats, and related materials, which limit and offset page: relatedMaterialsCount and relatedMaterialsNextOffset appear when a page leaves rows out), or 'content' to read the report itself — its HTML version as plain text, a bounded character window at a time; feed nextOffset back as characterOffset to read on. The oldest reports publish only a PDF, which 'content' cannot read; the error names its URL. 'list' takes fromDateTime/toDateTime, which filter on the date Congress.gov last updated a report — not its publication date — so a window finds reports added or revised in it.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  errors: [...congressErrorContracts, ...documentErrorContracts, ...identityErrorContracts],
+  errors: [
+    ...congressErrorContracts,
+    ...documentErrorContracts,
+    ...identityErrorContracts,
+    missingIdentityErrorContract,
+    invalidDateRangeErrorContract,
+  ],
   inputAliases: { id: 'reportNumber', reportId: 'reportNumber', report_id: 'reportNumber' },
   input: z.object({
     operation: z.enum(['list', 'get', 'content']).describe('Which data to retrieve.'),
@@ -100,13 +107,13 @@ export const crsReportsTool = tool('congressgov_crs_reports', {
       .string()
       .optional()
       .describe(
-        "Start of the update-date window for 'list' (ISO 8601, e.g. 2026-10-01T00:00:00Z): the date Congress.gov last updated a report, not its publication date. Ignored by other operations.",
+        "Start of the update-date window for 'list' (ISO 8601 date, e.g. 2026-10-01, or UTC date-time, e.g. 2026-10-01T00:00:00Z; a plain date expands to T00:00:00Z): the date Congress.gov last updated a report, not its publication date. Ignored by other operations.",
       ),
     toDateTime: z
       .string()
       .optional()
       .describe(
-        "End of the update-date window for 'list' (ISO 8601). Same field semantics as fromDateTime. Ignored by other operations.",
+        "End of the update-date window for 'list' (ISO 8601 date, e.g. 2026-10-01, or UTC date-time, e.g. 2026-10-01T23:59:59Z; a plain date expands to T23:59:59Z). Same field semantics as fromDateTime. Ignored by other operations.",
       ),
     limit: pageLimitInput().describe(
       "Results per page: reports on 'list', related materials on 'get'. The server serves up to 250 rows and accepts larger requests by capping them.",
@@ -193,7 +200,8 @@ export const crsReportsTool = tool('congressgov_crs_reports', {
     }
 
     if (!reportNumber) {
-      throw validationError(
+      throw ctx.fail(
+        'missing_identity',
         `The '${input.operation}' operation requires reportNumber. Report IDs are letters then digits (R40097) or two digit groups joined by a hyphen (96-548). Use 'list' to browse available reports.`,
         { field: 'reportNumber' },
       );

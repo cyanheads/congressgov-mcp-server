@@ -122,6 +122,8 @@ describe('#45 — law citation reaches structuredContent and content[]', () => {
       'upstream_error',
       'upstream_timeout',
       'incompatible_identity',
+      'missing_identity',
+      'conflicting_identity',
     ]);
     for (const contract of enactedLawsTool.errors ?? []) {
       expect(contract.recovery).toBeTruthy();

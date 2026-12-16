@@ -589,3 +589,220 @@ describe('CongressApiService — getCommitteeReport records', () => {
     });
   });
 });
+
+describe('CongressApiService — getDailyIssuesByDate (#132)', () => {
+  let service: CongressApiService;
+  const mockFetch = vi.fn();
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+    mockFetch.mockRejectedValue(new Error('unmocked fetch'));
+    vi.stubGlobal('fetch', mockFetch);
+    service = new CongressApiService();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('normalizes a single-issue /congressional-record payload and drops Id and Links', async () => {
+    mockFetch.mockResolvedValueOnce(
+      okJson({
+        Results: {
+          IndexStart: 1,
+          Issues: [
+            {
+              Congress: '118',
+              Id: 27295,
+              Issue: '206',
+              Links: {
+                FullRecord: {
+                  Label: 'Entire Issue',
+                  Ordinal: 5,
+                  PDF: [
+                    {
+                      Part: '1',
+                      Url: 'https://www.congress.gov/118/crec/2023/12/14/169/206/CREC-2023-12-14.pdf',
+                    },
+                  ],
+                },
+              },
+              PublishDate: '2023-12-14',
+              Session: '1',
+              Volume: '169',
+            },
+          ],
+          SetSize: 1,
+          TotalCount: 1,
+        },
+        Status: { Code: '200', Message: 'success' },
+      }),
+    );
+
+    const result = await service.getDailyIssuesByDate(
+      { year: 2023, month: 12, day: 14 },
+      createMockContext(),
+    );
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const url = new URL(mockFetch.mock.calls[0]![0]);
+    expect(url.pathname).toBe('/v3/congressional-record');
+    expect(url.searchParams.get('y')).toBe('2023');
+    expect(url.searchParams.get('m')).toBe('12');
+    expect(url.searchParams.get('d')).toBe('14');
+    expect(url.searchParams.get('format')).toBe('json');
+    expect(result).toEqual({
+      data: [
+        {
+          volumeNumber: 169,
+          issueNumber: '206',
+          issueDate: '2023-12-14',
+          congress: 118,
+          sessionNumber: 1,
+        },
+      ],
+      pagination: { count: 1, nextOffset: null },
+    });
+    expect(typeof result.data[0]?.volumeNumber).toBe('number');
+    expect(typeof result.data[0]?.issueNumber).toBe('string');
+    expect(typeof result.data[0]?.congress).toBe('number');
+    expect(typeof result.data[0]?.sessionNumber).toBe('number');
+    expect(result.data[0]).not.toHaveProperty('Id');
+    expect(result.data[0]).not.toHaveProperty('Links');
+  });
+
+  it('zero-pads single-digit month and day and returns both transition-day issues', async () => {
+    mockFetch.mockResolvedValueOnce(
+      okJson({
+        Results: {
+          IndexStart: 1,
+          Issues: [
+            {
+              Congress: '118',
+              Id: 27150,
+              Issue: '1',
+              Links: {},
+              PublishDate: '2023-01-03',
+              Session: '1',
+              Volume: '169',
+            },
+            {
+              Congress: '117',
+              Id: 27054,
+              Issue: '204',
+              Links: {},
+              PublishDate: '2023-01-03',
+              Session: '2',
+              Volume: '168',
+            },
+          ],
+          SetSize: 2,
+          TotalCount: 2,
+        },
+        Status: { Code: '200', Message: 'success' },
+      }),
+    );
+
+    const result = await service.getDailyIssuesByDate(
+      { year: 2023, month: 1, day: 3 },
+      createMockContext(),
+    );
+
+    const url = new URL(mockFetch.mock.calls[0]![0]);
+    expect(url.searchParams.get('m')).toBe('01');
+    expect(url.searchParams.get('d')).toBe('03');
+    expect(result.data).toEqual([
+      {
+        volumeNumber: 169,
+        issueNumber: '1',
+        issueDate: '2023-01-03',
+        congress: 118,
+        sessionNumber: 1,
+      },
+      {
+        volumeNumber: 168,
+        issueNumber: '204',
+        issueDate: '2023-01-03',
+        congress: 117,
+        sessionNumber: 2,
+      },
+    ]);
+    expect(result.pagination).toEqual({ count: 2, nextOffset: null });
+  });
+
+  it('returns an empty list on a valid HTTP 200 envelope with no issues', async () => {
+    mockFetch.mockResolvedValueOnce(
+      okJson({
+        Results: { IndexStart: 1, Issues: [], SetSize: 1, TotalCount: 0 },
+        Status: { Code: '200', Message: 'success' },
+      }),
+    );
+
+    const result = await service.getDailyIssuesByDate(
+      { year: 2023, month: 12, day: 17 },
+      createMockContext(),
+    );
+    expect(result).toEqual({ data: [], pagination: { count: 0, nextOffset: null } });
+  });
+
+  it('omits absent, blank, and non-integer numeric fields on sparse rows without fabricating defaults', async () => {
+    mockFetch.mockResolvedValueOnce(
+      okJson({
+        Results: {
+          Issues: [
+            {
+              Volume: 'abc',
+              Issue: '  ',
+              PublishDate: '',
+              Congress: '118.5',
+              Session: '0',
+              Id: 99,
+            },
+            {
+              Volume: '00141',
+              Issue: '1A',
+              PublishDate: '1995-01-04',
+              Congress: -1,
+              Session: 1,
+            },
+          ],
+        },
+        Status: { Code: '200', Message: 'success' },
+      }),
+    );
+
+    const result = await service.getDailyIssuesByDate(
+      { year: 1995, month: 1, day: 4 },
+      createMockContext(),
+    );
+    expect(result.data).toEqual([
+      {},
+      { volumeNumber: 141, issueNumber: '1A', issueDate: '1995-01-04', sessionNumber: 1 },
+    ]);
+  });
+
+  it.each([
+    ['non-200 Status.Code', { Status: { Code: '500' }, Results: { Issues: [] } }],
+    ['numeric Status.Code', { Status: { Code: 200 }, Results: { Issues: [] } }],
+    ['missing Status', { Results: { Issues: [] } }],
+    ['missing Results', { Status: { Code: '200' } }],
+    ['null Results', { Status: { Code: '200' }, Results: null }],
+    ['non-array Results.Issues', { Status: { Code: '200' }, Results: { Issues: {} } }],
+    ['null element in Results.Issues', { Status: { Code: '200' }, Results: { Issues: [null] } }],
+    ['array element in Results.Issues', { Status: { Code: '200' }, Results: { Issues: [[]] } }],
+    [
+      'primitive element in Results.Issues',
+      { Status: { Code: '200' }, Results: { Issues: ['x'] } },
+    ],
+    ['null JSON body', null],
+  ])('throws upstream_error on malformed envelope (%s) without retrying', async (_label, body) => {
+    mockFetch.mockResolvedValueOnce(okJson(body));
+    await expect(
+      service.getDailyIssuesByDate({ year: 2023, month: 12, day: 14 }, createMockContext()),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'upstream_error' },
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+});

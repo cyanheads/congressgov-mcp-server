@@ -34,6 +34,7 @@ import type {
   GetCommitteeReportParams,
   GetCrsReportParams,
   GetDailyArticlesParams,
+  GetDailyIssuesByDateParams,
   GetDailyIssuesParams,
   GetHearingParams,
   GetLawParams,
@@ -145,6 +146,49 @@ function normalizeCommitteeReportSubresource(item: ApiRecord): ApiRecord {
   return normalized === item.updateDate ? item : { ...item, updateDate: normalized };
 }
 
+const POSITIVE_DIGITS_RE = /^0*[1-9]\d*$/;
+
+function isPlainRecord(value: unknown): value is ApiRecord {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Parse a positive safe integer from a `/congressional-record` field; omit invalid values. */
+function parseRecordInteger(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  }
+  if (typeof value !== 'string') return;
+  const trimmed = value.trim();
+  if (!POSITIVE_DIGITS_RE.test(trimmed)) return;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Normalize one `/congressional-record` `Results.Issues[]` entry to the
+ * `/daily-congressional-record` list-row shape and types, keeping `issueDate`
+ * as `YYYY-MM-DD` without inventing a time component and dropping endpoint-only
+ * `Id` and `Links`.
+ */
+function normalizeCongressionalRecordIssue(item: ApiRecord): ApiRecord {
+  const normalized: ApiRecord = {};
+  const volumeNumber = parseRecordInteger(item.Volume);
+  if (volumeNumber !== undefined) normalized.volumeNumber = volumeNumber;
+  if (typeof item.Issue === 'string') {
+    const issueNumber = item.Issue.trim();
+    if (issueNumber !== '') normalized.issueNumber = issueNumber;
+  }
+  if (typeof item.PublishDate === 'string') {
+    const issueDate = item.PublishDate.trim();
+    if (issueDate !== '') normalized.issueDate = issueDate;
+  }
+  const congress = parseRecordInteger(item.Congress);
+  if (congress !== undefined) normalized.congress = congress;
+  const sessionNumber = parseRecordInteger(item.Session);
+  if (sessionNumber !== undefined) normalized.sessionNumber = sessionNumber;
+  return normalized;
+}
+
 /**
  * The `/daily-congressional-record/{v}/{i}/articles` endpoint wraps articles
  * in section objects: `[{ name, sectionArticles: [...] }]`. Upstream pagination
@@ -253,7 +297,7 @@ const RATE_LIMITED_RECOVERY = {
 const INVALID_REQUEST_RECOVERY = {
   reason: 'invalid_request',
   recovery: {
-    hint: 'Check parameter formats — dates must be ISO 8601 (2026-05-01T00:00:00Z) and identifiers must match their documented shape.',
+    hint: 'Check parameter formats — dates must be an ISO 8601 date (2026-05-01) or date-time (2026-05-01T00:00:00Z), and identifiers must match their documented shape.',
   },
 } as const;
 const API_KEY_REJECTED_RECOVERY = {
@@ -499,6 +543,12 @@ export class CongressApiService {
 
   // --- Members ---
 
+  /**
+   * Fetch one page of members. Sends `currentMember=true` only when `true` —
+   * Congress.gov ignores `currentMember=false` and caches it under a separate
+   * Cloudflare key, so omitting it avoids cache misses; former-only filtering
+   * runs in `member-roster.ts`.
+   */
   listMembers(params: ListMembersParams, ctx?: Context): Promise<FetchListResult> {
     const prefix =
       params.congress !== undefined ? apiPath`/member/congress/${params.congress}` : '/member';
@@ -507,10 +557,7 @@ export class CongressApiService {
       path += apiPath`/${params.stateCode}`;
       if (params.district !== undefined) path += apiPath`/${params.district}`;
     }
-    const extraQuery =
-      params.currentMember === undefined
-        ? undefined
-        : { currentMember: params.currentMember ? 'true' : 'false' };
+    const extraQuery = params.currentMember === true ? { currentMember: 'true' } : undefined;
     return this.fetchList(path, 'members', params, ctx, extraQuery);
   }
 
@@ -830,6 +877,36 @@ export class CongressApiService {
       `Volume ${params.volumeNumber} not found in the daily Congressional Record.`,
       { ...params },
     );
+  }
+
+  /**
+   * Look up every Congressional Record issue published on a calendar date via
+   * `/congressional-record`. Transition days between Congresses return two
+   * issues in different volumes and congresses; non-session days return an
+   * empty `Results.Issues` array with `Status.Code === "200"`.
+   */
+  async getDailyIssuesByDate(
+    params: GetDailyIssuesByDateParams,
+    ctx?: Context,
+  ): Promise<FetchListResult> {
+    const path = '/congressional-record';
+    const raw: unknown = await this.get(path, ctx, {
+      y: String(params.year).padStart(4, '0'),
+      m: String(params.month).padStart(2, '0'),
+      d: String(params.day).padStart(2, '0'),
+    });
+    const statusCode =
+      isPlainRecord(raw) && isPlainRecord(raw.Status) ? raw.Status.Code : undefined;
+    const issues =
+      isPlainRecord(raw) && isPlainRecord(raw.Results) ? raw.Results.Issues : undefined;
+    if (statusCode !== '200' || !Array.isArray(issues) || !issues.every(isPlainRecord)) {
+      throw serviceUnavailable(
+        'Congress.gov returned an unexpected Congressional Record date-lookup response.',
+        { path, ...UPSTREAM_ERROR_RECOVERY },
+      );
+    }
+    const data = issues.map(normalizeCongressionalRecordIssue);
+    return { data, pagination: { count: data.length, nextOffset: null } };
   }
 
   async getDailyArticles(params: GetDailyArticlesParams, ctx?: Context): Promise<FetchListResult> {

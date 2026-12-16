@@ -1198,6 +1198,23 @@ describe('CongressApiService', () => {
       const url = new URL(mockFetch.mock.calls[0]![0]);
       expect(url.pathname).toBe('/v3/member/congress/118/CA/12');
     });
+
+    it('sends currentMember=true only when true and omits it for false or undefined', async () => {
+      mockFetch.mockImplementation(() => Promise.reject(new Error('unmocked fetch')));
+      mockFetch
+        .mockResolvedValueOnce(okJson({ members: [] }))
+        .mockResolvedValueOnce(okJson({ members: [] }))
+        .mockResolvedValueOnce(okJson({ members: [] }));
+
+      await service.listMembers({ stateCode: 'WA', currentMember: true }, createMockContext());
+      await service.listMembers({ stateCode: 'WA', currentMember: false }, createMockContext());
+      await service.listMembers({ stateCode: 'WA' }, createMockContext());
+
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(new URL(mockFetch.mock.calls[0]![0]).searchParams.get('currentMember')).toBe('true');
+      expect(new URL(mockFetch.mock.calls[1]![0]).searchParams.has('currentMember')).toBe(false);
+      expect(new URL(mockFetch.mock.calls[2]![0]).searchParams.has('currentMember')).toBe(false);
+    });
   });
 
   /**

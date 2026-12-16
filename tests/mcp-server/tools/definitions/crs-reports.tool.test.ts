@@ -271,7 +271,7 @@ describe('crsReportsTool', () => {
     });
 
     it.each([
-      ['a date without a time', '2026-10-01'],
+      ['a date-time missing Z', '2026-10-01T00:00:00'],
       ['an impossible date', '2026-02-30T00:00:00Z'],
       ['free text', 'last month'],
     ])('refuses %s on list and on get, before any request', async (_label, value) => {

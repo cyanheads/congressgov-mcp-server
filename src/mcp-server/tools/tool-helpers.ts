@@ -11,6 +11,7 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { DOCUMENT_FORMATS } from '@/services/congress-documents/document-formats.js';
+import { hasSearchableFind } from '@/services/congress-documents/document-search.js';
 import type { DocumentContent, DocumentSearchMiss } from '@/services/congress-documents/types.js';
 
 /**
@@ -196,7 +197,16 @@ export function toLawNumber(
   if (citedLawType !== undefined && citedLawType !== lawType) {
     throw validationError(
       `Law citation '${value}' names law type ${citedLawType} in congress ${citedCongress}, but lawType=${lawType} and congress=${congress} were supplied. Pass lawType=${citedLawType} and congress=${citedCongress} to retrieve the cited law.`,
-      { field: 'lawNumber', lawNumber: value, lawType, congress, citedLawType, citedCongress },
+      {
+        reason: 'conflicting_identity',
+        retryable: false,
+        field: 'lawNumber',
+        lawNumber: value,
+        lawType,
+        congress,
+        citedLawType,
+        citedCongress,
+      },
     );
   }
   if (citedCongress !== undefined && citedCongress !== congress) {
@@ -205,7 +215,13 @@ export function toLawNumber(
       : `Pass congress=${citedCongress}, or drop the prefix and pass lawNumber=${lawNumber}.`;
     throw validationError(
       `Law citation '${value}' is from congress ${citedCongress}, but congress=${congress} was supplied. ${correction}`,
-      { field: 'lawNumber', lawNumber: value, congress },
+      {
+        reason: 'conflicting_identity',
+        retryable: false,
+        field: 'lawNumber',
+        lawNumber: value,
+        congress,
+      },
     );
   }
   return lawNumber;
@@ -245,18 +261,38 @@ export function normalizeOptionalString(value: string | undefined): string | und
   return normalized || undefined;
 }
 
-/**
- * Validate an optional ISO 8601 date-time string. The Congress.gov API accepts
- * `YYYY-MM-DDTHH:MM:SSZ` and rejects anything else with an opaque 400 — catch
- * the mistake here so the caller gets an actionable message.
- *
- * The shape regex alone is insufficient: `2023-02-30T00:00:00Z` (Feb 30) and
- * `2023-13-01T00:00:00Z` (month 13) match the pattern but are not real dates,
- * and Congress.gov 400s on them. A UTC round-trip rejects any component the
- * calendar normalizes away — impossible day, month, hour, minute, or second.
- * Resolves cyanheads/congressgov-mcp-server#35.
- */
+const ISO_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ISO_8601_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/;
+
+const PLAIN_DATE_TIME_SUFFIX = {
+  fromDateTime: 'T00:00:00Z',
+  toDateTime: 'T23:59:59Z',
+} as const satisfies Record<'fromDateTime' | 'toDateTime', string>;
+
+/**
+ * Parse a trimmed strict `YYYY-MM-DD` calendar date and confirm it survives a
+ * UTC round-trip. Rejects impossible dates (such as February 30), month or day
+ * zero, and years 0000–0099 (which `Date.UTC` shifts to 1900–1999).
+ */
+export function parseCalendarDate(
+  trimmed: string,
+): { year: number; month: number; day: number; normalized: string } | undefined {
+  if (trimmed.length !== 10) return;
+  const parts = ISO_DATE_PATTERN.exec(trimmed);
+  if (!parts) return;
+  const year = Number(parts[1]);
+  const month = Number(parts[2]);
+  const day = Number(parts[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return;
+  }
+  return { year, month, day, normalized: trimmed };
+}
 
 function isRealCalendarDateTime(parts: RegExpExecArray): boolean {
   const year = Number(parts[1]);
@@ -276,16 +312,32 @@ function isRealCalendarDateTime(parts: RegExpExecArray): boolean {
   );
 }
 
-export function validateIsoDateTime(value: string | undefined, field: string): string | undefined {
+/**
+ * Validate an optional ISO 8601 date (`YYYY-MM-DD`) or UTC date-time
+ * (`YYYY-MM-DDTHH:MM:SSZ`) bound, after `normalizeOptionalString` has trimmed
+ * surrounding whitespace and turned blanks into `undefined`. Congress.gov
+ * accepts only `YYYY-MM-DDTHH:MM:SSZ`, so plain dates expand to `T00:00:00Z`
+ * for `fromDateTime` and `T23:59:59Z` for `toDateTime`.
+ *
+ * The shape regex alone is insufficient: `2023-02-30` and `2023-13-01T00:00:00Z`
+ * match the pattern but are not real dates. A UTC round-trip rejects any
+ * component the calendar normalizes away — impossible day, month, hour, minute,
+ * or second — and throws `ValidationError` (`invalid_date_range`) echoing the
+ * original trimmed `value` in both the message and `data.value`.
+ */
+export function validateIsoDateTime(
+  value: string | undefined,
+  field: 'fromDateTime' | 'toDateTime',
+): string | undefined {
   if (value === undefined) return;
+  const calendarDate = parseCalendarDate(value);
+  if (calendarDate) return `${calendarDate.normalized}${PLAIN_DATE_TIME_SUFFIX[field]}`;
   const parts = ISO_8601_PATTERN.exec(value);
-  if (!parts || !isRealCalendarDateTime(parts)) {
-    throw validationError(
-      `'${field}' must be an ISO 8601 date-time like 2026-05-01T00:00:00Z. Got: ${value}`,
-      { field, value },
-    );
-  }
-  return value;
+  if (parts && isRealCalendarDateTime(parts)) return value;
+  throw validationError(
+    `'${field}' must be an ISO 8601 date (2026-05-01) or date-time (2026-05-01T00:00:00Z). Got: ${value}`,
+    { reason: 'invalid_date_range', retryable: false, field, value },
+  );
 }
 
 /**
@@ -307,7 +359,13 @@ export function validateDateTimeRange(
   if (fromDateTime > toDateTime) {
     throw validationError(
       `'fromDateTime' must be earlier than or equal to 'toDateTime'. Got fromDateTime=${fromDateTime}, toDateTime=${toDateTime}. Swap the two bounds or widen the range.`,
-      { field: 'fromDateTime', fromDateTime, toDateTime },
+      {
+        reason: 'invalid_date_range',
+        retryable: false,
+        field: 'fromDateTime',
+        fromDateTime,
+        toDateTime,
+      },
     );
   }
 }
@@ -463,15 +521,25 @@ export function clampCharacterLimit(ctx: Context, requested: number): number {
 }
 
 /**
- * Characters of one summary row's `text` a response returns when the caller
- * names no window. Matches `DEFAULT_CONTENT_CHARACTERS` deliberately — a row
- * carries about this much body text whichever surface produced it — and sits
- * just under the largest row measured on a 250-row browse page (25,210), so the
- * browse feed windows outliers only. A single bill's summaries are the reason
- * it exists: one enacted omnibus summary runs past 200,000 characters. The
- * window bounds a row, never the page: `limit` alone sets how many rows return.
+ * Characters of one summary row's `text` returned by default on
+ * `congressgov_bill_summaries` and on `congressgov_bill_lookup` `summaries`
+ * when `versionCode` is supplied (omitting `versionCode` uses
+ * `DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS`). Matches
+ * `DEFAULT_CONTENT_CHARACTERS` deliberately — a row carries about this much
+ * body text whichever surface produced it — and sits just under the largest
+ * row measured on a 250-row browse page (25,210), so the browse feed windows
+ * outliers only. A single bill's summaries are the reason it exists: one
+ * enacted omnibus summary runs past 200,000 characters. The window bounds a
+ * row, never the page: `limit` alone sets how many rows return.
  */
 export const DEFAULT_SUMMARY_TEXT_CHARACTERS = 25_000;
+
+/**
+ * Default per-row character window for `congressgov_bill_lookup` `summaries`
+ * when `versionCode` is omitted or blank. Selecting a `versionCode` and
+ * calling `congressgov_bill_summaries` keep `DEFAULT_SUMMARY_TEXT_CHARACTERS`.
+ */
+export const DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS = 5_000;
 
 /**
  * The format input of a `content` operation over GPO publications — bill text,
@@ -498,9 +566,13 @@ export const documentWindowInput = {
     .string()
     .trim()
     .min(2)
+    .refine((value) => value.trim().length < 2 || hasSearchableFind(value), {
+      message:
+        'find must contain at least one searchable character after folding whitespace and combining marks.',
+    })
     .optional()
     .describe(
-      "For 'content', a case-insensitive literal search of extracted text. Returns a window starting at the first match at or after characterOffset, or found: false. To search for another match, set characterOffset to the match offset plus one. Omit find to walk windows by nextOffset. Ignored by other operations.",
+      "For 'content', a case- and accent-insensitive search of extracted text. Collapses whitespace runs (including line breaks) to one space, drops line-break whitespace beside a dash before collapsing dash runs to one dash, and collapses straight, curly, fullwidth, single, double, and backtick quote runs to one quote mark; returned text and offsets stay in original UTF-16 code units. Inline [[Page ...]] markers remain in the text, so phrases crossing one do not match. Must retain at least one character after trimming whitespace and removing combining marks. Returns a window starting at the first match at or after characterOffset, or found: false. To search for another match, set characterOffset to the match offset plus one. Omit find to walk windows by nextOffset. Ignored by other operations.",
     ),
   characterOffset: z
     .number()
@@ -533,9 +605,9 @@ export function documentWindowQuery(
 /**
  * Failure modes of the `content` operation on `congressgov_amendment_lookup`,
  * `congressgov_bill_lookup`, `congressgov_committee_reports`,
- * `congressgov_crs_reports`, and `congressgov_daily_record`. Layered on top of
- * `congressErrorContracts` — the document fetch is a second upstream
- * (`www.congress.gov`) with its own ways to fail, and only these five tools reach it.
+ * `congressgov_crs_reports`, `congressgov_daily_record`, and `congressgov_hearings`.
+ * Layered on top of `congressErrorContracts` — the document fetch is a second upstream
+ * (`www.congress.gov`) with its own ways to fail, and only these six tools reach it.
  *
  * `CongressDocumentsService` and the format selectors in `document-formats.ts`
  * raise each with a matching `data.reason`, and the framework fills the
@@ -614,7 +686,7 @@ export const congressErrorContracts = [
     reason: 'rate_limited',
     thrownBy: 'service',
     retryable: true,
-    when: 'A process-local attempt budget or the shared upstream credential/IP quota was reached; upstream hourly limits vary and DEMO_KEY also has a daily quota. On a Senate vote the LIS feed could not answer, Voteview answering HTTP 429 is reported the same way.',
+    when: 'A process-local attempt budget or the shared upstream credential/IP quota was reached; upstream hourly limits vary and DEMO_KEY also has a daily quota. On a Senate vote reading Voteview (fallback or members file) or a filtered congressgov_hearings list reading GovInfo (separate quota), HTTP 429 is reported the same way.',
     recovery:
       'Follow Retry-After when supplied; otherwise wait and reduce request frequency. This process cannot account for other clients sharing the key or demo IP.',
   },
@@ -625,7 +697,7 @@ export const congressErrorContracts = [
     retryable: false,
     when: 'Congress.gov rejected the request as malformed — a bad date range or an identifier with an unexpected shape.',
     recovery:
-      'Check parameter formats: dates must be ISO 8601 like 2026-05-01T00:00:00Z and identifiers must match their documented shape.',
+      'Check parameter formats: dates must be an ISO 8601 date (2026-05-01) or date-time (2026-05-01T00:00:00Z), and identifiers must match their documented shape.',
   },
   {
     code: JsonRpcErrorCode.ConfigurationError,
@@ -641,7 +713,7 @@ export const congressErrorContracts = [
     reason: 'upstream_error',
     thrownBy: 'service',
     retryable: true,
-    when: 'Congress.gov returned an unexpected error (5xx or another non-2xx status) or could not be reached, or a Senate vote could be read from neither the Senate LIS feed nor its Voteview fallback (before the 101st Congress there is no fallback, and there a senate.gov HTTP 403 refusal carries retryable: false).',
+    when: 'Congress.gov returned an unexpected error (5xx or another non-2xx status) or could not be reached, a Senate vote or bioguideId-filtered roster could not be read from Senate LIS or Voteview (before the 101st Congress there is no fallback, and there a senate.gov HTTP 403 refusal carries retryable: false), or a filtered congressgov_hearings list could not read GovInfo.',
     recovery:
       'Retry after a short delay; if the failure persists the Congress.gov service may be temporarily degraded.',
   },
@@ -650,7 +722,7 @@ export const congressErrorContracts = [
     reason: 'upstream_timeout',
     thrownBy: 'service',
     retryable: true,
-    when: "A Congress.gov request or a congress.gov document fetch timed out or returned an HTTP timeout response, or the call's upstream requests could not finish inside its 50-second budget.",
+    when: "A Congress.gov request, a congress.gov document fetch, or a GovInfo request timed out or returned an HTTP timeout response, or the call's upstream requests could not finish inside its 50-second budget.",
     recovery:
       'Retry after a short delay; if the failure persists the Congress.gov service may be temporarily degraded.',
   },
@@ -667,3 +739,44 @@ export const identityErrorContracts = [
       'Remove the named identity field to browse, or select the compatible operation named in the error and supply its required identifiers.',
   },
 ] as const satisfies readonly ErrorContract[];
+
+/** Domain refusal when a detail or sub-resource operation is missing a required identifier. */
+export const missingIdentityErrorContract = {
+  code: JsonRpcErrorCode.ValidationError,
+  reason: 'missing_identity',
+  retryable: false,
+  when: 'A detail or sub-resource operation is missing a required entity identifier.',
+  recovery:
+    'Supply the required identifiers named in the error, or use the discovery operation it names to find valid values.',
+} as const satisfies ErrorContract;
+
+/** Domain refusal when a filter or lookup omits a required companion scope argument. */
+export const missingScopeErrorContract = {
+  code: JsonRpcErrorCode.ValidationError,
+  reason: 'missing_scope',
+  retryable: false,
+  when: 'A filter or lookup parameter was supplied without its required companion scope.',
+  recovery:
+    'Add the required companion scope parameter named in the error, or omit the optional filter that depends on it.',
+} as const satisfies ErrorContract;
+
+/** Domain refusal when a date filter is malformed, impossible, or reversed. */
+export const invalidDateRangeErrorContract = {
+  code: JsonRpcErrorCode.ValidationError,
+  reason: 'invalid_date_range',
+  thrownBy: 'service',
+  retryable: false,
+  when: 'A date bound is malformed or impossible, or the start bound follows the end bound.',
+  recovery:
+    'Pass a valid ISO 8601 date (2026-05-01) or UTC date-time (2026-05-01T00:00:00Z), and ensure fromDateTime is not later than toDateTime.',
+} as const satisfies ErrorContract;
+
+/** Domain refusal when a non-blank text filter carries no letter or digit. */
+export const invalidFilterErrorContract = {
+  code: JsonRpcErrorCode.ValidationError,
+  reason: 'invalid_filter',
+  retryable: false,
+  when: 'A non-blank filter value contains no letter or digit to match against.',
+  recovery:
+    'Pass a filter containing at least one letter or digit, or omit the filter to list unfiltered results.',
+} as const satisfies ErrorContract;

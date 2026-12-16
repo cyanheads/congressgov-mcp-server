@@ -13,11 +13,13 @@ vi.mock('@/services/senate-lis/senate-vote-service.js', () => ({ getSenateVoteSe
 
 import { amendmentLookupTool } from '@/mcp-server/tools/definitions/amendment-lookup.tool.js';
 import { billLookupTool } from '@/mcp-server/tools/definitions/bill-lookup.tool.js';
+import { billSummariesTool } from '@/mcp-server/tools/definitions/bill-summaries.tool.js';
 import { committeeLookupTool } from '@/mcp-server/tools/definitions/committee-lookup.tool.js';
 import { committeeReportsTool } from '@/mcp-server/tools/definitions/committee-reports.tool.js';
 import { crsReportsTool } from '@/mcp-server/tools/definitions/crs-reports.tool.js';
 import { dailyRecordTool } from '@/mcp-server/tools/definitions/daily-record.tool.js';
 import { enactedLawsTool } from '@/mcp-server/tools/definitions/enacted-laws.tool.js';
+import { hearingsTool } from '@/mcp-server/tools/definitions/hearings.tool.js';
 import { memberLookupTool } from '@/mcp-server/tools/definitions/member-lookup.tool.js';
 import { rollVotesTool } from '@/mcp-server/tools/definitions/roll-votes.tool.js';
 import { senateNominationsTool } from '@/mcp-server/tools/definitions/senate-nominations.tool.js';
@@ -27,6 +29,7 @@ import { getSenateVoteService } from '@/services/senate-lis/senate-vote-service.
 const emptyPage = { data: [], pagination: { count: 0, nextOffset: null } };
 const api = {
   listBills: vi.fn(),
+  listSummaries: vi.fn(),
   getBill: vi.fn(),
   getBillSubResource: vi.fn(),
   listAmendments: vi.fn(),
@@ -42,6 +45,7 @@ const api = {
   getCommitteeReport: vi.fn(),
   listDailyRecord: vi.fn(),
   getDailyIssues: vi.fn(),
+  getDailyIssuesByDate: vi.fn(),
   listMembers: vi.fn(),
   getMember: vi.fn(),
   getMemberLegislation: vi.fn(),
@@ -238,6 +242,7 @@ describe('explicit list operations', () => {
     ],
     [committeeReportsTool, { operation: 'list', congress: 119, part: 2 }, 'part', 'get'],
     [dailyRecordTool, { operation: 'list', volumeNumber: '172' }, 'volumeNumber', 'issues'],
+    [dailyRecordTool, { operation: 'list', date: '2023-12-14' }, 'date', 'issues'],
     [memberLookupTool, { operation: 'list', bioguideId: 'J000298' }, 'bioguideId', 'get'],
     [
       enactedLawsTool,
@@ -557,5 +562,409 @@ describe('allowed browse and detail inputs', () => {
       { volumeNumber: 172, limit: 2, offset: 9 },
       expect.anything(),
     );
+  });
+});
+
+describe('declared argument-refusal contracts (#146)', () => {
+  const cases = [
+    {
+      label: 'bill_lookup missing billType/billNumber',
+      tool: billLookupTool,
+      input: { operation: 'get', congress: 119 },
+      reason: 'missing_identity',
+      message:
+        "The 'get' operation requires congress, billType, and billNumber. Use 'list' first to find the bill, then request its get.",
+      data: { operation: 'get' },
+    },
+    {
+      label: 'amendment_lookup missing amendmentType/amendmentNumber',
+      tool: amendmentLookupTool,
+      input: { operation: 'get', congress: 119 },
+      reason: 'missing_identity',
+      message:
+        "The 'get' operation requires congress, amendmentType, and amendmentNumber. Use 'list' first to find the amendment, then request its get.",
+      data: { operation: 'get' },
+    },
+    {
+      label: 'enacted_laws missing lawType/lawNumber',
+      tool: enactedLawsTool,
+      input: { operation: 'get', congress: 119 },
+      reason: 'missing_identity',
+      message:
+        "The 'get' operation requires lawType ('pub' or 'priv') and lawNumber. Use 'list' to browse laws by congress.",
+      data: {},
+    },
+    {
+      label: 'enacted_laws conflicting lawType citation (toLawNumber)',
+      tool: enactedLawsTool,
+      input: { operation: 'get', congress: 117, lawType: 'pub', lawNumber: 'Pvt. L. No. 119-1' },
+      reason: 'conflicting_identity',
+      message:
+        "Law citation 'Pvt. L. No. 119-1' names law type priv in congress 119, but lawType=pub and congress=117 were supplied. Pass lawType=priv and congress=119 to retrieve the cited law.",
+      data: {
+        field: 'lawNumber',
+        lawNumber: 'Pvt. L. No. 119-1',
+        lawType: 'pub',
+        congress: 117,
+        citedLawType: 'priv',
+        citedCongress: 119,
+      },
+    },
+    {
+      label: 'enacted_laws conflicting congress citation (toLawNumber)',
+      tool: enactedLawsTool,
+      input: { operation: 'get', congress: 117, lawType: 'pub', lawNumber: '118-31' },
+      reason: 'conflicting_identity',
+      message:
+        "Law citation '118-31' is from congress 118, but congress=117 was supplied. Pass congress=118, or drop the prefix and pass lawNumber=31.",
+      data: { field: 'lawNumber', lawNumber: '118-31', congress: 117 },
+    },
+    {
+      label: 'member_lookup district without stateCode',
+      tool: memberLookupTool,
+      input: { operation: 'list', district: 12 },
+      reason: 'missing_scope',
+      message:
+        "The 'district' parameter requires 'stateCode'. Provide both to look up a specific House representative.",
+      data: { field: 'stateCode', district: 12 },
+    },
+    {
+      label: 'member_lookup missing bioguideId',
+      tool: memberLookupTool,
+      input: { operation: 'get' },
+      reason: 'missing_identity',
+      message:
+        "The 'get' operation requires bioguideId. Use 'list' with stateCode or congress to discover members.",
+      data: { field: 'bioguideId', operation: 'get' },
+    },
+    {
+      label: 'committee_lookup missing committeeCode',
+      tool: committeeLookupTool,
+      input: { operation: 'get' },
+      reason: 'missing_identity',
+      message:
+        "The 'get' operation requires committeeCode. Use 'list' to discover available committees.",
+      data: { operation: 'get' },
+    },
+    {
+      label: 'committee_lookup uninferrable chamber prefix',
+      tool: committeeLookupTool,
+      input: { operation: 'get', committeeCode: 'zzjd00' },
+      reason: 'missing_scope',
+      message:
+        "Could not infer chamber from committeeCode 'zzjd00'. Pass chamber explicitly ('house', 'senate', or 'joint').",
+      data: { field: 'committeeCode', committeeCode: 'zzjd00' },
+    },
+    {
+      label: 'committee_lookup nominations on non-Senate committee',
+      tool: committeeLookupTool,
+      input: { operation: 'nominations', committeeCode: 'hsju00', chamber: 'house' },
+      reason: 'incompatible_chamber',
+      message:
+        "Nominations are only referred to Senate committees. Use chamber='senate' or a Senate committee code.",
+      data: { field: 'chamber', chamber: 'house' },
+    },
+    {
+      label: 'roll_votes House missing voteNumber',
+      tool: rollVotesTool,
+      input: { operation: 'get', chamber: 'house', congress: 119, session: 1 },
+      reason: 'missing_identity',
+      message: "The 'get' operation requires voteNumber. Use 'list' to browse available votes.",
+      data: { field: 'voteNumber', operation: 'get' },
+    },
+    {
+      label: 'roll_votes Senate missing voteNumber (handleSenateVotes)',
+      tool: rollVotesTool,
+      input: { operation: 'get', chamber: 'senate', congress: 119, session: 1 },
+      reason: 'missing_identity',
+      message: "The 'get' operation requires voteNumber. Use 'list' to browse available votes.",
+      data: { field: 'voteNumber', operation: 'get' },
+    },
+    {
+      label: 'senate_nominations missing nominationNumber',
+      tool: senateNominationsTool,
+      input: { operation: 'get', congress: 119 },
+      reason: 'missing_identity',
+      message: "The 'get' operation requires nominationNumber. Use 'list' to browse nominations.",
+      data: { field: 'nominationNumber', operation: 'get' },
+    },
+    {
+      label: 'senate_nominations missing ordinal',
+      tool: senateNominationsTool,
+      input: { operation: 'nominees', congress: 119, nominationNumber: '100' },
+      reason: 'missing_identity',
+      message:
+        "The 'nominees' operation requires 'ordinal' — the position number within the nomination. Use 'get' first to see available ordinals in the nominees array.",
+      data: { field: 'ordinal' },
+    },
+    {
+      label: 'hearings missing chamber/jacketNumber',
+      tool: hearingsTool,
+      input: { operation: 'get', congress: 119 },
+      reason: 'missing_identity',
+      message:
+        'Pass congress, chamber and jacketNumber from a hearing list row to retrieve a hearing or its transcript.',
+      data: {},
+    },
+    {
+      label: 'bill_summaries billType without congress',
+      tool: billSummariesTool,
+      input: { billType: 'hr' },
+      reason: 'missing_scope',
+      message:
+        "The 'billType' filter requires 'congress'. Provide both or omit billType to browse across all types.",
+      data: { field: 'congress', billType: 'hr' },
+    },
+    {
+      label: 'crs_reports missing reportNumber',
+      tool: crsReportsTool,
+      input: { operation: 'get' },
+      reason: 'missing_identity',
+      message:
+        "The 'get' operation requires reportNumber. Report IDs are letters then digits (R40097) or two digit groups joined by a hyphen (96-548). Use 'list' to browse available reports.",
+      data: { field: 'reportNumber' },
+    },
+    {
+      label: 'committee_reports missing reportType/reportNumber',
+      tool: committeeReportsTool,
+      input: { operation: 'get', congress: 119 },
+      reason: 'missing_identity',
+      message:
+        "The 'get' operation requires reportType and reportNumber. Use 'list' to browse available reports.",
+      data: { operation: 'get' },
+    },
+    {
+      label: 'daily_record missing volumeNumber',
+      tool: dailyRecordTool,
+      input: { operation: 'issues' },
+      reason: 'missing_identity',
+      message:
+        "The 'issues' operation requires volumeNumber or date. Use 'list' to browse recent Congressional Record issues.",
+      data: { field: 'volumeNumber', operation: 'issues' },
+    },
+    {
+      label: 'daily_record articles missing volumeNumber/date',
+      tool: dailyRecordTool,
+      input: { operation: 'articles' },
+      reason: 'missing_identity',
+      message:
+        "The 'articles' operation requires date, or both volumeNumber and issueNumber. Use 'list' to browse recent Congressional Record issues.",
+      data: { field: 'volumeNumber', operation: 'articles' },
+    },
+    {
+      label: 'daily_record missing issueNumber',
+      tool: dailyRecordTool,
+      input: { operation: 'articles', volumeNumber: '172' },
+      reason: 'missing_identity',
+      message:
+        "The 'articles' operation requires both volumeNumber and issueNumber (or pass date alone). Use 'issues' to see available issues within a volume.",
+      data: { field: 'issueNumber' },
+    },
+    {
+      label: 'daily_record impossible date',
+      tool: dailyRecordTool,
+      input: { operation: 'issues', date: '2023-02-30' },
+      reason: 'invalid_date_range',
+      message:
+        "'date' must be a valid calendar date formatted as YYYY-MM-DD (for example, 2023-12-14) with no time component. Got: 2023-02-30",
+      data: { field: 'date', value: '2023-02-30' },
+    },
+    {
+      label: 'daily_record date combined with volumeNumber',
+      tool: dailyRecordTool,
+      input: { operation: 'issues', date: '2023-12-14', volumeNumber: 169 },
+      reason: 'conflicting_identity',
+      message:
+        "Do not combine 'date' with volumeNumber or issueNumber. Pass either 'date' alone or volumeNumber (plus issueNumber for 'articles' or 'content').",
+      data: { field: 'date', operation: 'issues', volumeNumber: 169 },
+    },
+    {
+      label: 'bill_lookup impossible date (validateIsoDateTime)',
+      tool: billLookupTool,
+      input: { operation: 'list', congress: 119, fromDateTime: '2026-13-01T00:00:00Z' },
+      reason: 'invalid_date_range',
+      message:
+        "'fromDateTime' must be an ISO 8601 date (2026-05-01) or date-time (2026-05-01T00:00:00Z). Got: 2026-13-01T00:00:00Z",
+      data: { field: 'fromDateTime', value: '2026-13-01T00:00:00Z' },
+    },
+    {
+      label: 'bill_lookup reversed range (validateDateTimeRange)',
+      tool: billLookupTool,
+      input: {
+        operation: 'list',
+        congress: 119,
+        fromDateTime: '2026-12-11',
+        toDateTime: '2026-12-10',
+      },
+      reason: 'invalid_date_range',
+      message:
+        "'fromDateTime' must be earlier than or equal to 'toDateTime'. Got fromDateTime=2026-12-11T00:00:00Z, toDateTime=2026-12-10T23:59:59Z. Swap the two bounds or widen the range.",
+      data: {
+        field: 'fromDateTime',
+        fromDateTime: '2026-12-11T00:00:00Z',
+        toDateTime: '2026-12-10T23:59:59Z',
+      },
+    },
+  ] as const;
+
+  for (const testCase of cases) {
+    it(`surfaces ${testCase.reason} with recovery hint for ${testCase.label}`, async () => {
+      const result = await runToolContract(testCase.tool, { ...testCase.input });
+      const declared = testCase.tool.errors?.find((entry) => entry.reason === testCase.reason);
+      expect(declared).toBeDefined();
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message: testCase.message,
+          data: {
+            ...testCase.data,
+            reason: testCase.reason,
+            retryable: false,
+            recovery: { hint: declared?.recovery },
+          },
+        },
+      });
+      const text = rendered(result);
+      expect(text).toContain('Recovery:');
+      expect(text).toContain(declared?.recovery);
+      expect(text).toContain(`reason ${testCase.reason}`);
+      expect(text).toContain('not retryable');
+      expect(Object.values(api).every((mock) => mock.mock.calls.length === 0)).toBe(true);
+    });
+  }
+});
+
+describe('plain-date filter expansion across date tools (#148)', () => {
+  const FROM = '2026-12-10';
+  const TO = '2026-12-10';
+  const FROM_EXPANDED = '2026-12-10T00:00:00Z';
+  const TO_EXPANDED = '2026-12-10T23:59:59Z';
+
+  it.each([
+    [
+      'bill_lookup',
+      billLookupTool,
+      { operation: 'list', congress: 119, fromDateTime: `  ${FROM}  `, toDateTime: TO },
+      () => api.listBills,
+    ],
+    [
+      'bill_summaries',
+      billSummariesTool,
+      { congress: 119, fromDateTime: FROM, toDateTime: TO },
+      () => api.listSummaries,
+    ],
+    [
+      'amendment_lookup',
+      amendmentLookupTool,
+      { operation: 'list', congress: 119, fromDateTime: FROM, toDateTime: TO },
+      () => api.listAmendments,
+    ],
+    [
+      'committee_lookup',
+      committeeLookupTool,
+      {
+        operation: 'reports',
+        committeeCode: 'hsju00',
+        fromDateTime: FROM,
+        toDateTime: TO,
+      },
+      () => api.getCommitteeSubResource,
+    ],
+    [
+      'committee_reports',
+      committeeReportsTool,
+      { operation: 'list', congress: 119, fromDateTime: FROM, toDateTime: TO },
+      () => api.listCommitteeReports,
+    ],
+    [
+      'crs_reports',
+      crsReportsTool,
+      { operation: 'list', fromDateTime: FROM, toDateTime: TO },
+      () => api.listCrsReports,
+    ],
+    [
+      'senate_nominations',
+      senateNominationsTool,
+      { operation: 'list', congress: 119, fromDateTime: FROM, toDateTime: TO },
+      () => api.listNominations,
+    ],
+  ] as const)(
+    '%s expands plain dates on the service call and in effectiveQuery',
+    async (_name, definition, input, getMock) => {
+      const result = await runToolContract(definition, { ...input });
+      expect(result.isError).not.toBe(true);
+      expect(getMock()).toHaveBeenCalledWith(
+        expect.objectContaining({ fromDateTime: FROM_EXPANDED, toDateTime: TO_EXPANDED }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        effectiveQuery: expect.stringContaining(
+          `fromDateTime=${FROM_EXPANDED}, toDateTime=${TO_EXPANDED}`,
+        ),
+      });
+    },
+  );
+
+  it('omits the 7-day default fromDateTime on bill_summaries when only a plain toDateTime is supplied', async () => {
+    const result = await runToolContract(billSummariesTool, { toDateTime: '2026-12-10' });
+    expect(result.isError).not.toBe(true);
+    const params = api.listSummaries.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(params.fromDateTime).toBeUndefined();
+    expect(params.toDateTime).toBe('2026-12-10T23:59:59Z');
+    expect(result.structuredContent).toMatchObject({
+      effectiveQuery: 'bill summaries (toDateTime=2026-12-10T23:59:59Z)',
+    });
+  });
+
+  it('emits an ignored-input notice for a valid plain date on a non-date operation and rejects an invalid one', async () => {
+    const ok = await runToolContract(billLookupTool, {
+      operation: 'get',
+      congress: 119,
+      billType: 'hr',
+      billNumber: 209,
+      fromDateTime: '2026-12-10',
+    });
+    expect(ok.isError).not.toBe(true);
+    expect(ok.structuredContent).toMatchObject({
+      notice: "'get' does not use fromDateTime, so it was ignored.",
+    });
+    expect(rendered(ok)).toContain("'get' does not use fromDateTime, so it was ignored.");
+    expect(api.getBill).toHaveBeenCalledTimes(1);
+
+    vi.clearAllMocks();
+    const bad = await runToolContract(billLookupTool, {
+      operation: 'get',
+      congress: 119,
+      billType: 'hr',
+      billNumber: 209,
+      fromDateTime: '  2026-02-30  ',
+    });
+    expect(bad.isError).toBe(true);
+    expect(bad.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringContaining('Got: 2026-02-30'),
+        data: { reason: 'invalid_date_range', retryable: false, value: '2026-02-30' },
+      },
+    });
+    expect(api.getBill).not.toHaveBeenCalled();
+  });
+
+  it('rejects a mixed reversed pair before any upstream request', async () => {
+    const result = await runToolContract(billLookupTool, {
+      operation: 'list',
+      congress: 119,
+      fromDateTime: '2026-12-11',
+      toDateTime: '2026-12-10T23:59:59Z',
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_date_range', retryable: false },
+      },
+    });
+    expect(api.listBills).not.toHaveBeenCalled();
   });
 });

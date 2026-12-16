@@ -4,7 +4,6 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
 
 import { formatCommitteeReports } from '@/mcp-server/tools/format-helpers.js';
 import {
@@ -18,8 +17,10 @@ import {
   documentWindowInput,
   documentWindowQuery,
   identityErrorContracts,
+  invalidDateRangeErrorContract,
   listEnrichment,
   listOrDetail,
+  missingIdentityErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
@@ -102,7 +103,13 @@ export const committeeReportsTool = tool('congressgov_committee_reports', {
   title: 'Congress.gov Committee Reports',
   description: `Browse and retrieve committee reports from Congress.gov — reports accompany legislation reported out of committee and explain the bill's purpose, committee amendments, dissenting views, and the committee vote. Report types are 'hrpt' (House), 'srpt' (Senate), and 'erpt' (Executive). 'list' is not ordered by date; it takes fromDateTime/toDateTime, which filter on the date Congress.gov last updated a report record, and conference, which selects conference reports — list rows carry no conference field. 'text' lists the published format URLs; 'content' then reads the report's actual text, a bounded character window at a time. A multi-part report (Part 2, Book 3) is filed as one record per part under one report number: 'get', 'text', and 'content' serve Part 1 unless part names another, and list every part number in parts.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  errors: [...congressErrorContracts, ...documentErrorContracts, ...identityErrorContracts],
+  errors: [
+    ...congressErrorContracts,
+    ...documentErrorContracts,
+    ...identityErrorContracts,
+    missingIdentityErrorContract,
+    invalidDateRangeErrorContract,
+  ],
   input: z.object({
     operation: z.enum(['list', 'get', 'text', 'content']).describe('Which data to retrieve.'),
     congress: z.number().int().positive().describe('Congress number.'),
@@ -127,13 +134,13 @@ export const committeeReportsTool = tool('congressgov_committee_reports', {
       .string()
       .optional()
       .describe(
-        "Start of the update-date window for 'list' (ISO 8601, e.g. 2025-06-01T00:00:00Z): the date Congress.gov last updated a report record, not its publication date. Ignored by other operations.",
+        "Start of the update-date window for 'list' (ISO 8601 date, e.g. 2025-06-01, or UTC date-time, e.g. 2025-06-01T00:00:00Z; a plain date expands to T00:00:00Z): the date Congress.gov last updated a report record, not its publication date. Ignored by other operations.",
       ),
     toDateTime: z
       .string()
       .optional()
       .describe(
-        "End of the update-date window for 'list' (ISO 8601). Same field semantics as fromDateTime. Ignored by other operations.",
+        "End of the update-date window for 'list' (ISO 8601 date, e.g. 2025-06-01, or UTC date-time, e.g. 2025-06-01T23:59:59Z; a plain date expands to T23:59:59Z). Same field semantics as fromDateTime. Ignored by other operations.",
       ),
     conference: z
       .boolean()
@@ -211,7 +218,8 @@ export const committeeReportsTool = tool('congressgov_committee_reports', {
     }
 
     if (!input.reportType || !input.reportNumber) {
-      throw validationError(
+      throw ctx.fail(
+        'missing_identity',
         `The '${input.operation}' operation requires reportType and reportNumber. Use 'list' to browse available reports.`,
         {
           operation: input.operation,

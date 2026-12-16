@@ -6,21 +6,39 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import {
   addNotice,
   buildEffectiveQuery,
+  congressErrorContracts,
+  DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS,
+  invalidDateRangeErrorContract,
+  invalidFilterErrorContract,
   lawNumberIdentifier,
+  missingIdentityErrorContract,
+  missingScopeErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
   numericIdentifier,
+  parseCalendarDate,
   toIdentifierNumber,
   toLawNumber,
   validateDateTimeRange,
   validateIsoDateTime,
 } from '@/mcp-server/tools/tool-helpers.js';
+
+function catchError(fn: () => unknown): McpError {
+  try {
+    fn();
+  } catch (error) {
+    if (error instanceof McpError) return error;
+    throw error;
+  }
+  throw new Error('Expected function to throw McpError');
+}
 
 describe('normalizeOptionalString', () => {
   it('returns undefined for undefined input', () => {
@@ -45,37 +63,76 @@ describe('normalizeOptionalString', () => {
 });
 
 describe('validateIsoDateTime', () => {
-  it('returns undefined when value is undefined', () => {
-    expect(validateIsoDateTime(undefined, 'field')).toBeUndefined();
+  it('returns undefined when value is undefined or blank after normalizeOptionalString', () => {
+    expect(validateIsoDateTime(undefined, 'fromDateTime')).toBeUndefined();
+    expect(validateIsoDateTime(undefined, 'toDateTime')).toBeUndefined();
+    expect(validateIsoDateTime(normalizeOptionalString(''), 'fromDateTime')).toBeUndefined();
+    expect(validateIsoDateTime(normalizeOptionalString('   '), 'toDateTime')).toBeUndefined();
+    expect(validateIsoDateTime(normalizeOptionalString('\t\n'), 'fromDateTime')).toBeUndefined();
   });
 
-  it('accepts well-formed ISO 8601 datetime strings', () => {
+  it('accepts well-formed ISO 8601 datetime strings (including trimmed via normalizeOptionalString)', () => {
     expect(validateIsoDateTime('2026-01-15T00:00:00Z', 'fromDateTime')).toBe(
       '2026-01-15T00:00:00Z',
     );
     expect(validateIsoDateTime('2023-12-31T23:59:59Z', 'toDateTime')).toBe('2023-12-31T23:59:59Z');
+    expect(
+      validateIsoDateTime(normalizeOptionalString('  2026-12-10T00:00:00Z  '), 'fromDateTime'),
+    ).toBe('2026-12-10T00:00:00Z');
   });
 
-  it('throws on date-only string (missing time component)', () => {
-    expect(() => validateIsoDateTime('2026-01-15', 'fromDateTime')).toThrow(/ISO 8601/);
-  });
-
-  it('throws on datetime with offset instead of Z', () => {
-    expect(() => validateIsoDateTime('2026-01-15T00:00:00+05:00', 'fromDateTime')).toThrow(
-      /ISO 8601/,
+  it('expands plain YYYY-MM-DD dates to start/end of UTC day', () => {
+    expect(validateIsoDateTime('2026-12-10', 'fromDateTime')).toBe('2026-12-10T00:00:00Z');
+    expect(validateIsoDateTime('2026-12-10', 'toDateTime')).toBe('2026-12-10T23:59:59Z');
+    expect(validateIsoDateTime(normalizeOptionalString('  2026-12-10  '), 'fromDateTime')).toBe(
+      '2026-12-10T00:00:00Z',
     );
+    expect(validateIsoDateTime(normalizeOptionalString('  2026-12-10  '), 'toDateTime')).toBe(
+      '2026-12-10T23:59:59Z',
+    );
+    expect(validateIsoDateTime('2024-02-29', 'fromDateTime')).toBe('2024-02-29T00:00:00Z');
+    expect(validateIsoDateTime('2024-02-29', 'toDateTime')).toBe('2024-02-29T23:59:59Z');
   });
 
-  it('throws on completely invalid string', () => {
-    expect(() => validateIsoDateTime('not-a-date', 'fromDateTime')).toThrow(/ISO 8601/);
+  it.each([
+    '2026-01-15T00:00:00+05:00',
+    '2026-12-10T00:00:00.000Z',
+    '2026-12-10t00:00:00z',
+    '2026-12-10T00:00:00',
+    '2026-12-10 00:00:00Z',
+    '2026-12-10T00:00Z',
+    '2026-12',
+    '2026',
+    '2026-1-5',
+    '2026/12/10',
+    '2026-12-10Z',
+    '0050-01-01',
+    '2026-02-29',
+    '2026-02-30',
+    '2026-04-31',
+    '2026-13-01',
+    '2026-00-10',
+    '2026-01-00',
+    '  2026-12-10  ',
+    'not-a-date',
+  ])('rejects %j with invalid_date_range, both forms named, and raw value intact', (value) => {
+    const error = catchError(() => validateIsoDateTime(value, 'fromDateTime'));
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.message).toBe(
+      `'fromDateTime' must be an ISO 8601 date (2026-05-01) or date-time (2026-05-01T00:00:00Z). Got: ${value}`,
+    );
+    expect(error.data).toEqual({
+      reason: 'invalid_date_range',
+      retryable: false,
+      field: 'fromDateTime',
+      value,
+    });
   });
 
-  it('includes the field name in the error message', () => {
-    expect(() => validateIsoDateTime('bad-date', 'myField')).toThrow(/myField/);
-  });
-
-  it('includes the bad value in the error message', () => {
-    expect(() => validateIsoDateTime('bad-date', 'myField')).toThrow(/bad-date/);
+  it('includes the field name and bad value in the error message', () => {
+    const error = catchError(() => validateIsoDateTime('bad-date', 'toDateTime'));
+    expect(error.message).toContain('toDateTime');
+    expect(error.message).toContain('Got: bad-date');
   });
 
   it('rejects injection-like strings without crashing', () => {
@@ -214,8 +271,37 @@ describe('lawNumberIdentifier / toLawNumber', () => {
     expect(() => toLawNumber('119-90', 118, 'pub')).toThrow(/congress=118/);
   });
 
-  it('names both recovery paths when the congress contradicts the citation', () => {
-    expect(() => toLawNumber('119-90', 118, 'pub')).toThrow(/lawNumber=90/);
+  it('names both recovery paths and carries conflicting_identity on congress mismatch', () => {
+    const error = catchError(() => toLawNumber('119-90', 118, 'pub'));
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.message).toBe(
+      "Law citation '119-90' is from congress 119, but congress=118 was supplied. Pass congress=119, or drop the prefix and pass lawNumber=90.",
+    );
+    expect(error.data).toEqual({
+      reason: 'conflicting_identity',
+      retryable: false,
+      field: 'lawNumber',
+      lawNumber: '119-90',
+      congress: 118,
+    });
+  });
+
+  it('carries conflicting_identity and existing data fields on lawType mismatch', () => {
+    const error = catchError(() => toLawNumber('Pvt. L. No. 119-1', 118, 'pub'));
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.message).toBe(
+      "Law citation 'Pvt. L. No. 119-1' names law type priv in congress 119, but lawType=pub and congress=118 were supplied. Pass lawType=priv and congress=119 to retrieve the cited law.",
+    );
+    expect(error.data).toEqual({
+      reason: 'conflicting_identity',
+      retryable: false,
+      field: 'lawNumber',
+      lawNumber: 'Pvt. L. No. 119-1',
+      lawType: 'pub',
+      congress: 118,
+      citedLawType: 'priv',
+      citedCongress: 119,
+    });
   });
 });
 
@@ -253,9 +339,37 @@ describe('validateDateTimeRange', () => {
     );
   });
 
-  it('names both bounds in the error message', () => {
-    expect(() => validateDateTimeRange(LATE, EARLY)).toThrow(new RegExp(LATE));
-    expect(() => validateDateTimeRange(LATE, EARLY)).toThrow(new RegExp(EARLY));
+  it('names both bounds and carries invalid_date_range with retryable false', () => {
+    const error = catchError(() => validateDateTimeRange(LATE, EARLY));
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.message).toBe(
+      `'fromDateTime' must be earlier than or equal to 'toDateTime'. Got fromDateTime=${LATE}, toDateTime=${EARLY}. Swap the two bounds or widen the range.`,
+    );
+    expect(error.data).toEqual({
+      reason: 'invalid_date_range',
+      retryable: false,
+      field: 'fromDateTime',
+      fromDateTime: LATE,
+      toDateTime: EARLY,
+    });
+  });
+
+  it('compares expanded plain-date and mixed pairs accurately', () => {
+    const expand = (from: string, to: string) =>
+      [validateIsoDateTime(from, 'fromDateTime'), validateIsoDateTime(to, 'toDateTime')] as const;
+    expect(() => validateDateTimeRange(...expand('2026-12-10', '2026-12-10'))).not.toThrow();
+    expect(() =>
+      validateDateTimeRange(...expand('2026-12-10', '2026-12-10T12:00:00Z')),
+    ).not.toThrow();
+    expect(() =>
+      validateDateTimeRange(...expand('2026-12-10T12:00:00Z', '2026-12-10')),
+    ).not.toThrow();
+    expect(() => validateDateTimeRange(...expand('2026-12-11', '2026-12-10'))).toThrow(
+      /earlier than or equal to/,
+    );
+    expect(() => validateDateTimeRange(...expand('2026-12-11', '2026-12-10T23:59:59Z'))).toThrow(
+      /earlier than or equal to/,
+    );
   });
 });
 
@@ -416,4 +530,122 @@ describe('noticeIgnoredInputs', () => {
       "Earlier. 'actions' does not use fromDateTime, so it was ignored.",
     );
   });
+});
+
+describe('congressErrorContracts invalid_request recovery', () => {
+  it('names both ISO 8601 date and date-time forms', () => {
+    const entry = congressErrorContracts.find((contract) => contract.reason === 'invalid_request');
+    expect(entry?.recovery).toContain('ISO 8601');
+    expect(entry?.recovery).toContain('2026-05-01');
+    expect(entry?.recovery).toContain('2026-05-01T00:00:00Z');
+    expect(entry?.recovery).toMatch(/date\b.*date-time/);
+  });
+});
+
+describe('shared exports for argument refusals and date helpers', () => {
+  it('parses valid strict YYYY-MM-DD dates and rejects invalid or non-canonical values', () => {
+    expect(parseCalendarDate('2026-12-10')).toEqual({
+      year: 2026,
+      month: 12,
+      day: 10,
+      normalized: '2026-12-10',
+    });
+    expect(parseCalendarDate('2024-02-29')).toEqual({
+      year: 2024,
+      month: 2,
+      day: 29,
+      normalized: '2024-02-29',
+    });
+    for (const bad of [
+      '',
+      '2026-02-29',
+      '2026-02-30',
+      '2026-04-31',
+      '2026-13-01',
+      '2026-00-10',
+      '2026-01-00',
+      '0050-01-01',
+      '2026-1-5',
+      '2026/12/10',
+      '2026-12-10T00:00:00Z',
+      ' 2026-12-10',
+    ]) {
+      expect(parseCalendarDate(bad), bad).toBeUndefined();
+    }
+  });
+
+  it('exports the four shared validation error contracts with required structure', () => {
+    const contracts = [
+      missingIdentityErrorContract,
+      missingScopeErrorContract,
+      invalidDateRangeErrorContract,
+      invalidFilterErrorContract,
+    ] as const;
+    expect(contracts.map((contract) => contract.reason)).toEqual([
+      'missing_identity',
+      'missing_scope',
+      'invalid_date_range',
+      'invalid_filter',
+    ]);
+    for (const contract of contracts) {
+      expect(contract.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(contract.retryable).toBe(false);
+      expect(contract.when).toMatch(/[A-Za-z]\.$/);
+      expect(contract.recovery.trim().split(/\s+/).filter(Boolean).length).toBeGreaterThanOrEqual(
+        5,
+      );
+      expect('severity' in contract ? contract.severity : undefined).toBeUndefined();
+    }
+    expect(invalidDateRangeErrorContract.thrownBy).toBe('service');
+    expect('thrownBy' in invalidFilterErrorContract).toBe(false);
+  });
+
+  it('exports DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS as 5,000', () => {
+    expect(DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS).toBe(5_000);
+  });
+});
+
+describe('calendar date scan timing', () => {
+  function leastCpuMicrosPerCall(fn: () => void, batch: number, rounds = 5): number {
+    let least = Number.POSITIVE_INFINITY;
+    for (let round = 0; round < rounds; round++) {
+      const start = process.threadCpuUsage();
+      for (let i = 0; i < batch; i++) fn();
+      const used = process.threadCpuUsage(start);
+      least = Math.min(least, (used.user + used.system) / batch);
+    }
+    return least;
+  }
+
+  function timeShape(build: (chars: number) => string, maxChars: number): void {
+    const baseText = build(5_000);
+    let maxRatio = 0;
+    for (let chars = 5_000; chars <= maxChars; chars *= 2) {
+      const text = build(chars);
+      const batch = Math.max(200, Math.round(5_120_000 / chars));
+      const baseMicros = leastCpuMicrosPerCall(() => parseCalendarDate(baseText), batch);
+      const micros = leastCpuMicrosPerCall(() => parseCalendarDate(text), batch);
+      expect(micros, `${chars} chars`).toBeLessThan(chars * 0.1);
+      maxRatio = Math.max(maxRatio, micros / Math.max(baseMicros, 0.05));
+    }
+    expect(maxRatio).toBeLessThan(256);
+  }
+
+  it.each([
+    ['long digit input', (chars: number) => '9'.repeat(chars), 320_000],
+    ['repeated date prefix', (chars: number) => '2026-12-'.repeat(chars / 8), 80_000],
+    ['repeated date token', (chars: number) => '2026-12-10-'.repeat(chars / 11), 80_000],
+    [
+      'one long line ending in a break',
+      (chars: number) => `${'2026-'.repeat(chars / 5)}\n1`,
+      80_000,
+    ],
+    ['breaks throughout', (chars: number) => '  \r\n'.repeat(chars / 4), 80_000],
+  ])(
+    'stays bounded on %s',
+    (_label, build, maxChars) => {
+      timeShape(build, maxChars);
+    },
+    0,
+  );
 });

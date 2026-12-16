@@ -2570,8 +2570,14 @@ describe('committeeLookupTool', () => {
       ['nominations', { operation: 'nominations', committeeCode: 'judiciary' }],
     ] as const)("'%s' validates the window before any request", (_operation, base) => {
       it.each([
-        [{ fromDateTime: '2025-03-01' }, /'fromDateTime' must be an ISO 8601 date-time/],
-        [{ toDateTime: '2025-02-30T00:00:00Z' }, /'toDateTime' must be an ISO 8601 date-time/],
+        [
+          { fromDateTime: '2025-03-01T00:00:00' },
+          /'fromDateTime' must be an ISO 8601 date \(.*\) or date-time/,
+        ],
+        [
+          { toDateTime: '2025-02-30T00:00:00Z' },
+          /'toDateTime' must be an ISO 8601 date \(.*\) or date-time/,
+        ],
         [{ fromDateTime: TO, toDateTime: FROM }, /must be earlier than or equal to 'toDateTime'/],
       ] as const)('rejects %o', async (window, message) => {
         const { result, urls } = await call({ ...base, ...window });

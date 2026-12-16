@@ -5,7 +5,6 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { formatNominations } from '@/mcp-server/tools/format-helpers.js';
 import { rollVotePointer } from '@/mcp-server/tools/roll-vote-pointer.js';
 import {
@@ -13,8 +12,10 @@ import {
   clampPageLimit,
   congressErrorContracts,
   identityErrorContracts,
+  invalidDateRangeErrorContract,
   listEnrichment,
   listOrDetail,
+  missingIdentityErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
@@ -148,7 +149,12 @@ export const senateNominationsTool = tool('congressgov_senate_nominations', {
   title: 'Congress.gov Senate Nominations',
   description: `Browse presidential nominations to federal positions and track the Senate confirmation process. Use 'list' to browse, 'get' for nomination detail, 'actions'/'committees'/'hearings' for confirmation pipeline data (pass a printed hearing's jacketNumber and chamber to congressgov_hearings for its transcript), or 'nominees' to retrieve individual appointees in a multi-nominee batch. Nominations use 'PN' (Presidential Nomination) numbering. Most nominations carry confirmation activity on the parent (e.g., PN1000); multi-part parents (e.g., PN851) carry no activity of their own — their actions, committees, hearings, and nominees live on partitioned children (PN851-1, PN851-2, …). 'get' on a parent that has no \`nominees\` array signals the partitioned form is needed for everything below it. nominationNumber takes either form bare or as its citation (1000 or PN1000, 730-2 or PN730-2). 'list' runs newest update first and takes fromDateTime/toDateTime, which filter on the date Congress.gov last updated a nomination record — not its received date or latest action date. An action that cites its own Senate record vote — an \`actions\` row, or \`latestAction\` on \`list\` and \`get\` — carries \`rollVote\`, the congressgov_roll_votes arguments for that vote.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  errors: [...congressErrorContracts, ...identityErrorContracts],
+  errors: [
+    ...congressErrorContracts,
+    ...identityErrorContracts,
+    missingIdentityErrorContract,
+    invalidDateRangeErrorContract,
+  ],
   input: z.object({
     operation: z
       .enum(['list', 'get', 'nominees', 'actions', 'committees', 'hearings'])
@@ -176,13 +182,13 @@ export const senateNominationsTool = tool('congressgov_senate_nominations', {
       .string()
       .optional()
       .describe(
-        "Start of the update-date window for 'list' (ISO 8601, e.g. 2026-10-01T00:00:00Z): the date Congress.gov last updated a nomination record, not its received or latest action date. Ignored by other operations.",
+        "Start of the update-date window for 'list' (ISO 8601 date, e.g. 2026-10-01, or UTC date-time, e.g. 2026-10-01T00:00:00Z; a plain date expands to T00:00:00Z): the date Congress.gov last updated a nomination record, not its received or latest action date. Ignored by other operations.",
       ),
     toDateTime: z
       .string()
       .optional()
       .describe(
-        "End of the update-date window for 'list' (ISO 8601). Same field semantics as fromDateTime. Ignored by other operations.",
+        "End of the update-date window for 'list' (ISO 8601 date, e.g. 2026-10-01, or UTC date-time, e.g. 2026-10-01T23:59:59Z; a plain date expands to T23:59:59Z). Same field semantics as fromDateTime. Ignored by other operations.",
       ),
     limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
@@ -241,7 +247,8 @@ export const senateNominationsTool = tool('congressgov_senate_nominations', {
     }
 
     if (!nominationNumber) {
-      throw validationError(
+      throw ctx.fail(
+        'missing_identity',
         `The '${input.operation}' operation requires nominationNumber. Use 'list' to browse nominations.`,
         { field: 'nominationNumber', operation: input.operation },
       );
@@ -260,7 +267,8 @@ export const senateNominationsTool = tool('congressgov_senate_nominations', {
 
     if (input.operation === 'nominees') {
       if (!input.ordinal) {
-        throw validationError(
+        throw ctx.fail(
+          'missing_identity',
           "The 'nominees' operation requires 'ordinal' — the position number within the nomination. Use 'get' first to see available ordinals in the nominees array.",
           { field: 'ordinal' },
         );

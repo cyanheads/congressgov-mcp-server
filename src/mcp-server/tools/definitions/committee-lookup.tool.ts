@@ -5,12 +5,7 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import {
-  JsonRpcErrorCode,
-  McpError,
-  requestCancelled,
-  validationError,
-} from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
 
 import { formatCommittees } from '@/mcp-server/tools/format-helpers.js';
 import {
@@ -20,8 +15,11 @@ import {
   clampPageLimit,
   congressErrorContracts,
   identityErrorContracts,
+  invalidDateRangeErrorContract,
   listEnrichment,
   listOrDetail,
+  missingIdentityErrorContract,
+  missingScopeErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
@@ -147,7 +145,21 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
   title: 'Congress.gov Committee Lookup',
   description: `Browse congressional committees and their legislation, reports, and nominations. Use 'list' (with optional 'filter' for name→code resolution) to discover committee codes — the systemCode on each row, such as 'hsju00' or the historical 'n79043125' — then 'get' or drill into 'bills', 'reports', or 'nominations' ('nominations' is Senate-only). 'get' and sub-resources only need committeeCode: the chamber is read from the code's prefix, or from the committee roster when the prefix names no chamber or one that does not hold the code; pass chamber explicitly to override. 'bills' and 'reports' take fromDateTime/toDateTime, a window on the dates Congress.gov updated each row: a row with any update inside the window matches, so a window returns rows added in it plus older rows touched in it. Congress.gov lists a committee's bills roughly from least to most recently updated; 'bills' defaults to order='recent', which reverses that list, and order='oldest' keeps it. Upstream omits bill titles from the 'bills' sub-resource — rows carry only {congress, type, number, actionDate, relationshipType, updateDate, url}; chain 'congressgov_bill_lookup get' per row to retrieve titles and policy area.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  errors: [...congressErrorContracts, ...identityErrorContracts],
+  errors: [
+    ...congressErrorContracts,
+    ...identityErrorContracts,
+    missingIdentityErrorContract,
+    missingScopeErrorContract,
+    invalidDateRangeErrorContract,
+    {
+      code: JsonRpcErrorCode.ValidationError,
+      reason: 'incompatible_chamber',
+      retryable: false,
+      when: 'The nominations operation was requested for a committee outside the Senate chamber.',
+      recovery:
+        'Pass chamber set to senate or supply a Senate committee code to retrieve committee nominations.',
+    },
+  ],
   input: z.object({
     operation: z
       .enum(['list', 'get', 'bills', 'reports', 'nominations'])
@@ -184,13 +196,13 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
       .string()
       .optional()
       .describe(
-        "Start of the update-date window for 'bills' and 'reports' (ISO 8601, e.g. 2025-03-01T00:00:00Z): a row matches when Congress.gov updated it at any time inside the window, so older rows touched in the window match too, and each matched row carries an updateDate from inside the window rather than its latest. Ignored by 'list', 'get', and 'nominations'.",
+        "Start of the update-date window for 'bills' and 'reports' (ISO 8601 date, e.g. 2025-03-01, or UTC date-time, e.g. 2025-03-01T00:00:00Z; a plain date expands to T00:00:00Z): a row matches when Congress.gov updated it at any time inside the window, so older rows touched in the window match too, and each matched row carries an updateDate from inside the window rather than its latest. Ignored by 'list', 'get', and 'nominations'.",
       ),
     toDateTime: z
       .string()
       .optional()
       .describe(
-        "End of the update-date window for 'bills' and 'reports' (ISO 8601). Same semantics as fromDateTime. Ignored by 'list', 'get', and 'nominations'.",
+        "End of the update-date window for 'bills' and 'reports' (ISO 8601 date, e.g. 2025-03-01, or UTC date-time, e.g. 2025-03-01T23:59:59Z; a plain date expands to T23:59:59Z). Same semantics as fromDateTime. Ignored by 'list', 'get', and 'nominations'.",
       ),
     limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
@@ -286,7 +298,8 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
     }
 
     if (!input.committeeCode) {
-      throw validationError(
+      throw ctx.fail(
+        'missing_identity',
         `The '${input.operation}' operation requires committeeCode. Use 'list' to discover available committees.`,
         { operation: input.operation, committeeCode: input.committeeCode },
       );
@@ -358,7 +371,8 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
 
     const inferred = input.chamber ?? resolvedChamber ?? inferChamberFromCode(committeeCode);
     if (!inferred) {
-      throw validationError(
+      throw ctx.fail(
+        'missing_scope',
         `Could not infer chamber from committeeCode '${committeeCode}'. Pass chamber explicitly ('house', 'senate', or 'joint').`,
         { field: 'committeeCode', committeeCode },
       );
@@ -370,7 +384,8 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
     if (input.operation === 'nominations' && chamber !== 'senate') {
       const listed = fromPrefix ? await listedChamber(committeeCode, ctx) : undefined;
       if (listed !== 'senate') {
-        throw validationError(
+        throw ctx.fail(
+          'incompatible_chamber',
           "Nominations are only referred to Senate committees. Use chamber='senate' or a Senate committee code.",
           { field: 'chamber', chamber },
         );

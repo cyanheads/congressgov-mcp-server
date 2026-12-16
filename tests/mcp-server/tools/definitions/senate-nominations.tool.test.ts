@@ -456,7 +456,7 @@ describe('senateNominationsTool', () => {
       async (operation) => {
         for (const window of [
           { fromDateTime: '2026-13-01T00:00:00Z' },
-          { toDateTime: '2026-10-31' },
+          { toDateTime: '2026-10-31T23:59:59' },
           { fromDateTime: TO, toDateTime: FROM },
         ]) {
           const ctx = createMockContext({ errors: senateNominationsTool.errors });
