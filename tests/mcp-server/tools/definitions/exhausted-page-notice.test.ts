@@ -144,7 +144,7 @@ const sites: Site[] = [
     tool: dailyRecordTool as never,
     input: { operation: 'list', offset: 500 },
     prime: (envelope) => mockApi.listDailyRecord.mockResolvedValue(envelope),
-    noticePattern: /No Congressional Record volumes found/,
+    noticePattern: /No Congressional Record issues found/,
   },
   {
     name: 'daily_record issues',

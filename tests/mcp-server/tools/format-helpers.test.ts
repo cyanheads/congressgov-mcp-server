@@ -235,6 +235,65 @@ describe('formatDailyRecord (issue #3)', () => {
     expect(text).toContain('**Formatted Text:** https://www.congress.gov/');
     expect(text).not.toMatch(/###\s*1\.\s*Item/);
   });
+
+  it('heads stamped article rows with articleIndex without duplicating it in the body (#140)', () => {
+    const text = textOf(
+      formatDailyRecord({
+        data: [
+          {
+            articleIndex: 0,
+            sectionName: 'Daily Digest',
+            title: 'First\n\tItem',
+            startPage: 'D407',
+          },
+          {
+            articleIndex: 40,
+            sectionName: 'Extensions of Remarks Section',
+            title: 'CONDEMNING ANTISEMITISM ON UNIVERSITY CAMPUSES',
+            startPage: 'E1225',
+            endPage: 'E1226',
+            extraField: 'kept-value',
+          },
+          {
+            articleIndex: 150,
+            sectionName: 'House Section',
+            title: 'CONFERENCE REPORT ON H.R. 2670',
+            startPage: 'H6947',
+            endPage: 'H6961',
+          },
+        ],
+        pagination: { count: 243, nextOffset: 43 },
+      }),
+    );
+    expect(text).toContain('### articleIndex 0: First Item');
+    expect(text).toContain('### articleIndex 40: CONDEMNING ANTISEMITISM ON UNIVERSITY CAMPUSES');
+    expect(text).toContain('### articleIndex 150: CONFERENCE REPORT ON H.R. 2670');
+    expect(text).not.toContain('**articleIndex:**');
+    expect(text).toContain('kept-value');
+  });
+
+  it('dispatches to the article renderer when only articleIndex is present (#140)', () => {
+    const text = textOf(
+      formatDailyRecord({
+        data: [{ articleIndex: 0, startPage: 'S1' }],
+        pagination: { count: 1, nextOffset: null },
+      }),
+    );
+    expect(text).toContain('### articleIndex 0: Untitled article');
+    expect(text).not.toContain('**articleIndex:**');
+    expect(text).toContain('**Pages:** S1');
+  });
+
+  it('falls back to 1-based heading and preserves non-number articleIndex values (#140)', () => {
+    const text = textOf(
+      formatDailyRecord({
+        data: [{ articleIndex: 'raw-tag', sectionName: 'Senate', title: 'Speech' }],
+        pagination: { count: 1, nextOffset: null },
+      }),
+    );
+    expect(text).toContain('### 1. Speech');
+    expect(text).toContain('raw-tag');
+  });
 });
 
 describe('formatVotes (issue #4)', () => {

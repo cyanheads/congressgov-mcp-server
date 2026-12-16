@@ -48,6 +48,7 @@ const mockApi = {
   getBillSubResource: vi.fn(),
   getCommitteeReportText: vi.fn(),
   getDailyArticles: vi.fn(),
+  getDailyIssuesByDate: vi.fn(),
 };
 const mockDocuments = { fetchDocument: vi.fn() };
 
@@ -627,6 +628,81 @@ describe('congressgov_daily_record — content', () => {
         ctx,
       ),
     ).rejects.toThrow(/issueNumber/);
+  });
+
+  it('resolves a single-issue date and echoes the date in effectiveQuery (#132)', async () => {
+    mockApi.getDailyIssuesByDate.mockResolvedValue({
+      data: [{ volumeNumber: 169, issueNumber: '206', issueDate: '2023-12-14' }],
+      pagination: { count: 1, nextOffset: null },
+    });
+    const ctx = createMockContext({ errors: dailyRecordTool.errors });
+    const input = dailyRecordTool.input.parse({
+      operation: 'content',
+      date: '2023-12-14',
+      articleIndex: 150,
+      characterLimit: 30,
+    });
+    const result = await dailyRecordTool.handler(input, ctx);
+
+    expect(mockApi.getDailyIssuesByDate).toHaveBeenCalledWith(
+      { year: 2023, month: 12, day: 14 },
+      ctx,
+    );
+    expect(mockApi.getDailyArticles).toHaveBeenCalledWith(
+      { volumeNumber: 169, issueNumber: 206, limit: 1, offset: 150 },
+      ctx,
+    );
+    expect(getEnrichment(ctx).effectiveQuery).toBe(
+      'article 150 of volume 169, issue 206 (2023-12-14), text characters 0–30',
+    );
+    expectFencedDocument(joinText(dailyRecordTool.format!(result)), DOC_TEXT.slice(0, 30));
+  });
+
+  it('fails document_unavailable with date-specific recovery when no issue matches date (#132)', async () => {
+    mockApi.getDailyIssuesByDate.mockResolvedValue({
+      data: [],
+      pagination: { count: 0, nextOffset: null },
+    });
+    const result = await runToolContract(dailyRecordTool, {
+      operation: 'content',
+      date: '2023-12-17',
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        message: 'No Congressional Record issue was published on 2023-12-17.',
+        data: {
+          reason: 'document_unavailable',
+          retryable: false,
+          date: '2023-12-17',
+          recovery: {
+            hint: expect.stringMatching(/issues.*list/),
+          },
+        },
+      },
+    });
+    expect(mockApi.getDailyArticles).not.toHaveBeenCalled();
+    expect(mockDocuments.fetchDocument).not.toHaveBeenCalled();
+  });
+
+  it('fails upstream_error when a resolved date row lacks numeric volumeNumber or issueNumber (#132)', async () => {
+    mockApi.getDailyIssuesByDate.mockResolvedValue({
+      data: [{ volumeNumber: 169, issueNumber: 'not-a-number' }],
+      pagination: { count: 1, nextOffset: null },
+    });
+    const result = await runToolContract(dailyRecordTool, {
+      operation: 'content',
+      date: '2023-12-14',
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'upstream_error' },
+      },
+    });
+    expect(mockApi.getDailyArticles).not.toHaveBeenCalled();
   });
 });
 

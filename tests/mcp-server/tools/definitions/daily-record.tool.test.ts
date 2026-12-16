@@ -3,8 +3,16 @@
  * @module tests/mcp-server/tools/definitions/daily-record.tool.test
  */
 
-import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('@/config/server-config.js', () => ({
+  getServerConfig: vi.fn().mockReturnValue({
+    apiKey: 'test-api-key',
+    baseUrl: 'https://api.congress.gov/v3',
+  }),
+}));
 
 vi.mock('@/services/congress-api/congress-api-service.js', () => ({
   getCongressApi: vi.fn(),
@@ -14,10 +22,15 @@ vi.mock('@/services/congress-api/congress-api-service.js', () => ({
 import { dailyRecordTool } from '@/mcp-server/tools/definitions/daily-record.tool.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 
+function renderedText(result: { content: Array<{ type: string; text?: string }> }): string {
+  return result.content.map((block) => block.text ?? '').join('\n');
+}
+
 describe('dailyRecordTool', () => {
   const mockApi = {
     listDailyRecord: vi.fn(),
     getDailyIssues: vi.fn(),
+    getDailyIssuesByDate: vi.fn(),
     getDailyArticles: vi.fn(),
   };
 
@@ -176,5 +189,652 @@ describe('dailyRecordTool', () => {
     await dailyRecordTool.handler(input, ctx);
     const enrichment = getEnrichment(ctx);
     expect(enrichment.notice).toMatch(/No Congressional Record/);
+  });
+
+  // ── #140: articles rows carry the articleIndex that content takes ──────────
+
+  describe('articleIndex stamping and output schema (#140)', () => {
+    it('stamps 0-based articleIndex starting at offset on both surfaces without mutating input rows', async () => {
+      const sourceRows = [
+        {
+          sectionName: 'Extensions of Remarks Section',
+          title:
+            'CONDEMNING ANTISEMITISM ON UNIVERSITY CAMPUSES AND THE TESTIMONY OF UNIVERSITY PRESIDENTS IN THE HOUSE COMMITTEE ON EDUCATION AND THE WORKFORCE; Congressional Record Vol. 169, No. 206',
+          startPage: 'E1225',
+          endPage: 'E1226',
+          extra: 'preserved',
+        },
+        {
+          sectionName: 'Extensions of Remarks Section',
+          title:
+            "DR. EMMANUEL BILIRAKIS AND HONORABLE JENNIFER WEXTON NATIONAL PLAN TO END PARKINSON'S ACT; Congressional Record Vol. 169, No. 206",
+          startPage: 'E1225',
+          endPage: 'E1225',
+        },
+        {
+          sectionName: 'Extensions of Remarks Section',
+          title:
+            "DR. EMMANUEL BILIRAKIS AND HONORABLE JENNIFER WEXTON NATIONAL PLAN TO END PARKINSON'S ACT; Congressional Record Vol. 169, No. 206",
+          startPage: 'E1225',
+          endPage: 'E1225',
+        },
+      ];
+      mockApi.getDailyArticles.mockResolvedValue({
+        data: sourceRows,
+        pagination: { count: 243, nextOffset: 43 },
+      });
+
+      const result = await runToolContract(dailyRecordTool, {
+        operation: 'articles',
+        volumeNumber: 169,
+        issueNumber: 206,
+        limit: 3,
+        offset: 40,
+      });
+
+      expect(result.isError).not.toBe(true);
+      const data = (result.structuredContent as { data: Array<Record<string, unknown>> }).data;
+      expect(data.map((row) => row.articleIndex)).toEqual([40, 41, 42]);
+      expect(data[0]).toMatchObject({ extra: 'preserved' });
+      expect(sourceRows[0]).not.toHaveProperty('articleIndex');
+
+      const text = renderedText(result);
+      expect(text).toContain('### articleIndex 40: CONDEMNING ANTISEMITISM');
+      expect(text).toContain('### articleIndex 41: DR. EMMANUEL BILIRAKIS');
+      expect(text).toContain('### articleIndex 42: DR. EMMANUEL BILIRAKIS');
+      expect(text).not.toContain('**articleIndex:**');
+      expect(text).toContain('preserved');
+    });
+
+    it('stamps articleIndex 0..N-1 on the first page and returns empty past the end', async () => {
+      mockApi.getDailyArticles.mockResolvedValueOnce({
+        data: [{ title: 'Alpha' }, { title: 'Beta' }],
+        pagination: { count: 243, nextOffset: 2 },
+      });
+      const first = await runToolContract(dailyRecordTool, {
+        operation: 'articles',
+        volumeNumber: 169,
+        issueNumber: 206,
+        limit: 2,
+      });
+      expect(
+        (first.structuredContent as { data: Array<Record<string, unknown>> }).data.map(
+          (row) => row.articleIndex,
+        ),
+      ).toEqual([0, 1]);
+
+      mockApi.getDailyArticles.mockResolvedValueOnce({
+        data: [],
+        pagination: { count: 243, nextOffset: null },
+      });
+      const pastEnd = await runToolContract(dailyRecordTool, {
+        operation: 'articles',
+        volumeNumber: 169,
+        issueNumber: 206,
+        limit: 5,
+        offset: 243,
+      });
+      expect(pastEnd.isError).not.toBe(true);
+      expect(pastEnd.structuredContent).toMatchObject({
+        data: [],
+        pagination: { count: 243, nextOffset: null },
+      });
+      expect((pastEnd.structuredContent as Record<string, unknown>).notice).toBeUndefined();
+    });
+
+    it('advertises optional non-negative integer articleIndex on output data rows with passthrough', () => {
+      const parsed = dailyRecordTool.output.parse({
+        data: [
+          { title: 'NDAA', articleIndex: 150, unmapped: { nested: true } },
+          { volumeNumber: 169, issueNumber: '206' },
+        ],
+      });
+      expect(parsed.data?.[0]?.articleIndex).toBe(150);
+      expect(parsed.data?.[0]).toMatchObject({ unmapped: { nested: true } });
+      expect(parsed.data?.[1]?.articleIndex).toBeUndefined();
+      expect(() => dailyRecordTool.output.parse({ data: [{ articleIndex: -1 }] })).toThrow();
+      expect(() => dailyRecordTool.output.parse({ data: [{ articleIndex: 1.5 }] })).toThrow();
+    });
+  });
+
+  // ── #132: date lookup, validation, conflicts, and transition days ──────────
+
+  describe('date lookup end-to-end against real CongressApiService (#132)', () => {
+    const mockFetch = vi.fn();
+
+    const jsonOk = (body: unknown) => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => JSON.stringify(body),
+    });
+
+    beforeEach(async () => {
+      mockFetch.mockReset();
+      mockFetch.mockRejectedValue(new Error('unmocked fetch'));
+      vi.stubGlobal('fetch', mockFetch);
+      const actual = await vi.importActual<
+        typeof import('@/services/congress-api/congress-api-service.js')
+      >('@/services/congress-api/congress-api-service.js');
+      vi.mocked(getCongressApi).mockReturnValue(new actual.CongressApiService());
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('resolves a single-issue date on issues in 1 request with trimmed input', async () => {
+      mockFetch.mockResolvedValueOnce(
+        jsonOk({
+          Results: {
+            IndexStart: 1,
+            Issues: [
+              {
+                Congress: '118',
+                Id: 27295,
+                Issue: '206',
+                Links: { FullRecord: { Ordinal: 5 } },
+                PublishDate: '2023-12-14',
+                Session: '1',
+                Volume: '169',
+              },
+            ],
+            SetSize: 1,
+            TotalCount: 1,
+          },
+          Status: { Code: '200', Message: 'success' },
+        }),
+      );
+
+      const result = await runToolContract(dailyRecordTool, {
+        operation: 'issues',
+        date: '  2023-12-14  ',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        data: [
+          {
+            volumeNumber: 169,
+            issueNumber: '206',
+            issueDate: '2023-12-14',
+            congress: 118,
+            sessionNumber: 1,
+          },
+        ],
+        pagination: { count: 1, nextOffset: null },
+        effectiveQuery: 'issues for 2023-12-14',
+        totalCount: 1,
+      });
+      const text = renderedText(result);
+      expect(text).toContain('Volume 169, Issue 206 — 2023-12-14');
+      expect(text).not.toContain('27295');
+    });
+
+    it('resolves a single-issue date on articles in 2 requests and stamps articleIndex', async () => {
+      mockFetch.mockImplementation(async (rawUrl: string | URL) => {
+        const url = new URL(String(rawUrl));
+        if (url.pathname === '/v3/congressional-record') {
+          return jsonOk({
+            Results: {
+              Issues: [
+                {
+                  Congress: '118',
+                  Id: 27295,
+                  Issue: '206',
+                  PublishDate: '2023-12-14',
+                  Session: '1',
+                  Volume: '169',
+                },
+              ],
+            },
+            Status: { Code: '200', Message: 'success' },
+          });
+        }
+        if (url.pathname === '/v3/daily-congressional-record/169/206/articles') {
+          return jsonOk({
+            articles: [
+              {
+                name: 'House Section',
+                sectionArticles: [
+                  {
+                    endPage: 'H6961',
+                    startPage: 'H6947',
+                    title:
+                      'CONFERENCE REPORT ON H.R. 2670, NATIONAL DEFENSE AUTHORIZATION ACT FOR FISCAL YEAR 2024; Congressional Record Vol. 169, No. 206',
+                  },
+                ],
+              },
+            ],
+            pagination: { count: 243, next: 'https://api.congress.gov/v3/next' },
+          });
+        }
+        throw new Error(`unmocked fetch: ${url.toString()}`);
+      });
+
+      const result = await runToolContract(dailyRecordTool, {
+        operation: 'articles',
+        date: '2023-12-14',
+        limit: 1,
+        offset: 150,
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        data: [{ articleIndex: 150, sectionName: 'House Section', startPage: 'H6947' }],
+        pagination: { count: 243, nextOffset: 151 },
+        effectiveQuery: 'articles for volume 169, issue 206 (2023-12-14)',
+        totalCount: 243,
+      });
+      expect(renderedText(result)).toContain(
+        '### articleIndex 150: CONFERENCE REPORT ON H.R. 2670',
+      );
+    });
+
+    it('returns both transition-day issues on issues with local limit/offset slicing and cap clamping', async () => {
+      const transitionPayload = {
+        Results: {
+          IndexStart: 1,
+          Issues: [
+            {
+              Congress: '118',
+              Id: 27150,
+              Issue: '1',
+              PublishDate: '2023-01-03',
+              Session: '1',
+              Volume: '169',
+            },
+            {
+              Congress: '117',
+              Id: 27054,
+              Issue: '204',
+              PublishDate: '2023-01-03',
+              Session: '2',
+              Volume: '168',
+            },
+          ],
+          SetSize: 2,
+          TotalCount: 2,
+        },
+        Status: { Code: '200', Message: 'success' },
+      };
+
+      mockFetch.mockResolvedValueOnce(jsonOk(transitionPayload));
+      const page1 = await runToolContract(dailyRecordTool, {
+        operation: 'issues',
+        date: '2023-01-03',
+        limit: 1,
+        offset: 0,
+      });
+      expect(page1.structuredContent).toMatchObject({
+        data: [{ volumeNumber: 169, issueNumber: '1' }],
+        pagination: { count: 2, nextOffset: 1 },
+        effectiveQuery: 'issues for 2023-01-03',
+        totalCount: 2,
+      });
+
+      mockFetch.mockResolvedValueOnce(jsonOk(transitionPayload));
+      const page2 = await runToolContract(dailyRecordTool, {
+        operation: 'issues',
+        date: '2023-01-03',
+        limit: 1,
+        offset: 1,
+      });
+      expect(page2.structuredContent).toMatchObject({
+        data: [{ volumeNumber: 168, issueNumber: '204' }],
+        pagination: { count: 2, nextOffset: null },
+      });
+
+      mockFetch.mockResolvedValueOnce(jsonOk(transitionPayload));
+      const pastEnd = await runToolContract(dailyRecordTool, {
+        operation: 'issues',
+        date: '2023-01-03',
+        limit: 5,
+        offset: 2,
+      });
+      expect(pastEnd.structuredContent).toMatchObject({
+        data: [],
+        pagination: { count: 2, nextOffset: null },
+        totalCount: 2,
+      });
+      expect((pastEnd.structuredContent as Record<string, unknown>).notice).toBeUndefined();
+      expect(renderedText(pastEnd)).toContain('past the end of 2 total items');
+
+      mockFetch.mockResolvedValueOnce(jsonOk(transitionPayload));
+      const overCap = await runToolContract(dailyRecordTool, {
+        operation: 'issues',
+        date: '2023-01-03',
+        limit: 500,
+      });
+      expect(overCap.structuredContent).toMatchObject({
+        pagination: { count: 2, nextOffset: null },
+        notice: 'Requested limit 500; serving up to 250 rows.',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(4);
+    });
+
+    it('fails ambiguous_date with sorted ascending pairs on transition days in 1 request', async () => {
+      mockFetch.mockResolvedValueOnce(
+        jsonOk({
+          Results: {
+            Issues: [
+              {
+                Congress: '118',
+                Issue: '1',
+                PublishDate: '2023-01-03',
+                Session: '1',
+                Volume: '169',
+              },
+              {
+                Congress: '117',
+                Issue: '204',
+                PublishDate: '2023-01-03',
+                Session: '2',
+                Volume: '168',
+              },
+            ],
+          },
+          Status: { Code: '200', Message: 'success' },
+        }),
+      );
+
+      const res2023 = await runToolContract(dailyRecordTool, {
+        operation: 'articles',
+        date: '2023-01-03',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(res2023.isError).toBe(true);
+      expect(res2023.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message: expect.stringContaining('volume 168, issue 204; volume 169, issue 1'),
+          data: {
+            reason: 'ambiguous_date',
+            retryable: false,
+            date: '2023-01-03',
+            issues: [
+              { volumeNumber: 168, issueNumber: '204' },
+              { volumeNumber: 169, issueNumber: '1' },
+            ],
+          },
+        },
+      });
+
+      mockFetch.mockResolvedValueOnce(
+        jsonOk({
+          Results: {
+            Issues: [
+              {
+                Congress: '119',
+                Issue: '1',
+                PublishDate: '2025-01-03',
+                Session: '1',
+                Volume: '171',
+              },
+              {
+                Congress: '118',
+                Issue: '198',
+                PublishDate: '2025-01-03',
+                Session: '2',
+                Volume: '170',
+              },
+            ],
+          },
+          Status: { Code: '200', Message: 'success' },
+        }),
+      );
+      const res2025 = await runToolContract(dailyRecordTool, {
+        operation: 'content',
+        date: '2025-01-03',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(res2025.isError).toBe(true);
+      expect(res2025.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'ambiguous_date',
+            issues: [
+              { volumeNumber: 170, issueNumber: '198' },
+              { volumeNumber: 171, issueNumber: '1' },
+            ],
+          },
+        },
+      });
+    });
+
+    it('returns empty page + notice for issues and articles on a no-issue date in 1 request', async () => {
+      const emptyPayload = {
+        Results: { IndexStart: 1, Issues: [], SetSize: 1, TotalCount: 0 },
+        Status: { Code: '200', Message: 'success' },
+      };
+
+      mockFetch.mockResolvedValueOnce(jsonOk(emptyPayload));
+      const issuesRes = await runToolContract(dailyRecordTool, {
+        operation: 'issues',
+        date: '2023-12-17',
+      });
+      expect(issuesRes.isError).not.toBe(true);
+      expect(issuesRes.structuredContent).toMatchObject({
+        data: [],
+        pagination: { count: 0, nextOffset: null },
+        effectiveQuery: 'issues for 2023-12-17',
+        totalCount: 0,
+        notice: 'No Congressional Record issue was published on 2023-12-17.',
+      });
+      expect(renderedText(issuesRes)).toContain('**0 results**');
+
+      mockFetch.mockResolvedValueOnce(jsonOk(emptyPayload));
+      const articlesRes = await runToolContract(dailyRecordTool, {
+        operation: 'articles',
+        date: '2023-12-17',
+      });
+      expect(articlesRes.isError).not.toBe(true);
+      expect(articlesRes.structuredContent).toMatchObject({
+        data: [],
+        pagination: { count: 0, nextOffset: null },
+        effectiveQuery: 'articles for 2023-12-17',
+        totalCount: 0,
+        notice: 'No Congressional Record issue was published on 2023-12-17.',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      mockFetch.mockResolvedValueOnce(
+        jsonOk({
+          Results: {
+            Issues: [
+              {
+                Congress: '118',
+                Issue: '10',
+                PublishDate: '2023-01-03',
+                Session: '1',
+                Volume: '169',
+              },
+              {
+                Congress: '118',
+                Issue: '2',
+                PublishDate: '2023-01-03',
+                Session: '1',
+                Volume: '169',
+              },
+            ],
+          },
+          Status: { Code: '200', Message: 'success' },
+        }),
+      );
+      const sameVol = await runToolContract(dailyRecordTool, {
+        operation: 'articles',
+        date: '2023-01-03',
+      });
+      expect(sameVol.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'ambiguous_date',
+            issues: [
+              { volumeNumber: 169, issueNumber: '2' },
+              { volumeNumber: 169, issueNumber: '10' },
+            ],
+          },
+        },
+      });
+
+      mockFetch.mockResolvedValueOnce(
+        jsonOk({
+          Results: {
+            Issues: [
+              {
+                Congress: '118',
+                Issue: '1',
+                PublishDate: '2023-01-03',
+                Session: '1',
+                Volume: '169',
+              },
+              {
+                Congress: '117',
+                Issue: 'bad',
+                PublishDate: '2023-01-03',
+                Session: '2',
+                Volume: '168',
+              },
+            ],
+          },
+          Status: { Code: '200', Message: 'success' },
+        }),
+      );
+      const malformedMulti = await runToolContract(dailyRecordTool, {
+        operation: 'articles',
+        date: '2023-01-03',
+      });
+      expect(malformedMulti.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_error' },
+        },
+      });
+    });
+
+    it.each([
+      ['missing volumeNumber', { Issue: '206', PublishDate: '2023-12-14' }],
+      ['non-integer volumeNumber', { Volume: 'abc', Issue: '206', PublishDate: '2023-12-14' }],
+      ['missing issueNumber', { Volume: '169', PublishDate: '2023-12-14' }],
+      ['non-numeric issueNumber', { Volume: '169', Issue: '206A', PublishDate: '2023-12-14' }],
+      ['zero issueNumber', { Volume: '169', Issue: '0', PublishDate: '2023-12-14' }],
+    ])('fails upstream_error on articles when resolved row has %s', async (_label, issue) => {
+      mockFetch.mockResolvedValueOnce(
+        jsonOk({ Results: { Issues: [issue] }, Status: { Code: '200', Message: 'success' } }),
+      );
+      const res = await runToolContract(dailyRecordTool, {
+        operation: 'articles',
+        date: '2023-12-14',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_error' },
+        },
+      });
+    });
+
+    it('rejects malformed/impossible dates on every operation with 0 upstream requests', async () => {
+      const badDates = [
+        '2023-02-30',
+        '2023-13-01',
+        '2023-12',
+        '2023-1-3',
+        '0050-01-01',
+        '2023-12-14T00:00:00Z',
+        '  2026-02-30  ',
+      ];
+      for (const operation of ['list', 'issues', 'articles', 'content'] as const) {
+        const res = await runToolContract(dailyRecordTool, { operation, date: '2023-02-30' });
+        expect(res.isError, operation).toBe(true);
+        expect(res.structuredContent, operation).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: {
+              reason: 'invalid_date_range',
+              retryable: false,
+              field: 'date',
+              value: '2023-02-30',
+            },
+          },
+        });
+      }
+      for (const date of badDates) {
+        const res = await runToolContract(dailyRecordTool, { operation: 'issues', date });
+        expect(res.isError, date).toBe(true);
+        expect(res.structuredContent, date).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason: 'invalid_date_range', field: 'date', value: date.trim() },
+          },
+        });
+      }
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('treats blank or whitespace-only date as unset on list and issues', async () => {
+      mockFetch.mockResolvedValueOnce(
+        jsonOk({ dailyCongressionalRecord: [], pagination: { count: 0 } }),
+      );
+      const listRes = await runToolContract(dailyRecordTool, { operation: 'list', date: '   ' });
+      expect(listRes.isError).not.toBe(true);
+      expect(listRes.structuredContent).toMatchObject({
+        effectiveQuery: 'Congressional Record issues',
+        notice: 'No Congressional Record issues found.',
+      });
+
+      mockFetch.mockResolvedValueOnce(
+        jsonOk({ dailyCongressionalRecord: [], pagination: { count: 0 } }),
+      );
+      const issuesRes = await runToolContract(dailyRecordTool, {
+        operation: 'issues',
+        volumeNumber: 169,
+        date: '',
+      });
+      expect(issuesRes.isError).not.toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      const missingRes = await runToolContract(dailyRecordTool, { operation: 'issues', date: ' ' });
+      expect(missingRes.isError).toBe(true);
+      expect(missingRes.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'missing_identity' } },
+      });
+    });
+
+    it('rejects date on list (incompatible_identity) and date combined with volumeNumber/issueNumber (conflicting_identity)', async () => {
+      const listRes = await runToolContract(dailyRecordTool, {
+        operation: 'list',
+        date: '2023-12-14',
+      });
+      expect(listRes.isError).toBe(true);
+      expect(listRes.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'incompatible_identity', field: 'date', operation: 'list' },
+        },
+      });
+
+      const conflicts = [
+        { operation: 'issues', date: '2023-12-14', volumeNumber: 169 },
+        { operation: 'issues', date: '2023-12-14', issueNumber: 206 },
+        { operation: 'articles', date: '2023-12-14', volumeNumber: 169 },
+        { operation: 'articles', date: '2023-12-14', issueNumber: 206 },
+        { operation: 'content', date: '2023-12-14', volumeNumber: 169, issueNumber: 206 },
+      ] as const;
+      for (const payload of conflicts) {
+        const res = await runToolContract(dailyRecordTool, payload);
+        expect(res.isError, JSON.stringify(payload)).toBe(true);
+        expect(res.structuredContent, JSON.stringify(payload)).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason: 'conflicting_identity', retryable: false, field: 'date' },
+          },
+        });
+      }
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
   });
 });
