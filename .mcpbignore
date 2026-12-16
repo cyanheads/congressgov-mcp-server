@@ -12,6 +12,7 @@
 /.vitest/
 /node_modules/.vitest-cache/
 /.cache/
+/.tsbuildinfo*
 /.github/
 /.vscode/
 /.claude-plugin/
