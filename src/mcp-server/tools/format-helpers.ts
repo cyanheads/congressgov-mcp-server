@@ -738,13 +738,21 @@ const CRS_REPORT_ROW_KEYS = [
 /** Daily Congressional Record articles — flattened from section-wrapped shape. */
 function renderDailyArticleItem(item: Record<string, unknown>, i: number): string {
   const title = s(item, 'title') ?? 'Untitled article';
+  const articleIndex =
+    typeof item.articleIndex === 'number' && Number.isFinite(item.articleIndex)
+      ? item.articleIndex
+      : undefined;
   const section = s(item, 'sectionName');
   const startPage = s(item, 'startPage');
   const endPage = s(item, 'endPage');
   const pages =
     startPage && endPage && startPage !== endPage ? `${startPage}–${endPage}` : startPage;
 
-  const lines = [`### ${i + 1}. ${title}`];
+  const lines = [
+    articleIndex !== undefined
+      ? `### articleIndex ${articleIndex}: ${title}`
+      : `### ${i + 1}. ${title}`,
+  ];
   const meta = join([f('Section', section), f('Pages', pages)]);
   if (meta) lines.push(meta);
 
@@ -757,10 +765,28 @@ function renderDailyArticleItem(item: Record<string, unknown>, i: number): strin
     }
   }
 
-  return withRowRest(item, lines, DAILY_ARTICLE_ROW_KEYS);
+  const rowKeys =
+    articleIndex === undefined && 'articleIndex' in item
+      ? DAILY_ARTICLE_FALLBACK_ROW_KEYS
+      : DAILY_ARTICLE_ROW_KEYS;
+  return withRowRest(item, lines, rowKeys);
 }
 
-const DAILY_ARTICLE_ROW_KEYS = new Set(['title', 'sectionName', 'startPage', 'endPage', 'text']);
+const DAILY_ARTICLE_ROW_KEYS = new Set([
+  'articleIndex',
+  'title',
+  'sectionName',
+  'startPage',
+  'endPage',
+  'text',
+]);
+const DAILY_ARTICLE_FALLBACK_ROW_KEYS = new Set([
+  'title',
+  'sectionName',
+  'startPage',
+  'endPage',
+  'text',
+]);
 
 /** Daily Congressional Record volumes and issues. */
 function renderDailyRecordItem(item: Record<string, unknown>, i: number): string {
@@ -2388,14 +2414,15 @@ export function formatCrsReports(result: Record<string, unknown>): TextBlock[] {
   return tb(sections.length > 0 ? sections.join('\n\n') : renderDetail(result));
 }
 
-/** Daily Congressional Record. Dispatches between volumes/issues and flattened articles. */
+/** Daily Congressional Record. Dispatches between issues and flattened articles. */
 export function formatDailyRecord(result: Record<string, unknown>): TextBlock[] {
   if (Array.isArray(result.data)) {
     const first = result.data[0];
     const firstRecord =
       typeof first === 'object' && first !== null ? (first as Record<string, unknown>) : undefined;
     const renderer =
-      firstRecord && ('sectionName' in firstRecord || 'title' in firstRecord)
+      firstRecord &&
+      ('articleIndex' in firstRecord || 'sectionName' in firstRecord || 'title' in firstRecord)
         ? renderDailyArticleItem
         : renderDailyRecordItem;
     return tb(renderList(result, renderer));
@@ -2405,13 +2432,177 @@ export function formatDailyRecord(result: Record<string, unknown>): TextBlock[] 
   return tb(renderDetail(result));
 }
 
-/** Preserve the hearing's variable nested metadata and the verbatim GPO transcript window. */
+const HEARING_LIST_ROW_KEYS = new Set([
+  'title',
+  'citation',
+  'chamber',
+  'congress',
+  'jacketNumber',
+  'number',
+  'part',
+  'dateIssued',
+  'updateDate',
+  'url',
+]);
+
+const HEADER_HEARING_KEYS = [
+  'title',
+  'citation',
+  'chamber',
+  'congress',
+  'jacketNumber',
+  'number',
+  'part',
+  'updateDate',
+] as const;
+
+const HEARING_DATE_KEYS = new Set(['date']);
+const HEARING_COMMITTEE_KEYS = new Set(['name', 'systemCode']);
+const HEARING_FORMAT_KEYS = new Set(['type', 'url']);
+const HEARING_FORMAT_TYPE_KEY = new Set(['type']);
+const HEARING_FORMAT_URL_KEY = new Set(['url']);
+
+/** Single-line heading for a printed hearing, preserving exact `chamber` spelling when untitled. */
+function hearingHeading(item: Record<string, unknown>): string {
+  const title = s(item, 'title');
+  if (title) return title;
+  const chamber = s(item, 'chamber');
+  const jacket = s(item, 'jacketNumber');
+  const base = chamber ? `${chamber} hearing` : 'Hearing';
+  return jacket ? `${base}, jacket ${jacket}` : base;
+}
+
+/** Verbatim non-blank URL string so query characters and bare hosts remain identical to `structuredContent`. */
+function rawUrl(record: Record<string, unknown>, key = 'url'): string | undefined {
+  const value = record[key];
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+}
+
+/** Printed hearing `list` row; `dateIssued` renders as `**Issued:**` to stay distinct from hearing `dates[]`. */
+function renderHearingListItem(item: Record<string, unknown>, i: number): string {
+  const lines = [`### ${i + 1}. ${hearingHeading(item)}`];
+  const meta = join([
+    f('Citation', s(item, 'citation')),
+    f('Chamber', s(item, 'chamber')),
+    f('Congress', s(item, 'congress')),
+    f('Jacket', s(item, 'jacketNumber')),
+    f('Number', s(item, 'number')),
+    f('Part', s(item, 'part')),
+    f('Issued', s(item, 'dateIssued')),
+    f('Updated', s(item, 'updateDate')),
+  ]);
+  if (meta) lines.push(meta);
+  const url = rawUrl(item);
+  if (url) lines.push(`**URL:** ${url}`);
+  return withRowRest(item, lines, HEARING_LIST_ROW_KEYS);
+}
+
+/** Printed hearing `get` detail with parity across `dates[]`, `committees[]`, verbatim `formats[]`, and trailing fields. */
+function renderHearingDetail(item: Record<string, unknown>): string {
+  const lines = [`# ${hearingHeading(item)}`];
+  const consumed = new Set<string>(HEADER_HEARING_KEYS);
+  const meta = join([
+    f('Citation', s(item, 'citation')),
+    f('Chamber', s(item, 'chamber')),
+    f('Congress', s(item, 'congress')),
+    f('Jacket', s(item, 'jacketNumber')),
+    f('Number', s(item, 'number')),
+    f('Part', s(item, 'part')),
+    f('Updated', s(item, 'updateDate')),
+  ]);
+  if (meta) lines.push(meta);
+
+  if (Array.isArray(item.dates)) {
+    consumed.add('dates');
+    const rendered = item.dates.map((entry) => {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const record = entry as Record<string, unknown>;
+        const date = s(record, 'date');
+        return date ? withUnnamedFields(record, date, HEARING_DATE_KEYS) : renderInline(record);
+      }
+      return String(entry);
+    });
+    if (rendered.length === 1) lines.push(`**Date:** ${rendered[0]}`);
+    else if (rendered.length > 1) lines.push(`**Dates:** ${rendered.join(', ')}`);
+  }
+
+  if (Array.isArray(item.committees)) {
+    consumed.add('committees');
+    const rendered = item.committees.map((entry) => {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const record = entry as Record<string, unknown>;
+        const name = s(record, 'name');
+        const code = s(record, 'systemCode');
+        const label = name && code ? `${name} (${code})` : (name ?? code);
+        return label
+          ? withUnnamedFields(record, label, HEARING_COMMITTEE_KEYS)
+          : renderInline(record);
+      }
+      return String(entry);
+    });
+    if (rendered.length === 1) {
+      lines.push(`**Committee:** ${rendered[0]}`);
+    } else if (rendered.length > 1) {
+      lines.push('**Committees:**');
+      for (const entry of rendered) lines.push(`- ${entry}`);
+    }
+  }
+
+  if (Array.isArray(item.formats)) {
+    consumed.add('formats');
+    for (const entry of item.formats) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const record = entry as Record<string, unknown>;
+        const type = s(record, 'type');
+        const url = rawUrl(record);
+        if (type && url) {
+          lines.push(withUnnamedFields(record, `**${type}:** ${url}`, HEARING_FORMAT_KEYS));
+        } else if (type) {
+          lines.push(withUnnamedFields(record, `**Format:** ${type}`, HEARING_FORMAT_TYPE_KEY));
+        } else if (url) {
+          lines.push(withUnnamedFields(record, `**Format:** ${url}`, HEARING_FORMAT_URL_KEY));
+        } else {
+          lines.push(`**Format:** ${renderInline(record)}`);
+        }
+      } else {
+        lines.push(`**Format:** ${String(entry)}`);
+      }
+    }
+  }
+
+  const rest = renderDetailRest(item, consumed);
+  if (rest) lines.push('', rest);
+  return lines.join('\n');
+}
+
+/**
+ * Printed hearings — `list`, `get`, and `content`. Each root renders on its own
+ * presence, and any remaining top-level fields fall through to `renderDetailRest`.
+ */
 export function formatHearings(result: Record<string, unknown>): TextBlock[] {
+  const sections: string[] = [];
+  const consumed = new Set<string>();
+  if (Array.isArray(result.data)) {
+    sections.push(renderList(result, renderHearingListItem));
+    consumed.add('data');
+    consumed.add('pagination');
+  }
+  if (
+    result.hearing != null &&
+    typeof result.hearing === 'object' &&
+    !Array.isArray(result.hearing)
+  ) {
+    sections.push(renderHearingDetail(result.hearing as Record<string, unknown>));
+    consumed.add('hearing');
+  }
   const content = documentContentOf(result);
-  if (!content) return tb(JSON.stringify(result, null, 2));
-  const { content: _window, ...metadata } = result;
-  const sections = [renderDocumentContent(content)];
-  if (Object.keys(metadata).length) sections.push(JSON.stringify(metadata, null, 2));
+  if (content) {
+    sections.push(renderDocumentContent(content));
+    consumed.add('content');
+  }
+  if (sections.length === 0) return tb(renderDetail(result));
+  const rest = renderDetailRest(result, consumed);
+  if (rest) sections.push(rest);
   return tb(sections.join('\n\n'));
 }
 

@@ -20,6 +20,7 @@ const state = vi.hoisted(() => ({
   close: vi.fn().mockResolvedValue(undefined),
   runSync: vi.fn(),
   init: vi.fn(),
+  initGovInfo: vi.fn(),
   schedule: vi.fn().mockResolvedValue(undefined),
   start: vi.fn(),
   stop: vi.fn(),
@@ -47,6 +48,10 @@ vi.mock('@/services/congress-documents/congress-documents-service.js', () => ({
   initCongressDocuments: vi.fn(),
   getCongressDocuments: vi.fn(),
 }));
+vi.mock('@/services/govinfo/govinfo-service.js', () => ({
+  initGovInfo: state.initGovInfo,
+  getGovInfo: vi.fn(),
+}));
 vi.mock('@/services/congress-mirror/congress-mirror-service.js', () => ({
   initCongressMirror: state.init,
   getCongressMirror: () => ({ mirrorInstance: { close: state.close, runSync: state.runSync } }),
@@ -61,9 +66,10 @@ describe('application lifecycle', () => {
     await import('@/index.js');
   });
   const core = { config: { mcpTransportType: 'http' } } as CoreServices;
-  it('leaves the mirror uninitialized when disabled', async () => {
+  it('leaves the mirror uninitialized when disabled and initializes GovInfo', async () => {
     await state.app?.setup?.(core);
     expect(state.init).not.toHaveBeenCalled();
+    expect(state.initGovInfo).toHaveBeenCalledOnce();
   });
   it('initializes an enabled mirror and its configured refresh schedule', async () => {
     state.config.mirrorEnabled = true;

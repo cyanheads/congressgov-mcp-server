@@ -41,6 +41,7 @@ import {
   getCongressMirror,
   initCongressMirror,
 } from '@/services/congress-mirror/congress-mirror-service.js';
+import { initGovInfo } from '@/services/govinfo/govinfo-service.js';
 import { initSenateVoteService } from '@/services/senate-lis/senate-vote-service.js';
 
 const REPO_ROOT = 'https://github.com/cyanheads/congressgov-mcp-server';
@@ -117,7 +118,7 @@ await createApp({
     withSource(billAnalysisPrompt, 'prompts', 'bill-analysis.prompt.ts'),
     withSource(legislativeResearchPrompt, 'prompts', 'legislative-research.prompt.ts'),
   ],
-  instructions: `Use the congressgov_* tools to access U.S. legislative data via the Congress.gov API v3: bills, amendments, enacted laws, members, committees, roll call votes, presidential nominations, printed hearings, CRS reports, and the daily Congressional Record. The Congress.gov API itself has no keyword search — browse by congress number, bill/report type, date range, chamber, state, and district. An optional local FTS mirror adds congressgov_search_bills (keyword search over bill titles and summaries) when CONGRESS_MIRROR_ENABLED is set; it is off by default, and the tool is not offered at all unless that flag is set. Bills are addressed by congress + billType + billNumber (e.g. 118/hr/1234), amendments by congress + amendmentType + amendmentNumber (e.g. 118/hamdt/255), members by bioguideId, committees by the systemCode a congressgov_committee_lookup 'list' row carries (hsju00, or a historical code such as n79043125). congressgov_roll_votes serves both chambers via its 'chamber' parameter — House votes come from the Congress.gov API, Senate votes from the Senate's official LIS feed, or Voteview's published vote files when that feed can't be read.`,
+  instructions: `Use the congressgov_* tools to access U.S. legislative data via the Congress.gov API v3: bills, amendments, enacted laws, members, committees, roll call votes, presidential nominations, printed hearings, CRS reports, and the daily Congressional Record. The Congress.gov API itself has no keyword search — browse by congress number, bill/report type, date range, chamber, state, and district. An optional local FTS mirror adds congressgov_search_bills (keyword search over bill titles and summaries) when CONGRESS_MIRROR_ENABLED is set; it is off by default, and the tool is not offered at all unless that flag is set. Bills are addressed by congress + billType + billNumber (e.g. 118/hr/1234), amendments by congress + amendmentType + amendmentNumber (e.g. 118/hamdt/255), members by bioguideId, committees by the systemCode a congressgov_committee_lookup 'list' row carries (hsju00, or a historical code such as n79043125). congressgov_roll_votes serves both chambers via its 'chamber' parameter — House votes come from the Congress.gov API, Senate votes from the Senate's official LIS feed, or Voteview's published vote files when that feed can't be read. congressgov_roll_votes Senate 'members' rows also accept bioguideId filtering and carry optional DW-NOMINATE scores from Voteview's members file. congressgov_hearings 'list' enriches rows with optional title and dateIssued from GovInfo (api.govinfo.gov) when available (dateIssued is not always a hearing date; call 'get' for hearing dates and committees) and accepts optional 'filter' on title words. congressgov_member_lookup 'list' accepts optional 'filter' on member names, and congressgov_daily_record 'list' returns recent issues while 'issues', 'articles', and 'content' also accept 'date' (YYYY-MM-DD).`,
   landing: {
     repoRoot: REPO_ROOT,
     tagline: 'U.S. legislative data (bills, votes, members, committees) via MCP.',
@@ -127,6 +128,7 @@ await createApp({
     initCongressApi();
     initSenateVoteService();
     initCongressDocuments();
+    initGovInfo();
 
     /**
      * The bill FTS mirror is opt-in (off by default). When enabled, wire the

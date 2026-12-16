@@ -15,6 +15,7 @@ import {
   formatBills,
   formatCommittees,
   formatCrsReports,
+  formatHearings,
   formatLaws,
   formatMembers,
   formatNominations,
@@ -1098,5 +1099,228 @@ describe('#70 — a windowed summary row renders its window and its bounds', () 
     const text = render({ text: FULL });
     expect(text).not.toContain('**Summary text:**');
     expect(text).not.toContain('textTotalCharacters');
+  });
+});
+
+describe('#147 — formatHearings renders list and get as labeled Markdown without raw JSON', () => {
+  const HEARING_57725 = {
+    chamber: 'Senate',
+    citation: 'S.Hrg.118-29 Part 17',
+    committees: [
+      {
+        name: 'Senate Judiciary Committee',
+        systemCode: 'ssju00',
+        url: 'https://api.congress.gov/v3/committee/senate/ssju00?format=json',
+      },
+    ],
+    congress: 118,
+    dates: [{ date: '2024-03-06' }],
+    formats: [
+      {
+        type: 'Formatted Text',
+        url: 'https://congress.gov/118/chrg/CHRG-118shrg57725/generated/CHRG-118shrg57725.htm',
+      },
+      {
+        type: 'PDF',
+        url: 'https://congress.gov/118/chrg/CHRG-118shrg57725/CHRG-118shrg57725.pdf',
+      },
+    ],
+    jacketNumber: 57725,
+    libraryOfCongressIdentifier: 'LC76235',
+    number: 29,
+    part: 17,
+    title: 'CONFIRMATION HEARING ON FEDERAL APPOINTMENTS',
+    updateDate: '2026-12-16T05:06:18Z',
+  };
+
+  const HEARING_53974 = {
+    chamber: 'Senate',
+    citation: 'S.Hrg.116-637',
+    committees: [
+      {
+        name: 'Senate Judiciary Committee',
+        systemCode: 'ssju00',
+        url: 'https://api.congress.gov/v3/committee/senate/ssju00?format=json',
+      },
+    ],
+    congress: 116,
+    dates: [
+      { date: '2020-10-12' },
+      { date: '2020-10-13' },
+      { date: '2020-10-14' },
+      { date: '2020-10-15' },
+    ],
+    formats: [
+      {
+        type: 'Formatted Text',
+        url: 'https://congress.gov/116/chrg/CHRG-116shrg53974/generated/CHRG-116shrg53974.htm',
+      },
+      {
+        type: 'PDF',
+        url: 'https://congress.gov/116/chrg/CHRG-116shrg53974/CHRG-116shrg53974.pdf',
+      },
+    ],
+    jacketNumber: 53974,
+    libraryOfCongressIdentifier: 'LC72963',
+    number: 637,
+    title:
+      'CONFIRMATION HEARING ON THE NOMINATION OF HON. AMY CONEY BARRETT TO BE AN ASSOCIATE JUSTICE OF THE SUPREME COURT OF THE UNITED STATES',
+    updateDate: '2026-04-30T13:09:23Z',
+  };
+
+  it('renders get detail for 118/senate/57725 with exact heading, metadata, single date/committee, verbatim URLs, and trailing fields', () => {
+    const text = textOf(formatHearings({ hearing: HEARING_57725 }));
+    expect(text).toBe(
+      [
+        '# CONFIRMATION HEARING ON FEDERAL APPOINTMENTS',
+        '**Citation:** S.Hrg.118-29 Part 17 | **Chamber:** Senate | **Congress:** 118 | **Jacket:** 57725 | **Number:** 29 | **Part:** 17 | **Updated:** 2026-12-16T05:06:18Z',
+        '**Date:** 2024-03-06',
+        '**Committee:** Senate Judiciary Committee (ssju00) — url: https://api.congress.gov/v3/committee/senate/ssju00?format=json',
+        '**Formatted Text:** https://congress.gov/118/chrg/CHRG-118shrg57725/generated/CHRG-118shrg57725.htm',
+        '**PDF:** https://congress.gov/118/chrg/CHRG-118shrg57725/CHRG-118shrg57725.pdf',
+        '',
+        '**libraryOfCongressIdentifier:** LC76235',
+      ].join('\n'),
+    );
+    expect(text).not.toContain('www.congress.gov');
+    expect(text).not.toContain('"jacketNumber"');
+  });
+
+  it('renders multi-date 116/senate/53974, multi-committee bullet lists, URL-less and extra sub-fields, and associatedMeeting', () => {
+    const text = textOf(
+      formatHearings({
+        hearing: {
+          ...HEARING_53974,
+          dates: [...HEARING_53974.dates, { date: '2020-10-16', note: 'markup' }],
+          committees: [
+            ...HEARING_53974.committees,
+            {
+              name: 'Senate Rules Committee',
+              systemCode: 'ssra00',
+              url: 'https://api.congress.gov/v3/committee/senate/ssra00?format=json',
+              role: 'joint',
+            },
+          ],
+          formats: [
+            ...HEARING_53974.formats,
+            { type: 'XML', url: 'https://congress.gov/a.xml', isErrata: 'N' },
+            { type: 'EPUB', status: 'pending' },
+          ],
+          associatedMeeting: { eventId: '116999', chamber: 'Senate' },
+          unmappedDetail: 'detail-sentinel',
+        },
+      }),
+    );
+    expect(text).toContain(
+      '**Dates:** 2020-10-12, 2020-10-13, 2020-10-14, 2020-10-15, 2020-10-16 — note: markup',
+    );
+    expect(text).toContain('**Committees:**');
+    expect(text).toContain(
+      '- Senate Judiciary Committee (ssju00) — url: https://api.congress.gov/v3/committee/senate/ssju00?format=json',
+    );
+    expect(text).toContain(
+      '- Senate Rules Committee (ssra00) — url: https://api.congress.gov/v3/committee/senate/ssra00?format=json, role: joint',
+    );
+    expect(text).toContain('**XML:** https://congress.gov/a.xml — isErrata: N');
+    expect(text).toContain('**Format:** EPUB — status: pending');
+    expect(text).toContain('116999');
+    expect(text).toContain('detail-sentinel');
+    expect(text).not.toContain('**Part:**');
+  });
+
+  it('renders list rows with title/dateIssued, collapses embedded newlines, preserves NoChamber, and handles sparse rows', () => {
+    const text = textOf(
+      formatHearings({
+        data: [
+          {
+            chamber: 'House',
+            congress: 118,
+            jacketNumber: 52186,
+            title:
+              'AN OVERVIEW OF THE BUDGET PROPOSAL\n FOR THE NATIONAL INSTITUTE OF STANDARDS\nAND TECHNOLOGY FOR FISCAL YEAR 2024',
+            dateIssued: '2023-05-10',
+            updateDate: '2026-12-02T00:22:17Z',
+            url: 'https://api.congress.gov/v3/hearing/118/house/52186',
+          },
+          {
+            chamber: 'NoChamber',
+            congress: 118,
+            jacketNumber: 59413,
+            number: 583,
+            dateIssued: '2024-06-01',
+            updateDate: '2026-06-11T02:21:34Z',
+          },
+          { jacketNumber: 57725 },
+          { chamber: 'Senate' },
+          { unmapped: 'bare-sentinel' },
+        ],
+        pagination: { count: 10, nextOffset: 5 },
+      }),
+    );
+    expect(text).toContain('**10 results** | next offset: 5');
+    expect(text).toContain(
+      '### 1. AN OVERVIEW OF THE BUDGET PROPOSAL FOR THE NATIONAL INSTITUTE OF STANDARDS AND TECHNOLOGY FOR FISCAL YEAR 2024',
+    );
+    expect(text).toContain('**Issued:** 2023-05-10');
+    expect(text).not.toContain('**Date:** 2023-05-10');
+    expect(text).toContain('**URL:** https://api.congress.gov/v3/hearing/118/house/52186');
+    expect(text).toContain('### 2. NoChamber hearing, jacket 59413');
+    expect(text).toContain('**Number:** 583');
+    expect(text).toContain('**Issued:** 2024-06-01');
+    expect(text).toContain('### 3. Hearing, jacket 57725');
+    expect(text).toContain('### 4. Senate hearing');
+    expect(text).toContain('### 5. Hearing');
+    expect(text).toContain('bare-sentinel');
+    expect(text).not.toContain('"jacketNumber"');
+    expect(text).not.toContain('undefined');
+  });
+
+  it('uses the same sparse untitled fallback heading on get detail with #', () => {
+    expect(
+      textOf(formatHearings({ hearing: { chamber: 'NoChamber', jacketNumber: 59413 } })),
+    ).toMatch(/^# NoChamber hearing, jacket 59413\n/);
+    expect(textOf(formatHearings({ hearing: { jacketNumber: 57725 } }))).toMatch(
+      /^# Hearing, jacket 57725\n/,
+    );
+    expect(textOf(formatHearings({ hearing: { chamber: 'Senate' } }))).toMatch(
+      /^# Senate hearing\n/,
+    );
+    expect(textOf(formatHearings({ hearing: { citation: 'S.Hrg.118-1' } }))).toMatch(
+      /^# Hearing\n/,
+    );
+  });
+
+  it('keeps content-only transcript windows intact and renders multi-root payloads and extra top-level metadata without raw JSON', () => {
+    const contentWindow = {
+      documentTitle: 'Hearing 116/senate/53974',
+      format: 'text',
+      sourceUrl:
+        'https://www.congress.gov/116/chrg/CHRG-116shrg53974/generated/CHRG-116shrg53974.htm',
+      text: 'First\nSecond',
+      offset: 0,
+      nextOffset: null,
+      truncated: false,
+      totalCharacters: 12,
+    };
+    const contentOnly = textOf(formatHearings({ content: contentWindow }));
+    expect(contentOnly).toContain('# Hearing 116/senate/53974');
+    expect(contentOnly).toContain('```\nFirst\nSecond\n```');
+
+    const combined = textOf(
+      formatHearings({
+        data: [{ chamber: 'Senate', congress: 118, jacketNumber: 59593 }],
+        pagination: { count: 1, nextOffset: null },
+        hearing: { chamber: 'Senate', jacketNumber: 57725, title: 'Combined Title' },
+        content: contentWindow,
+        extraTopLevel: 'top-sentinel',
+      }),
+    );
+    expect(combined).toContain('**1 result**');
+    expect(combined).toContain('### 1. Senate hearing, jacket 59593');
+    expect(combined).toContain('# Combined Title');
+    expect(combined).toContain(contentOnly);
+    expect(combined).toContain('**extraTopLevel:** top-sentinel');
+    expect(combined).not.toContain('"extraTopLevel"');
+    expect(combined).not.toContain('"jacketNumber"');
   });
 });

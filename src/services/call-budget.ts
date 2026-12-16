@@ -1,7 +1,7 @@
 /**
  * @fileoverview One time budget for every upstream request a tool call or
- * resource read makes, shared by `CongressApiService`, `SenateVoteService`, and
- * `CongressDocumentsService`.
+ * resource read makes, shared by `CongressApiService`, `SenateVoteService`,
+ * `CongressDocumentsService`, and `GovInfoService`.
  *
  * MCP SDK clients give up on a request after 60 seconds by default. A call can
  * chain several upstream requests — a lookup before a document fetch, a roster

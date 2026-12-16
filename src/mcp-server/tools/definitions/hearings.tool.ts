@@ -3,9 +3,10 @@
  * @module mcp-server/tools/definitions/hearings
  */
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, notFound } from '@cyanheads/mcp-ts-core/errors';
 import { formatHearings } from '@/mcp-server/tools/format-helpers.js';
 import {
+  addNotice,
   anyLetterCase,
   clampCharacterLimit,
   clampPageLimit,
@@ -14,8 +15,11 @@ import {
   documentWindowInput,
   documentWindowQuery,
   identityErrorContracts,
+  invalidFilterErrorContract,
   listEnrichment,
   listOrDetail,
+  missingIdentityErrorContract,
+  normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
   numericIdentifier,
@@ -23,9 +27,18 @@ import {
   toIdentifierNumber,
 } from '@/mcp-server/tools/tool-helpers.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
+import { fetchAllHearings, rowJacketNumber } from '@/services/congress-api/hearing-roster.js';
 import { HEARING_CHAMBERS } from '@/services/congress-api/types.js';
 import { getCongressDocuments } from '@/services/congress-documents/congress-documents-service.js';
 import { selectDocumentUrl } from '@/services/congress-documents/document-formats.js';
+import {
+  GOVINFO_ENRICHMENT_WAIT_MS,
+  type GovInfoHearingMeta,
+  getGovInfo,
+} from '@/services/govinfo/govinfo-service.js';
+import { tokenizeWords } from '@/utils/text-normalization.js';
+
+type ApiRecord = Record<string, unknown>;
 
 /** Congress.gov publishes a bare-host HTTPS link that redirects to its canonical document host. */
 function transcriptUrl(formats: unknown, jacketNumber: number): string {
@@ -70,15 +83,82 @@ const hearingRecovery = {
   offset_past_end: 'Restart at characterOffset 0 and follow nextOffset until it is null.',
 };
 
+function enrichHearingRow(
+  row: ApiRecord,
+  titles: ReadonlyMap<number, GovInfoHearingMeta>,
+): ApiRecord {
+  const jacket = rowJacketNumber(row);
+  if (jacket === undefined) return row;
+  const meta = titles.get(jacket);
+  if (!meta || (meta.title === undefined && meta.dateIssued === undefined)) return row;
+  return {
+    ...row,
+    ...(meta.title !== undefined ? { title: meta.title } : {}),
+    ...(meta.dateIssued !== undefined ? { dateIssued: meta.dateIssued } : {}),
+  };
+}
+
+function matchesAllWords(title: string, queryTokens: readonly string[]): boolean {
+  const titleTokens = new Set(tokenizeWords(title));
+  return queryTokens.every((token) => titleTokens.has(token));
+}
+
+function degradedEnrichmentNotice(error: unknown): string {
+  const reason = error instanceof McpError ? error.data?.reason : undefined;
+  switch (reason) {
+    case 'rate_limited':
+      return 'Hearing titles and issue dates from GovInfo were unavailable because GovInfo rate-limited the request; returning Congress.gov rows without titles.';
+    case 'api_key_rejected':
+      return 'Hearing titles and issue dates from GovInfo were unavailable because GovInfo rejected CONGRESS_API_KEY; returning Congress.gov rows without titles.';
+    case 'upstream_timeout':
+      return 'Hearing titles and issue dates from GovInfo did not arrive in time; returning Congress.gov rows without titles.';
+    default:
+      return 'Hearing titles and issue dates from GovInfo were unavailable; returning Congress.gov rows without titles.';
+  }
+}
+
+const hearingsOutput = listOrDetail(
+  { hearing: 'record', content: 'record' },
+  "Hearing metadata for 'get', or a GPO transcript window for 'content'.",
+  {
+    data: z
+      .array(
+        z
+          .object({
+            title: z
+              .string()
+              .optional()
+              .describe(
+                'Hearing title from GovInfo when matched and non-empty; omitted on unmatched or untitled rows.',
+              ),
+            dateIssued: z
+              .string()
+              .optional()
+              .describe(
+                "GovInfo publication issue date (YYYY-MM-DD) when matched; not always a hearing date — use 'get' for hearing dates and committees.",
+              ),
+          })
+          .passthrough()
+          .describe(
+            'Printed hearing list row, optionally enriched with GovInfo title and dateIssued.',
+          ),
+      )
+      .optional()
+      .describe("Result rows for 'list'."),
+  },
+);
+
 /** A list row's chamber and jacket identify its detail record and published transcript. */
 export const hearingsTool = tool('congressgov_hearings', {
   title: 'Congress.gov Printed Hearings',
   description:
-    "Browse printed congressional hearings, including confirmation hearings. Use 'list' by congress and optionally chamber, 'get' for the publication's dates, committees, and formats, and 'content' to read witness testimony and member questioning in character windows. A nomination's 'hearings' rows supply the jacketNumber. Printed transcripts can appear long after the hearing date.",
+    "Browse printed congressional hearings, including confirmation hearings. Use 'list' by congress and optionally chamber — rows include optional title and dateIssued from GovInfo when available (dateIssued is not always a hearing date; call 'get' for hearing dates and committees), and optional 'filter' matches title words. Use 'get' for the publication's dates, committees, and formats, and 'content' to read witness testimony and member questioning in character windows. A nomination's 'hearings' rows supply the jacketNumber. Printed transcripts can appear long after the hearing date.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   errors: [
     ...congressErrorContracts,
     ...identityErrorContracts,
+    missingIdentityErrorContract,
+    invalidFilterErrorContract,
     ...documentErrorContracts.map((contract) => ({
       ...contract,
       recovery: hearingRecovery[contract.reason],
@@ -97,6 +177,12 @@ export const hearingsTool = tool('congressgov_hearings', {
     jacketNumber: numericIdentifier(
       "Printed hearing jacket number from a hearing list or nomination's hearings row, such as 53974. Required on 'get' and 'content'.",
     ).optional(),
+    filter: z
+      .string()
+      .optional()
+      .describe(
+        "Filter 'list' hearings by title words (case- and accent-insensitive whole words, any order, e.g., 'financial stability oversight council'). Blank is unset; a value with no letter or digit is rejected. Rows without a GovInfo title cannot match and are counted in the notice. Ignored by 'get' and 'content'.",
+      ),
     limit: pageLimitInput(),
     offset: z
       .number()
@@ -106,16 +192,12 @@ export const hearingsTool = tool('congressgov_hearings', {
       .describe("First hearing on a 'list' page, 0-based."),
     ...documentWindowInput,
   }),
-  output: listOrDetail(
-    { hearing: 'record', content: 'record' },
-    "Hearing metadata for 'get', or a GPO transcript window for 'content'.",
-  ),
+  output: hearingsOutput,
   enrichment: listEnrichment,
   format: formatHearings,
   async handler(input, ctx) {
     const api = getCongressApi();
-    if (input.operation !== 'content')
-      noticeIgnoredInputs(ctx, input.operation, { find: input.find });
+    const filter = normalizeOptionalString(input.filter);
     if (input.operation === 'list') {
       if (input.jacketNumber !== undefined) {
         throw ctx.fail(
@@ -124,28 +206,114 @@ export const hearingsTool = tool('congressgov_hearings', {
           { field: 'jacketNumber', operation: 'list' },
         );
       }
+      const queryTokens = filter !== undefined ? tokenizeWords(filter) : undefined;
+      if (filter !== undefined && queryTokens?.length === 0) {
+        throw ctx.fail(
+          'invalid_filter',
+          `filter '${filter}' must contain at least one letter or digit.`,
+          { field: 'filter', value: filter },
+        );
+      }
+      noticeIgnoredInputs(ctx, input.operation, { find: input.find });
+      const limit = clampPageLimit(ctx, input.limit);
+      const scopeSuffix = [input.chamber, filter !== undefined ? `filter=${filter}` : undefined]
+        .filter(Boolean)
+        .join(', ');
+      const effectiveQuery = `Printed hearings in Congress ${input.congress}${scopeSuffix ? ` (${scopeSuffix})` : ''}`;
+
+      if (filter !== undefined && queryTokens) {
+        const { roster, companion: titles } = await fetchAllHearings(
+          { congress: input.congress, chamber: input.chamber },
+          ctx,
+          (signal) => getGovInfo().getHearingTitles(input.congress, ctx, { signal }),
+        );
+        const enriched =
+          titles === undefined
+            ? roster.data
+            : roster.data.map((row) => enrichHearingRow(row, titles));
+        let untitledCount = 0;
+        const matched: ApiRecord[] = [];
+        for (const row of enriched) {
+          if (typeof row.title !== 'string' || row.title.trim().length === 0) {
+            untitledCount++;
+            continue;
+          }
+          if (matchesAllWords(row.title, queryTokens)) matched.push(row);
+        }
+        const windowEnd = input.offset + limit;
+        const result = {
+          data: matched.slice(input.offset, windowEnd),
+          pagination: {
+            count: matched.length,
+            nextOffset: windowEnd < matched.length ? windowEnd : null,
+          },
+        };
+        ctx.enrich.echo(effectiveQuery);
+        ctx.enrich.total(matched.length);
+        if (untitledCount > 0) {
+          addNotice(
+            ctx,
+            `${untitledCount} of ${enriched.length} ${enriched.length === 1 ? 'hearing' : 'hearings'} in this scope ${untitledCount === 1 ? 'has' : 'have'} no GovInfo title and could not be checked against '${filter}'.`,
+          );
+        }
+        notifyIfNoMatches(
+          ctx,
+          result,
+          roster.pagination.count === 0
+            ? 'No printed hearings matched this scope. Try another congress or omit chamber.'
+            : `No titled hearings matched '${filter}'. Try fewer words, omit chamber, or omit filter to browse all hearings.`,
+        );
+        return result;
+      }
+
       const page = await api.listHearings(
         {
           congress: input.congress,
           chamber: input.chamber,
-          limit: clampPageLimit(ctx, input.limit),
+          limit,
           offset: input.offset,
         },
         ctx,
       );
-      ctx.enrich.echo(
-        `Printed hearings in Congress ${input.congress}${input.chamber ? ` (${input.chamber})` : ''}`,
-      );
-      ctx.enrich.total(page.pagination.count);
+      let data = page.data;
+      if (data.length > 0) {
+        try {
+          const titles = await getGovInfo().getHearingTitles(input.congress, ctx, {
+            maxWaitMs: GOVINFO_ENRICHMENT_WAIT_MS,
+          });
+          data = data.map((row) => enrichHearingRow(row, titles));
+        } catch (error) {
+          if (
+            ctx.signal?.aborted ||
+            (error instanceof McpError && error.code === JsonRpcErrorCode.RequestCancelled)
+          ) {
+            throw error;
+          }
+          ctx.log.warning('GovInfo hearing title enrichment degraded', {
+            congress: input.congress,
+            reason: error instanceof McpError ? error.data?.reason : undefined,
+          });
+          addNotice(ctx, degradedEnrichmentNotice(error));
+        }
+      }
+      const result = data === page.data ? page : { ...page, data };
+      ctx.enrich.echo(effectiveQuery);
+      ctx.enrich.total(result.pagination.count);
       notifyIfNoMatches(
         ctx,
-        page,
+        result,
         'No printed hearings matched this scope. Try another congress or omit chamber.',
       );
-      return page;
+      return result;
     }
+    noticeIgnoredInputs(
+      ctx,
+      input.operation,
+      input.operation === 'content' ? { filter } : { find: input.find, filter },
+    );
     if (input.chamber === undefined || input.jacketNumber === undefined) {
-      throw validationError(
+      throw ctx.fail(
+        'missing_identity',
         'Pass congress, chamber and jacketNumber from a hearing list row to retrieve a hearing or its transcript.',
       );
     }

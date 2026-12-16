@@ -19,6 +19,7 @@ import {
   formatCommittees,
   formatCrsReports,
   formatDailyRecord,
+  formatHearings,
   formatMembers,
   formatNominations,
   formatSearchBills,
@@ -607,7 +608,7 @@ const listRenderers: Array<{
   {
     name: 'daily record article',
     render: formatDailyRecord,
-    row: { sectionName: 'Daily Digest', title: 'Next Meeting', startPage: 'D407' },
+    row: { sectionName: 'Daily Digest', title: 'Next Meeting', startPage: 'D407', articleIndex: 0 },
   },
   {
     name: 'House roll call vote',
@@ -667,6 +668,20 @@ const listRenderers: Array<{
       type: 'Submitted',
       formats: [{ type: 'HTML', url: 'https://example.gov/a.htm' }],
       textVersionIndex: 0,
+    },
+  },
+  {
+    name: 'hearing list',
+    render: formatHearings,
+    row: {
+      chamber: 'Senate',
+      congress: 118,
+      jacketNumber: 59593,
+      number: 593,
+      title: 'The Financial Stability Oversight Council Annual Report to Congress',
+      dateIssued: '2024-02-08',
+      updateDate: '2026-12-11T03:21:24Z',
+      url: 'https://api.congress.gov/v3/hearing/118/senate/59593',
     },
   },
 ];
@@ -765,6 +780,7 @@ describe('#55 — boundaries hold for the touched list renderers', () => {
     ['nominations', formatNominations],
     ['bill search', formatSearchBills],
     ['amendments', formatAmendments],
+    ['hearings', formatHearings],
   ];
 
   for (const [name, format] of formatters) {

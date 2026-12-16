@@ -33,7 +33,7 @@ const ServerConfigSchema = z.object({
     .string()
     .default('DEMO_KEY')
     .describe(
-      'Congress.gov API key from api.data.gov — optional (fallbacks: DEMO_KEY 30/hour and 50/day per IP, registered key 5000/hour; upstream hourly quota headers take precedence)',
+      'API key from api.data.gov — optional. Sent to Congress.gov (fallbacks: DEMO_KEY 30/hour and 50/day per IP, registered key 5,000/hour; upstream hourly quota headers take precedence) and to GovInfo (api.govinfo.gov) for printed hearing titles under a separate quota (DEMO_KEY 10/hour; response headers govern registered keys, documented up to 36,000/hour for GovInfo keys).',
     ),
   baseUrl: z
     .string()
