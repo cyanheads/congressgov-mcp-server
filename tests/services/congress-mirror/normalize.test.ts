@@ -308,6 +308,138 @@ describe('toFtsMatch', () => {
     expect(rejection(nest(10, 'a OR C', 'x -(((y z)))')).message).toBe(TOO_DEEP);
     expect(toFtsMatch(nest(10, 'a OR C', 'x -(((y)))')).match).toMatch(/^"a" OR /);
   });
+
+  describe('typographic quotes and Unicode dashes (#138)', () => {
+    const LDQUO = String.fromCodePoint(0x201c);
+    const RDQUO = String.fromCodePoint(0x201d);
+    const BDQUO = String.fromCodePoint(0x201e);
+    const REV_DQUO = String.fromCodePoint(0x201f);
+    const FW_QUO = String.fromCodePoint(0xff02);
+    const LSQUO = String.fromCodePoint(0x2018);
+    const RSQUO = String.fromCodePoint(0x2019);
+    const HYPHEN = String.fromCodePoint(0x2010);
+    const NB_HYPHEN = String.fromCodePoint(0x2011);
+    const EN_DASH = String.fromCodePoint(0x2013);
+    const EM_DASH = String.fromCodePoint(0x2014);
+    const MINUS_SIGN = String.fromCodePoint(0x2212);
+    const FW_HYPHEN = String.fromCodePoint(0xff0d);
+    const GARAY_MINUS = String.fromCodePoint(0x10d6e);
+    const YEZIDI_HYPHEN = String.fromCodePoint(0x10ead);
+
+    it.each([
+      [`covid${EN_DASH}19`, `"covid${EN_DASH}19"`],
+      [`a ${EN_DASH} b`, '"a" AND "b"'],
+      [`${LSQUO}single${RSQUO}`, `"${LSQUO}single${RSQUO}"`],
+      [`it${RSQUO}s`, `"it${RSQUO}s"`],
+      [`drones ${EM_DASH} `, '"drones"'],
+    ])(
+      'leaves intra-word dash, standalone dash, and single quotes unchanged for %o',
+      (query, match) => {
+        expect(toFtsMatch(query)).toEqual({ match, unmatched: [], exclusions: [] });
+      },
+    );
+
+    it('rejects a lone em dash or supplementary dash as having nothing to search', () => {
+      expect(rejection(EM_DASH).message).toBe(NOTHING_TO_SEARCH);
+      expect(rejection(YEZIDI_HYPHEN).message).toBe(NOTHING_TO_SEARCH);
+    });
+
+    it.each([
+      [`${LDQUO}foreign intelligence${RDQUO}`, '"foreign intelligence"'],
+      [`"foreign intelligence${RDQUO}`, '"foreign intelligence"'],
+      [`${BDQUO}foreign intelligence${REV_DQUO}`, '"foreign intelligence"'],
+      [`${FW_QUO}foreign intelligence${FW_QUO}`, '"foreign intelligence"'],
+      [`say${LDQUO}hi${RDQUO}there`, '"say" AND "hi" AND "there"'],
+    ])('pairs ASCII, typographic, and fullwidth double quotes in %o', (query, match) => {
+      expect(toFtsMatch(query)).toEqual({ match, unmatched: [], exclusions: [] });
+    });
+
+    it.each([
+      [`${LDQUO}unclosed`, '"unclosed"', ['"'], []],
+      [`don${LDQUO}t`, '"dont"', ['"'], []],
+      [`${LDQUO}a"b${RDQUO}`, '"a" AND "b"', ['"'], []],
+      [`drones ${EN_DASH}${LDQUO}unclosed`, '"drones" NOT "unclosed"', ['"'], ['-']],
+    ])(
+      'reports an odd typographic double quote canonically for %o',
+      (query, match, unmatched, exclusions) => {
+        expect(toFtsMatch(query)).toEqual({ match, unmatched, exclusions });
+      },
+    );
+
+    it.each([
+      ['hyphen', HYPHEN],
+      ['non-breaking hyphen', NB_HYPHEN],
+      ['en dash', EN_DASH],
+      ['em dash', EM_DASH],
+      ['minus sign', MINUS_SIGN],
+      ['fullwidth hyphen-minus', FW_HYPHEN],
+      ['Garay minus sign', GARAY_MINUS],
+      ['Yezidi hyphenation mark', YEZIDI_HYPHEN],
+    ])('treats a leading %s as an exclusion without splitting surrogate pairs', (_label, dash) => {
+      expect(toFtsMatch(`drones ${dash}agriculture`)).toEqual({
+        match: '"drones" NOT "agriculture"',
+        unmatched: [],
+        exclusions: ['-'],
+      });
+    });
+
+    it.each([
+      [`drones ${EN_DASH}(a OR b)`, '"drones" NOT ("a" OR "b")', [], ['-']],
+      [`drones ${YEZIDI_HYPHEN}(a OR b)`, '"drones" NOT ("a" OR "b")', [], ['-']],
+      [`drones ${EN_DASH}${LDQUO}phrase here${RDQUO}`, '"drones" NOT "phrase here"', [], ['-']],
+      [
+        `drones ${YEZIDI_HYPHEN}${LDQUO}phrase here${RDQUO}`,
+        '"drones" NOT "phrase here"',
+        [],
+        ['-'],
+      ],
+      [`drones ${EN_DASH}${EN_DASH}agriculture`, `"drones" NOT "${EN_DASH}agriculture"`, [], ['-']],
+      [
+        `drones ${YEZIDI_HYPHEN}${YEZIDI_HYPHEN}agriculture`,
+        `"drones" NOT "${YEZIDI_HYPHEN}agriculture"`,
+        [],
+        ['-'],
+      ],
+      [`${EN_DASH}OR solar`, '"solar" NOT "OR"', [], ['-']],
+      [`drones ${EN_DASH}${LDQUO}${RDQUO}`, '"drones"', [], []],
+      [`drones ${EN_DASH}()`, '"drones"', [], []],
+      [`drones ${EN_DASH}(smoke`, '"drones" NOT "smoke"', ['('], ['-']],
+      [`drones ${EN_DASH}heat NOT smoke`, '"drones" NOT ("heat" OR "smoke")', [], ['-', 'NOT']],
+    ])('translates Unicode-dash operator form %o', (query, match, unmatched, exclusions) => {
+      expect(toFtsMatch(query)).toEqual({ match, unmatched, exclusions });
+    });
+
+    it.each([
+      [`${EN_DASH}agriculture`, `${EN_DASH}agriculture`],
+      [`${YEZIDI_HYPHEN}agriculture`, `${YEZIDI_HYPHEN}agriculture`],
+      [`${EN_DASH}${LDQUO}phrase here${RDQUO}`, `${EN_DASH}${LDQUO}phrase here${RDQUO}`],
+    ])('rejects exclusion-only Unicode-dash query %o citing the original slice', (query, token) => {
+      const error = rejection(query);
+      expect(error.message).toBe(
+        `The query has no term to search for: ${token} only excludes. Add a term to search for beside it, as in wildfire ${token}.`,
+      );
+      expect(error.literals).toEqual([token]);
+    });
+
+    it('rejects a group containing only a Unicode-dash exclusion', () => {
+      const token = `${EN_DASH}agriculture`;
+      const error = rejection(`drones (${token})`);
+      expect(error.message).toBe(
+        `The group (${token}) has no term to search for: ${token} only excludes. Add a term to search for inside the group, or move ${token} out of it.`,
+      );
+      expect(error.literals).toEqual([token]);
+    });
+
+    it.each([
+      [`drones OR ${EN_DASH}agriculture`, missing('OR')],
+      [`drones OR ${EN_DASH}(a OR b)`, missing('OR')],
+      [`drones NOT ${EN_DASH}agriculture`, MISSING_NOT],
+      [`drones NOT ${EN_DASH}(agriculture)`, MISSING_NOT],
+      [`drones NOT ${YEZIDI_HYPHEN}agriculture`, MISSING_NOT],
+    ])('rejects %o when OR or NOT precedes a leading Unicode dash', (query, message) => {
+      expect(rejection(query).message).toBe(message);
+    });
+  });
 });
 
 /**
@@ -418,5 +550,65 @@ describe('toFtsMatch timing', () => {
     it(`stays linear on ${label} across a 64× span`, () => {
       expect(growth(build, rejected, 1_250)).toBeLessThan(256);
     }, 60_000);
+  }
+
+  const LDQUO = String.fromCodePoint(0x201c);
+  const RDQUO = String.fromCodePoint(0x201d);
+  const EN_DASH = String.fromCodePoint(0x2013);
+  const YEZIDI_HYPHEN = String.fromCodePoint(0x10ead);
+
+  const UNICODE_SHORT_TOKENS: ReadonlyArray<readonly [string, (chars: number) => string, boolean]> =
+    [
+      ['paired curly quotes', (chars) => repeatTo(`${LDQUO}${RDQUO}`, chars), true],
+      [
+        'curly quotes with one unmatched',
+        (chars) => `${repeatTo(`${LDQUO}${RDQUO}`, chars)}${LDQUO}x`,
+        false,
+      ],
+      [
+        'an unmatched curly quote before dashes',
+        (chars) => `${LDQUO}${repeatTo(EN_DASH, chars)}x y`,
+        false,
+      ],
+      ['many curly-quoted phrases', (chars) => repeatTo(`${LDQUO}a b${RDQUO} `, chars), false],
+      ['an en-dash exclusion run', (chars) => `${repeatTo(`${EN_DASH}x `, chars)}y`, false],
+      [
+        'a supplementary-dash exclusion run',
+        (chars) => `${repeatTo(`${YEZIDI_HYPHEN}x `, chars)}y`,
+        false,
+      ],
+      [
+        'one long curly-quoted line ending in a break',
+        (chars) => `${LDQUO}${repeatTo('a ', chars)}${RDQUO}\ny`,
+        false,
+      ],
+      [
+        'a curly-quoted phrase of line breaks',
+        (chars) => `${LDQUO}${repeatTo('  \r\n', chars)}x${RDQUO}`,
+        false,
+      ],
+    ];
+
+  const UNICODE_ONE_WORD: ReadonlyArray<readonly [string, (chars: number) => string, boolean]> = [
+    ['a word of en-dash group openers', (chars) => repeatTo(`${EN_DASH}(`, chars), true],
+    [
+      'a word of supplementary-dash group openers',
+      (chars) => repeatTo(`${YEZIDI_HYPHEN}(`, chars),
+      true,
+    ],
+    ['a word of repeated en dashes', (chars) => `${repeatTo(EN_DASH, chars)}x`, true],
+    ['mixed en dashes and curly quotes', (chars) => repeatTo(`${EN_DASH}${LDQUO}`, chars), true],
+  ];
+
+  for (const [label, build, rejected] of UNICODE_SHORT_TOKENS) {
+    it(`stays linear on ${label} across a 64× span`, () => {
+      expect(growth(build, rejected, 5_000)).toBeLessThan(256);
+    }, 0);
+  }
+
+  for (const [label, build, rejected] of UNICODE_ONE_WORD) {
+    it(`stays linear on ${label} across a 64× span`, () => {
+      expect(growth(build, rejected, 1_250)).toBeLessThan(256);
+    }, 0);
   }
 });

@@ -27,7 +27,11 @@ vi.mock('@/config/server-config.js', () => ({
 
 import { CongressApiService } from '@/services/congress-api/congress-api-service.js';
 import { CongressMirrorService } from '@/services/congress-mirror/congress-mirror-service.js';
-import { createCongressBillIngester, type MirrorApi } from '@/services/congress-mirror/ingest.js';
+import {
+  createCongressBillIngester,
+  type MirrorApi,
+  parseCheckpoint,
+} from '@/services/congress-mirror/ingest.js';
 import { billStoreSpec } from '@/services/congress-mirror/schema.js';
 import { jsonResponse, track, useFakeClock } from '../../helpers/budget-fixtures.js';
 import {
@@ -396,6 +400,51 @@ describe('CongressMirrorService', () => {
       expect(await numbers('smoke exposure')).toEqual([1, 5, 7]);
       expect(await numbers('"smoke exposure"')).toEqual([1, 5]);
       expect(await numbers('-"smoke exposure" smoke')).toEqual([7, 8]);
+    });
+
+    it('matches typographic quotes and Unicode dashes identically to ASCII (#138)', async () => {
+      const ldquo = String.fromCodePoint(0x201c);
+      const rdquo = String.fromCodePoint(0x201d);
+      const enDash = String.fromCodePoint(0x2013);
+      const yezidiHyphen = String.fromCodePoint(0x10ead);
+      const garayMinus = String.fromCodePoint(0x10d6e);
+
+      expect(await matches(`${ldquo}smoke exposure${rdquo}`)).toEqual({
+        numbers: [1, 5],
+        unmatched: [],
+        exclusions: [],
+      });
+      expect(await matches(`wildfire ${enDash}smoke`)).toEqual({
+        numbers: [2, 4, 6],
+        unmatched: [],
+        exclusions: ['-'],
+      });
+      expect(await matches(`wildfire ${yezidiHyphen}smoke`)).toEqual({
+        numbers: [2, 4, 6],
+        unmatched: [],
+        exclusions: ['-'],
+      });
+      expect(await matches(`wildfire ${garayMinus}(smoke OR drought)`)).toEqual({
+        numbers: [2, 6],
+        unmatched: [],
+        exclusions: ['-'],
+      });
+      expect(await matches(`export${enDash}control`)).toEqual({
+        numbers: [11],
+        unmatched: [],
+        exclusions: [],
+      });
+      expect(await matches(`wildfire ${enDash} smoke`)).toEqual({
+        numbers: [1, 5, 8],
+        unmatched: [],
+        exclusions: [],
+      });
+      await expect(
+        service.search({ query: `${enDash}smoke`, limit: 5, offset: 0 }, createMockContext()),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_query', retryable: false },
+      });
     });
 
     it('matches word* as a prefix', async () => {
@@ -1190,6 +1239,57 @@ describe('CongressMirrorService', () => {
 
       await openService([117]);
       expect(await service.mirroredCongresses()).toEqual([118, 119]);
+    });
+  });
+
+  describe('status and parseCheckpoint (#141)', () => {
+    it('exposes persisted status before init, after init, and after a failed refresh', async () => {
+      const before = await service.status();
+      expect(before).toEqual({ status: 'pending', ready: false });
+
+      await service.mirrorInstance.runSync({ mode: 'init', signal: AbortSignal.timeout(60_000) });
+      const afterInit = await service.status();
+      expect(afterInit).toMatchObject({
+        status: 'complete',
+        ready: true,
+        checkpoint: '2026-03-01|119',
+      });
+      expect(typeof afterInit.completedAt).toBe('string');
+
+      api = {
+        ...makeApi([], []),
+        async listBills() {
+          throw new Error('sync boom');
+        },
+      };
+      await expect(
+        service.mirrorInstance.runSync({ mode: 'refresh', signal: AbortSignal.timeout(60_000) }),
+      ).rejects.toThrow('sync boom');
+
+      const afterFailure = await service.status();
+      expect(afterFailure).toMatchObject({
+        status: 'error',
+        ready: true,
+        completedAt: afterInit.completedAt,
+        checkpoint: '2026-03-01|119',
+      });
+    });
+
+    it('parses 3-digit and zero-padded checkpoint congresses and rejects malformed values', () => {
+      expect(parseCheckpoint('2026-03-01|119,118')).toEqual({
+        date: '2026-03-01',
+        congresses: [119, 118],
+      });
+      expect(parseCheckpoint('1975-02-01|094,093')).toEqual({
+        date: '1975-02-01',
+        congresses: [94, 93],
+      });
+      expect(parseCheckpoint('1789-03-04|001')).toEqual({
+        date: '1789-03-04',
+        congresses: [1],
+      });
+      expect(() => parseCheckpoint('2026-03-01')).toThrow(/YYYY-MM-DD\|congresses/);
+      expect(() => parseCheckpoint('2026-03-01|93')).toThrow(/YYYY-MM-DD\|congresses/);
     });
   });
 

@@ -94,12 +94,12 @@ describe('congressgov_search_bills', () => {
   it.each(['   ', '""', '---', '...', '§', '()'])(
     'rejects tokenless query %o at the input boundary before checking readiness',
     (query) => {
-      const ready = vi.spyOn(getCongressMirror(), 'ready');
+      const status = vi.spyOn(getCongressMirror(), 'status');
       const result = searchBillsTool.input.safeParse({ query });
 
       expect(result.success).toBe(false);
       expect(result.error?.issues[0]?.path).toEqual(['query']);
-      expect(ready).not.toHaveBeenCalled();
+      expect(status).not.toHaveBeenCalled();
     },
   );
 
@@ -494,6 +494,358 @@ describe('congressgov_search_bills', () => {
     expect(result.error?.issues[0]).toMatchObject({
       code: 'unrecognized_keys',
       keys: ['billTpye'],
+    });
+  });
+
+  describe('typographic quotes and Unicode dashes (#138)', () => {
+    const LDQUO = String.fromCodePoint(0x201c);
+    const RDQUO = String.fromCodePoint(0x201d);
+    const EN_DASH = String.fromCodePoint(0x2013);
+    const EM_DASH = String.fromCodePoint(0x2014);
+    const contentText = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+      result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+
+    beforeEach(async () => {
+      const rows: Record<string, unknown>[] = [
+        { ...BILLS[0], number: 1, title: 'Foreign Intelligence Surveillance Act' },
+        { ...BILLS[0], number: 2, title: 'Intelligence Gathering from Foreign Adversaries Act' },
+        { ...BILLS[0], number: 3, title: 'Drones in Agriculture Act' },
+        { ...BILLS[0], number: 4, title: 'Drones for Wildfire Response Act' },
+      ];
+      await getCongressMirror().mirrorInstance.close();
+      resetCongressMirror();
+      initCongressMirror({
+        mirrorPath: dbPath,
+        congresses: [119],
+        getApi: () => ({
+          async listBills() {
+            return { data: rows, pagination: { count: rows.length, nextOffset: null } };
+          },
+          async listSummaries() {
+            return { data: [], pagination: { count: 0, nextOffset: null } };
+          },
+        }),
+      });
+      await getCongressMirror().mirrorInstance.runSync({
+        mode: 'init',
+        signal: AbortSignal.timeout(60_000),
+      });
+    });
+
+    it('matches curly-quoted phrases and en-dash exclusions through runToolContract', async () => {
+      const phrase = await runToolContract(searchBillsTool, {
+        query: `${LDQUO}foreign intelligence${RDQUO}`,
+      });
+      const phraseData = (phrase.structuredContent as { data: { billId: string }[] }).data;
+      expect(phraseData.map((row) => row.billId)).toEqual(['119/hr/1']);
+      expect((phrase.structuredContent as Record<string, unknown>).notice).toBeUndefined();
+
+      const excluded = await runToolContract(searchBillsTool, {
+        query: `drones ${EN_DASH}agriculture`,
+      });
+      const excludedStructured = excluded.structuredContent as {
+        data: { billId: string }[];
+        notice?: string;
+      };
+      expect(excludedStructured.data.map((row) => row.billId)).toEqual(['119/hr/4']);
+      expect(excludedStructured.notice).toBe(
+        "The query's - at the start of a word was read as an exclusion; to search for a hyphenated term, join the hyphen to the word before it (covid-19).",
+      );
+      expect(contentText(excluded)).toContain(`> ${excludedStructured.notice}`);
+    });
+
+    it('reports canonical unmatched quote notice and fails exclusion-only en-dash queries', async () => {
+      const unmatched = await runToolContract(searchBillsTool, { query: `${LDQUO}foreign` });
+      expect((unmatched.structuredContent as { notice?: string }).notice).toBe(
+        'The query\'s unmatched " was ignored; put " on both sides of an exact phrase.',
+      );
+
+      const token = `${EN_DASH}agriculture`;
+      const rejected = await runToolContract(searchBillsTool, { query: token });
+      expect(rejected.isError).toBe(true);
+      expect(rejected.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message: expect.stringContaining(token),
+          data: { reason: 'invalid_query', retryable: false },
+        },
+      });
+      expect(contentText(rejected)).toContain(`\`${token}\``);
+      expect(searchBillsTool.input.safeParse({ query: EM_DASH }).success).toBe(false);
+    });
+  });
+
+  describe('mirrorSyncedAt (#141)', () => {
+    const contentText = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+      result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+
+    async function reopen(congresses: number[], rows: Record<string, unknown>[]): Promise<void> {
+      await getCongressMirror().mirrorInstance.close();
+      resetCongressMirror();
+      initCongressMirror({
+        mirrorPath: dbPath,
+        congresses,
+        getApi: () => ({
+          async listBills(params) {
+            const data = rows.filter((row) => row.congress === params.congress);
+            return { data, pagination: { count: data.length, nextOffset: null } };
+          },
+          async listSummaries() {
+            return { data: [], pagination: { count: 0, nextOffset: null } };
+          },
+        }),
+      });
+    }
+
+    it('emits mirrorSyncedAt on ready hit, no-match, and out-of-window responses', async () => {
+      await getCongressMirror().mirrorInstance.runSync({
+        mode: 'init',
+        signal: AbortSignal.timeout(60_000),
+      });
+      const { completedAt } = await getCongressMirror().mirrorInstance.status();
+      expect(typeof completedAt).toBe('string');
+
+      for (const args of [
+        { query: 'semiconductor' },
+        { query: 'zzznomatchzzz' },
+        { query: 'semiconductor', congress: 117 },
+      ]) {
+        const result = await runToolContract(searchBillsTool, args);
+        const structured = result.structuredContent as Record<string, unknown>;
+        expect(structured.mirrorSyncedAt).toBe(completedAt);
+        expect(contentText(result)).toContain(`**Mirror synced at:** \`${completedAt}\``);
+      }
+    });
+
+    it('omits mirrorSyncedAt from both surfaces when the mirror is not ready', async () => {
+      const result = await runToolContract(searchBillsTool, { query: 'semiconductor' });
+      const structured = result.structuredContent as Record<string, unknown>;
+      expect('mirrorSyncedAt' in structured).toBe(false);
+      expect(structured.mirroredCongresses).toEqual([]);
+      expect(String(structured.notice)).toMatch(/has not finished its initial build/);
+      const text = contentText(result);
+      expect(text).not.toContain('Mirror synced at');
+      expect(text).not.toContain('mirrorSyncedAt');
+      expect(text).not.toContain('undefined');
+    });
+
+    it('keeps the prior mirrorSyncedAt after a failed refresh over a ready mirror', async () => {
+      await getCongressMirror().mirrorInstance.runSync({
+        mode: 'init',
+        signal: AbortSignal.timeout(60_000),
+      });
+      const { completedAt } = await getCongressMirror().mirrorInstance.status();
+      await getCongressMirror().mirrorInstance.close();
+      resetCongressMirror();
+      initCongressMirror({
+        mirrorPath: dbPath,
+        congresses: [119],
+        getApi: () => ({
+          async listBills() {
+            throw new Error('upstream unavailable');
+          },
+          async listSummaries() {
+            return { data: [], pagination: { count: 0, nextOffset: null } };
+          },
+        }),
+      });
+      await expect(
+        getCongressMirror().mirrorInstance.runSync({
+          mode: 'refresh',
+          signal: AbortSignal.timeout(60_000),
+        }),
+      ).rejects.toThrow('upstream unavailable');
+
+      const result = await runToolContract(searchBillsTool, { query: 'semiconductor' });
+      expect((result.structuredContent as Record<string, unknown>).mirrorSyncedAt).toBe(
+        completedAt,
+      );
+      expect(contentText(result)).toContain(`**Mirror synced at:** \`${completedAt}\``);
+    });
+
+    it('appends an uncovered-congress notice after existing notices when stored congresses are absent from checkpoint', async () => {
+      const initialRows = [
+        { ...BILLS[0], congress: 118, number: 1, updateDate: '2026-01-10' },
+        { ...BILLS[0], congress: 119, number: 1, updateDate: '2026-01-10' },
+      ];
+      await reopen([118, 119], initialRows);
+      await getCongressMirror().mirrorInstance.runSync({
+        mode: 'init',
+        signal: AbortSignal.timeout(60_000),
+      });
+      await reopen([119], [{ ...BILLS[0], congress: 119, number: 1, updateDate: '2026-01-15' }]);
+      await getCongressMirror().mirrorInstance.runSync({
+        mode: 'refresh',
+        signal: AbortSignal.timeout(60_000),
+      });
+
+      const uncovered =
+        'The 118th Congress was not covered by the last completed sync; its rows may be older than mirrorSyncedAt or incomplete. Use congressgov_bill_lookup for current records.';
+
+      const hit = await runToolContract(searchBillsTool, { query: 'semiconductor' });
+      expect((hit.structuredContent as Record<string, unknown>).notice).toBe(uncovered);
+      expect(contentText(hit)).toContain(`> ${uncovered}`);
+
+      const noMatch = await runToolContract(searchBillsTool, {
+        query: '(semiconductor NOT export',
+      });
+      const noMatchNotice = String((noMatch.structuredContent as Record<string, unknown>).notice);
+      expect(noMatchNotice).toContain('unmatched (');
+      expect(noMatchNotice).toContain('read as an exclusion');
+      expect(noMatchNotice).toContain('No bills matched "(semiconductor NOT export"');
+      expect(noMatchNotice.endsWith(` ${uncovered}`)).toBe(true);
+
+      const outOfWindow = await runToolContract(searchBillsTool, {
+        query: 'semiconductor',
+        congress: 117,
+      });
+      const outNotice = String((outOfWindow.structuredContent as Record<string, unknown>).notice);
+      expect(outNotice.endsWith(` ${uncovered}`)).toBe(true);
+      expect(outNotice).toContain("can't search the 117th Congress");
+      expect(contentText(outOfWindow)).toContain(`> ${outNotice}`);
+    });
+
+    it('pluralizes multiple uncovered congresses and handles a failed sync of a newly added congress', async () => {
+      await reopen([119], [{ ...BILLS[0], congress: 119, number: 1, updateDate: '2026-01-10' }]);
+      await getCongressMirror().mirrorInstance.runSync({
+        mode: 'init',
+        signal: AbortSignal.timeout(60_000),
+      });
+      const priorCompletedAt = (await getCongressMirror().mirrorInstance.status()).completedAt;
+
+      await getCongressMirror().mirrorInstance.close();
+      resetCongressMirror();
+      let calls119 = 0;
+      initCongressMirror({
+        mirrorPath: dbPath,
+        congresses: [118, 119],
+        getApi: () => ({
+          async listBills(params) {
+            if (params.congress === 118) {
+              const data = [{ ...BILLS[0], congress: 118, number: 2, updateDate: '2024-01-10' }];
+              return { data, pagination: { count: 1, nextOffset: null } };
+            }
+            calls119 += 1;
+            if (calls119 === 1) {
+              return {
+                data: [
+                  { ...BILLS[0], congress: 119, number: 1, updateDate: '2026-01-10' },
+                  { ...BILLS[0], congress: 119, number: 2, updateDate: '2026-01-11' },
+                ],
+                pagination: { count: 251, nextOffset: 250 },
+              };
+            }
+            throw new Error('interrupted refresh');
+          },
+          async listSummaries() {
+            return { data: [], pagination: { count: 0, nextOffset: null } };
+          },
+        }),
+      });
+      await expect(
+        getCongressMirror().mirrorInstance.runSync({
+          mode: 'refresh',
+          signal: AbortSignal.timeout(60_000),
+        }),
+      ).rejects.toThrow('interrupted refresh');
+
+      const partial = await runToolContract(searchBillsTool, { query: 'semiconductor' });
+      const partialStructured = partial.structuredContent as Record<string, unknown>;
+      expect(partialStructured.mirrorSyncedAt).toBe(priorCompletedAt);
+      expect(partialStructured.mirroredCongresses).toEqual([118, 119]);
+      expect(partialStructured.notice).toContain('The 118th Congress was not covered');
+
+      await reopen(
+        [117, 118, 119],
+        [
+          { ...BILLS[0], congress: 117, number: 1, updateDate: '2026-01-10' },
+          { ...BILLS[0], congress: 118, number: 1, updateDate: '2026-01-10' },
+          { ...BILLS[0], congress: 119, number: 1, updateDate: '2026-01-10' },
+        ],
+      );
+      await getCongressMirror().mirrorInstance.runSync({
+        mode: 'init',
+        signal: AbortSignal.timeout(60_000),
+      });
+      await reopen([119], [{ ...BILLS[0], congress: 119, number: 1, updateDate: '2026-01-20' }]);
+      await getCongressMirror().mirrorInstance.runSync({
+        mode: 'refresh',
+        signal: AbortSignal.timeout(60_000),
+      });
+      const multi = await runToolContract(searchBillsTool, { query: 'semiconductor' });
+      expect((multi.structuredContent as Record<string, unknown>).notice).toBe(
+        'The 117th and 118th Congresses were not covered by the last completed sync; their rows may be older than mirrorSyncedAt or incomplete. Use congressgov_bill_lookup for current records.',
+      );
+    });
+
+    it('emits mirrorSyncedAt with no uncovered-congress notice when checkpoint is absent while ready', async () => {
+      await getCongressMirror().mirrorInstance.runSync({
+        mode: 'init',
+        signal: AbortSignal.timeout(60_000),
+      });
+      const db = await getCongressMirror().mirrorInstance.raw();
+      db.prepare('UPDATE mirror_sync_state SET checkpoint = NULL WHERE id = 1').run();
+      const { completedAt, checkpoint, ready } = await getCongressMirror().mirrorInstance.status();
+      expect(ready).toBe(true);
+      expect(checkpoint).toBeUndefined();
+
+      const cleared = await runToolContract(searchBillsTool, { query: 'semiconductor' });
+      expect((cleared.structuredContent as Record<string, unknown>).mirrorSyncedAt).toBe(
+        completedAt,
+      );
+      expect((cleared.structuredContent as Record<string, unknown>).notice).toBeUndefined();
+
+      await getCongressMirror().mirrorInstance.close();
+      resetCongressMirror();
+      for (const suffix of ['', '-wal', '-shm']) {
+        const path = dbPath + suffix;
+        if (existsSync(path)) rmSync(path, { force: true });
+      }
+      initCongressMirror({
+        mirrorPath: dbPath,
+        congresses: [119],
+        getApi: () => ({
+          async listBills() {
+            return { data: [], pagination: { count: 0, nextOffset: null } };
+          },
+          async listSummaries() {
+            return { data: [], pagination: { count: 0, nextOffset: null } };
+          },
+        }),
+      });
+      await getCongressMirror().mirrorInstance.runSync({
+        mode: 'init',
+        signal: AbortSignal.timeout(60_000),
+      });
+      const emptyStatus = await getCongressMirror().mirrorInstance.status();
+      expect(emptyStatus.ready).toBe(true);
+      expect(emptyStatus.checkpoint).toBeUndefined();
+      const emptyInit = await runToolContract(searchBillsTool, { query: 'semiconductor' });
+      const emptyStructured = emptyInit.structuredContent as Record<string, unknown>;
+      expect(emptyStructured.mirrorSyncedAt).toBe(emptyStatus.completedAt);
+      expect(String(emptyStructured.notice)).not.toContain('not covered');
+    });
+
+    it('matches zero-padded 2-digit congresses in checkpoint against mirroredCongresses', async () => {
+      await reopen(
+        [93, 94],
+        [
+          { ...BILLS[0], congress: 93, number: 1, updateDate: '1973-02-01' },
+          { ...BILLS[0], congress: 94, number: 1, updateDate: '1975-02-01' },
+        ],
+      );
+      await getCongressMirror().mirrorInstance.runSync({
+        mode: 'init',
+        signal: AbortSignal.timeout(60_000),
+      });
+      const { checkpoint, completedAt } = await getCongressMirror().mirrorInstance.status();
+      expect(checkpoint).toBe('1975-02-01|094,093');
+
+      const result = await runToolContract(searchBillsTool, { query: 'semiconductor' });
+      const structured = result.structuredContent as Record<string, unknown>;
+      expect(structured.mirroredCongresses).toEqual([93, 94]);
+      expect(structured.mirrorSyncedAt).toBe(completedAt);
+      expect(structured.notice).toBeUndefined();
     });
   });
 });

@@ -14,6 +14,7 @@ import {
   defineMirror,
   type Mirror,
   type MirrorRow,
+  type MirrorStatus,
   type QueryFilter,
   sqliteMirrorStore,
 } from '@cyanheads/mcp-ts-core/mirror';
@@ -81,6 +82,11 @@ export class CongressMirrorService {
   /** `true` once a full sync has ever completed (queryable even mid-refresh). */
   ready(): Promise<boolean> {
     return this.mirror.ready();
+  }
+
+  /** Persisted sync status, including readiness, last completion timestamp, and checkpoint. */
+  status(): Promise<MirrorStatus> {
+    return this.mirror.status();
   }
 
   /**

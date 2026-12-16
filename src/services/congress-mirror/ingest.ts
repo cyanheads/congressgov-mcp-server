@@ -164,7 +164,11 @@ function formatCheckpoint(date: string, congresses: Iterable<number>): string {
   return `${date}|${listed.join(',')}`;
 }
 
-function parseCheckpoint(checkpoint: string): { congresses: number[]; date: string } {
+/**
+ * Parse a stored `YYYY-MM-DD|ccc,ccc` refresh checkpoint into its date and
+ * numeric congress list. Throws when `checkpoint` does not match that form.
+ */
+export function parseCheckpoint(checkpoint: string): { congresses: number[]; date: string } {
   const match = CHECKPOINT.exec(checkpoint);
   if (!match?.[1] || !match[2]) {
     throw new Error(

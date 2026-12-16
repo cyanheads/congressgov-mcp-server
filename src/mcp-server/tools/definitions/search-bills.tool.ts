@@ -26,6 +26,7 @@ import {
 } from '@/mcp-server/tools/tool-helpers.js';
 import { BILL_TYPE_CODES } from '@/services/congress-api/types.js';
 import { getCongressMirror } from '@/services/congress-mirror/congress-mirror-service.js';
+import { parseCheckpoint } from '@/services/congress-mirror/ingest.js';
 import type { ExclusionForm, UnmatchedMark } from '@/services/congress-mirror/normalize.js';
 import { ordinal } from '@/utils/congress-calendar.js';
 
@@ -72,11 +73,30 @@ function exclusionNotice(forms: readonly ExclusionForm[]): string {
   return `The query's ${MARK_LIST.format(readings.map((reading) => reading.name))} ${forms.length === 1 ? 'was read as an exclusion' : 'were read as exclusions'}; ${readings.map((reading) => reading.advice).join(', and ')}.`;
 }
 
+/**
+ * Notice naming stored congresses absent from the last completed sync's
+ * checkpoint (dropped before a later-date refresh, or partially written by an
+ * in-progress or failed sync). Returns undefined when no checkpoint is stored
+ * or every mirrored congress is covered.
+ */
+function uncoveredCongressNotice(
+  mirrored: readonly number[],
+  checkpoint: string | undefined,
+): string | undefined {
+  if (checkpoint === undefined) return;
+  const covered = new Set(parseCheckpoint(checkpoint).congresses);
+  const uncovered = mirrored.filter((congress) => !covered.has(congress));
+  if (uncovered.length === 0) return;
+  const names = MARK_LIST.format(uncovered.map(ordinal));
+  const singular = uncovered.length === 1;
+  return `The ${names} ${singular ? 'Congress was' : 'Congresses were'} not covered by the last completed sync; ${singular ? 'its' : 'their'} rows may be older than mirrorSyncedAt or incomplete. Use congressgov_bill_lookup for current records.`;
+}
+
 const SEARCH_PAGE_CAP = 100;
 
 const searchBillsDef = tool('congressgov_search_bills', {
   title: 'Congress.gov Bill Search',
-  description: `Keyword-search U.S. bills by title and CRS summary text — the discovery path the Congress.gov API itself lacks (it has no keyword search). Backed by a local full-text index over a bounded window of congresses, which every response names in mirroredCongresses; title and summary are indexed, but policy area and full bill text are not. Returns BM25-ranked matches, each with the bill's derived id (congress/billType/billNumber) for follow-up congressgov_bill_lookup calls and a truncated summary preview. Every query word must match unless OR offers alternatives; "quoted words" match as a phrase, word* as a prefix, -word or NOT word excludes, and parentheses group terms (see query). Narrow with the optional congress, billType, and originChamber filters; a congress outside mirroredCongresses returns an empty result with a notice, not a no-match. Searches the local mirror, not the live API — if the mirror has not finished its initial build it returns an empty result with a notice, not an error.`,
+  description: `Keyword-search U.S. bills by title and CRS summary text — the discovery path the Congress.gov API itself lacks (it has no keyword search). Backed by a local full-text index over a bounded window of congresses, which every response names in mirroredCongresses (with the last completed sync timestamp in mirrorSyncedAt once ready); title and summary are indexed, but policy area and full bill text are not. Returns BM25-ranked matches, each with the bill's derived id (congress/billType/billNumber) for follow-up congressgov_bill_lookup calls and a truncated summary preview. Each row's latestActionDate and latestActionText are as of mirrorSyncedAt; call congressgov_bill_lookup with operation 'get' to read live records. Every query word must match unless OR offers alternatives; "quoted words" match as a phrase, word* as a prefix, -word or NOT word excludes, and parentheses group terms (see query). Narrow with the optional congress, billType, and originChamber filters; a congress outside mirroredCongresses returns an empty result with a notice, not a no-match. Searches the local mirror, not the live API — if the mirror has not finished its initial build it returns an empty result with a notice, not an error.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   errors: [
     {
@@ -95,7 +115,7 @@ const searchBillsDef = tool('congressgov_search_bills', {
       .string()
       .regex(/[\p{L}\p{N}]/u, 'Query must contain at least one letter or number.')
       .describe(
-        'Keywords matched against bill titles and summaries (e.g. "semiconductor export controls"). Words are AND-combined; "two words" matches the exact phrase; word* matches a prefix; -word or NOT word excludes bills from its group, and every group needs a term to search for beside any exclusion; A OR B matches either; ( ) groups terms, and groups that hold OR or an exclusion, or are excluded, nest up to 10 levels deep (a group around a single term or group never counts). Only uppercase AND, OR, and NOT are operators: lowercase and, or, and not, and a quoted "OR", are searched as words. An unmatched (, ), or " is ignored with a notice.',
+        'Keywords matched against bill titles and summaries (e.g. "semiconductor export controls"). Words are AND-combined; "two words" matches the exact phrase; word* matches a prefix; -word or NOT word excludes bills from its group, and every group needs a term to search for beside any exclusion; A OR B matches either; ( ) groups terms, and groups that hold OR or an exclusion, or are excluded, nest up to 10 levels deep (a group around a single term or group never counts). Typographic and fullwidth double quotes behave like ", and leading Unicode dashes or minus signs behave like -. Only uppercase AND, OR, and NOT are operators: lowercase and, or, and not, and a quoted "OR", are searched as words. An unmatched (, ), or " is ignored with a notice.',
       ),
     congress: z
       .number()
@@ -122,12 +142,19 @@ const searchBillsDef = tool('congressgov_search_bills', {
       .describe(
         'Congress numbers the local mirror holds bills for, ascending — the congresses this tool can search. Empty while the mirror has not finished its initial build.',
       ),
+    mirrorSyncedAt: z
+      .string()
+      .optional()
+      .describe(
+        'ISO 8601 UTC timestamp of the last completed mirror sync (preserved across running or failed refreshes). Omitted while the mirror has not finished its initial build.',
+      ),
   },
   enrichmentTrailer: {
     mirroredCongresses: {
       render: (congresses) =>
         `**Mirrored congresses:** ${congresses.length > 0 ? congresses.join(', ') : 'none'}`,
     },
+    mirrorSyncedAt: { label: 'Mirror synced at' },
   },
   format: formatSearchBills,
 
@@ -145,7 +172,8 @@ const searchBillsDef = tool('congressgov_search_bills', {
 
     /** No live-API fallback — a mirror that never completed an initial sync is an
      * empty result plus a notice pointing at the refresh, never a throw. */
-    if (!(await service.ready())) {
+    const status = await service.status();
+    if (!status.ready) {
       ctx.enrich({ mirroredCongresses: [] });
       ctx.enrich.total(0);
       addNotice(
@@ -157,13 +185,18 @@ const searchBillsDef = tool('congressgov_search_bills', {
 
     /** Read from the store, not the configuration — the store is what search reads. */
     const mirroredCongresses = await service.mirroredCongresses();
-    ctx.enrich({ mirroredCongresses });
+    ctx.enrich({
+      mirroredCongresses,
+      ...(status.completedAt !== undefined ? { mirrorSyncedAt: status.completedAt } : {}),
+    });
     if (input.congress !== undefined && !mirroredCongresses.includes(input.congress)) {
       ctx.enrich.total(0);
       addNotice(
         ctx,
         `The bill search mirror holds ${heldCongresses(mirroredCongresses)}, so it can't search the ${ordinal(input.congress)} Congress. Browse that congress's bills with congressgov_bill_lookup (operation 'list', congress ${input.congress}), which reads Congress.gov live but has no keyword search.`,
       );
+      const uncovered = uncoveredCongressNotice(mirroredCongresses, status.checkpoint);
+      if (uncovered) addNotice(ctx, uncovered);
       return empty;
     }
 
@@ -197,6 +230,8 @@ const searchBillsDef = tool('congressgov_search_bills', {
       result,
       `No bills matched "${input.query}". Try broader or fewer keywords, or remove the congress/billType/originChamber filters.`,
     );
+    const uncovered = uncoveredCongressNotice(mirroredCongresses, status.checkpoint);
+    if (uncovered) addNotice(ctx, uncovered);
     return result;
   },
 });

@@ -9,6 +9,7 @@
 
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { decodeCharacterReferences } from '@/utils/character-references.js';
+import { isDashCodePoint, isDoubleQuoteCodePoint } from '@/utils/text-normalization.js';
 
 /**
  * Strip HTML tags to plain text and decode the character references Congress.gov
@@ -54,11 +55,9 @@ export interface FtsQuery {
  */
 export const MAX_GROUP_DEPTH = 10;
 
-const QUOTE = 0x22;
 const OPEN = 0x28;
 const CLOSE = 0x29;
 const STAR = 0x2a;
-const MINUS = 0x2d;
 
 const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
 
@@ -188,19 +187,24 @@ function missingOperand(operator: Operator): never {
 }
 
 /**
- * Split a query into terms, operators, and group marks in one pass. Quotes pair
- * left to right; an odd last one is skipped as if absent (`don"t` reads `dont`).
+ * Split a query into terms, operators, and group marks in one pass. Double
+ * quotes (`"`, U+201C–U+201F, U+FF02; all BMP) pair left to right in any
+ * combination; an odd last one is skipped as if absent (`don"t` reads `dont`).
  * A `(` opens a group only at the start of a word and a `)` closes one only at
  * its end, past any `(` inside the word it balances, so `501(c)(3)` and
- * `NEAR(wildfire` stay words. A `-` at the start of a word, or touching a phrase
- * or group, excludes it. A word with no letter or digit is dropped.
+ * `NEAR(wildfire` stay words. A Unicode dash (`\p{Pd}`, including
+ * supplementary-plane code points stepped by `widthAt`) or minus sign (U+2212)
+ * at the start of a word, or touching a phrase or group, excludes it. A word
+ * with no letter or digit is dropped.
  */
 function lex(query: string): { stray: number; tokens: Token[] } {
   let lastQuote = -1;
   let quotes = 0;
-  for (let i = query.indexOf('"'); i !== -1; i = query.indexOf('"', i + 1)) {
-    lastQuote = i;
-    quotes++;
+  for (let i = 0; i < query.length; i++) {
+    if (isDoubleQuoteCodePoint(query.charCodeAt(i))) {
+      lastQuote = i;
+      quotes++;
+    }
   }
   const stray = quotes % 2 === 1 ? lastQuote : -1;
   const tokens: Token[] = [];
@@ -231,19 +235,22 @@ function lex(query: string): { stray: number; tokens: Token[] } {
         tokens.push({ kind: 'open', negated: false, close: -1, start: p, end: p + 1 });
         p++;
       }
-      if (p >= end || query.charCodeAt(p) !== MINUS) break;
-      if (p + 1 === end) {
+      if (p >= end) break;
+      const codePoint = query.codePointAt(p);
+      if (codePoint === undefined || !isDashCodePoint(codePoint)) break;
+      const dashWidth = widthAt(query, p);
+      if (p + dashWidth === end) {
         if (!beforePhrase) break;
         phraseNegation = p;
         return;
       }
-      if (query.charCodeAt(p + 1) !== OPEN) {
+      if (query.charCodeAt(p + dashWidth) !== OPEN) {
         negation = p;
-        p++;
+        p += dashWidth;
         break;
       }
-      tokens.push({ kind: 'open', negated: true, close: -1, start: p, end: p + 2 });
-      p += 2;
+      tokens.push({ kind: 'open', negated: true, close: -1, start: p, end: p + dashWidth + 1 });
+      p += dashWidth + 1;
     }
     let trailing = 0;
     while (end - trailing > p && query.charCodeAt(end - trailing - 1) === CLOSE) trailing++;
@@ -266,9 +273,12 @@ function lex(query: string): { stray: number; tokens: Token[] } {
       i++;
       continue;
     }
-    if (query.charCodeAt(i) === QUOTE) {
-      /** Not the stray quote, so the next quote is its partner. */
-      const close = query.indexOf('"', i + 1);
+    if (isDoubleQuoteCodePoint(query.charCodeAt(i))) {
+      /** Not the stray quote, and every double quote is BMP, so the next one is its partner. */
+      let close = i + 1;
+      while (close < query.length && !isDoubleQuoteCodePoint(query.charCodeAt(close))) {
+        close++;
+      }
       const text = spacedText(query, i + 1, close);
       const negated = phraseNegation !== -1;
       if (LETTER_OR_DIGIT.test(text)) {
@@ -290,11 +300,11 @@ function lex(query: string): { stray: number; tokens: Token[] } {
     while (
       end < query.length &&
       !isSeparator(query, end) &&
-      (query.charCodeAt(end) !== QUOTE || end === stray)
+      (!isDoubleQuoteCodePoint(query.charCodeAt(end)) || end === stray)
     ) {
       end += widthAt(query, end);
     }
-    lexRun(i, end, end < query.length && query.charCodeAt(end) === QUOTE);
+    lexRun(i, end, end < query.length && isDoubleQuoteCodePoint(query.charCodeAt(end)));
     i = end;
   }
   return { stray, tokens };
@@ -563,10 +573,13 @@ function translate(
  * AND together; `"two words"` is a phrase; `word*` a prefix; `-word` or
  * `NOT word` excludes from its group; `A OR B` takes either; `( … )` groups.
  * Only uppercase `AND`/`OR`/`NOT` are operators — `or`, `NEAR`, `title:x`, and a
- * quoted `"OR"` are searched as words. Whitespace, control characters, and
- * unpaired surrogates separate terms. An unmatched `(`, `)`, or `"` is ignored
- * and reported in `unmatched`; each exclusion form the query used is reported
- * in `exclusions`.
+ * quoted `"OR"` are searched as words. Typographic and fullwidth double quotes
+ * (U+201C–U+201F, U+FF02) behave like `"`, and leading Unicode dashes (`\p{Pd}`)
+ * or minus sign (U+2212) behave like `-`; `unmatched` and `exclusions` still
+ * report the canonical `'"'` and `'-'` codes. Whitespace, control characters,
+ * and unpaired surrogates separate terms. An unmatched `(`, `)`, or `"` is
+ * ignored and reported in `unmatched`; each exclusion form the query used is
+ * reported in `exclusions`.
  *
  * @throws McpError `ValidationError`, `data.reason: 'invalid_query'`, naming the
  * token, for a query with no term to search for, an operator missing an operand,
