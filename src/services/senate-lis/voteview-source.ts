@@ -25,6 +25,7 @@ import {
   rateLimited,
   requestCancelled,
   serviceUnavailable,
+  timeout,
 } from '@cyanheads/mcp-ts-core/errors';
 import type { RequestContext } from '@cyanheads/mcp-ts-core/utils';
 import {
@@ -38,20 +39,22 @@ import { currentCongressNumber, ordinal } from '@/utils/congress-calendar.js';
 import type { ParsedRollCallVote, SenateVoteSource, SenateVoteSummary } from './types.js';
 import {
   latestVoteviewRollCall,
-  parseVoteviewCongress,
+  parseVoteviewCongressWithMembers,
+  parseVoteviewMembers,
   type VoteviewCongress,
+  type VoteviewMembers,
   voteviewRollCallVote,
   voteviewSessionVotes,
 } from './voteview-parse.js';
 
 const DEFAULT_BASE_URL = 'https://voteview.com/static/data/out';
-const VOTEVIEW_URL = 'https://voteview.com/';
+
+/** Voteview's home page, shared by `source` and `scoreSource` attribution. */
+export const VOTEVIEW_URL = 'https://voteview.com/';
 
 /** The citation Voteview asks for on its data page (voteview.com/data, 2026-11-04). */
 export const VOTEVIEW_CITATION =
   'Lewis, Jeffrey B., Keith Poole, Howard Rosenthal, Adam Boche, Aaron Rudkin, and Luke Sonnet (2026). Voteview: Congressional Roll-Call Votes Database. https://voteview.com/';
-
-const FILE_KINDS = ['rollcalls', 'votes', 'members'] as const;
 
 /**
  * Voteview rewrites its files in a batch after a day's votes (the 2026-09-30
@@ -80,19 +83,73 @@ const RATE_LIMITED_RECOVERY = {
 const LIST_RECOVERY = {
   hint: "Use operation 'list' with chamber 'senate' to see the Senate votes Voteview has for the congress and session, then retry.",
 } as const;
+const CROSSWALK_RECOVERY = {
+  hint: 'Retry using stateCode (optionally with party) to find the senator by name in the returned rows, or retry later.',
+} as const;
+const CROSSWALK_RATE_LIMITED_RECOVERY = {
+  hint: 'Follow Retry-After when supplied, or retry using stateCode (optionally with party) to find the senator by name in the returned rows.',
+} as const;
 
+const CONGRESS_CANCEL_MESSAGE = "The wait for Voteview's Senate vote files was cancelled.";
+const MEMBERS_CANCEL_MESSAGE = "The wait for Voteview's Senate members file was cancelled.";
+
+/** Marks parse-format errors thrown by `startMembersLoad` without matching message text. */
+const malformedErrors = new WeakSet<Error>();
+
+type FileKind = 'members' | 'rollcalls' | 'votes';
+type CacheKey = `c:${number}` | `m:${number}`;
 type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
 
-/** One in-flight fetch of a congress's files, shared by every call waiting on it. */
-interface SharedLoad {
+interface LoadedMembers {
+  readonly loadedAt: number;
+  readonly members: VoteviewMembers;
+}
+
+interface LoadedCongress {
+  readonly data: VoteviewCongress;
+  readonly loadedAt: number;
+  readonly members: VoteviewMembers;
+}
+
+/** One in-flight fetch of a Voteview resource, shared by every call waiting on it. */
+interface SharedLoad<T> {
   readonly controller: AbortController;
-  readonly settled: Promise<Settled<VoteviewCongress>>;
+  readonly settled: Promise<Settled<T>>;
   waiters: number;
 }
 
-interface CacheEntry {
-  data: VoteviewCongress;
-  loadedAt: number;
+interface CongressSharedLoad extends SharedLoad<LoadedCongress> {
+  resolvedMembers?: LoadedMembers;
+}
+
+interface MembersSharedLoad extends SharedLoad<LoadedMembers> {
+  persist: boolean;
+}
+
+interface CongressCacheEntry {
+  readonly data: VoteviewCongress;
+  readonly kind: 'congress';
+  readonly loadedAt: number;
+  readonly members: VoteviewMembers;
+  readonly retainedBytes: number;
+}
+
+interface MembersCacheEntry {
+  readonly data: VoteviewMembers;
+  readonly kind: 'members';
+  readonly loadedAt: number;
+  readonly retainedBytes: number;
+}
+
+type CacheEntry = CongressCacheEntry | MembersCacheEntry;
+
+export interface VoteviewMembersOptions {
+  /**
+   * Maximum milliseconds this caller will wait on an uncached members load,
+   * clamped to the call's remaining budget. Skips fetching when `<= 0` ms remain.
+   * Omit to wait under the full remaining call budget.
+   */
+  maxWaitMs?: number;
 }
 
 export interface VoteviewVoteParams {
@@ -105,9 +162,10 @@ export class VoteviewSource {
   private readonly baseUrl: string;
   private readonly maxBytes: number;
   /** Insertion order is recency: a hit moves its entry to the end. */
-  private readonly cache = new Map<number, CacheEntry>();
+  private readonly cache = new Map<CacheKey, CacheEntry>();
   private cachedBytes = 0;
-  private readonly loads = new Map<number, SharedLoad>();
+  private readonly loads = new Map<number, CongressSharedLoad>();
+  private readonly memberLoads = new Map<number, MembersSharedLoad>();
 
   constructor(maxBytes: number = VOTEVIEW_CACHE_MAX_BYTES, baseUrl: string = DEFAULT_BASE_URL) {
     this.maxBytes = maxBytes;
@@ -178,67 +236,131 @@ export class VoteviewSource {
     );
   }
 
+  /**
+   * One congress's parsed Senate members file (`S{congress}_members.csv`), shared
+   * bidirectionally with `fetchCongress` (cached and in-flight) without pulling
+   * `rollcalls` or `votes`.
+   *
+   * When `options.maxWaitMs` is set, only this caller's wait is aborted if that
+   * sub-budget (clamped to the remaining call budget) elapses, leaving the shared
+   * load running for any other waiter.
+   *
+   * @throws {McpError} `RequestCancelled` on caller abort, `RateLimited` on 429,
+   * `Timeout` (`upstream_timeout`) on budget/wait expiry, or `ServiceUnavailable`
+   * (`upstream_error`, `retryable: false` on 404 or malformed CSV).
+   */
+  async members(
+    congress: number,
+    ctx: Context | undefined,
+    signal: AbortSignal | undefined,
+    options?: VoteviewMembersOptions,
+  ): Promise<VoteviewMembers> {
+    if (signal?.aborted) throw requestCancelled(MEMBERS_CANCEL_MESSAGE);
+    const cached = this.cachedMembers(congress);
+    if (cached) return cached.members;
+
+    const inFlightResolved = this.loads.get(congress)?.resolvedMembers;
+    if (inFlightResolved && Date.now() - inFlightResolved.loadedAt < CACHE_TTL_MS) {
+      this.storeMembers(congress, inFlightResolved);
+      return inFlightResolved.members;
+    }
+
+    if (options?.maxWaitMs !== undefined) {
+      const remainingMs = remainingBudgetMs(ctx);
+      const waitMs =
+        remainingMs === undefined ? options.maxWaitMs : Math.min(remainingMs, options.maxWaitMs);
+      if (!(waitMs > 0)) {
+        throw timeout(
+          `Voteview's members file for the ${ordinal(congress)} Congress was not requested because no enrichment wait time remained.`,
+          { reason: 'upstream_timeout', retryable: true, recovery: CROSSWALK_RECOVERY },
+        );
+      }
+      const waiter = new AbortController();
+      const onCallerAbort = () => waiter.abort(signal?.reason);
+      signal?.addEventListener('abort', onCallerAbort, { once: true });
+      const timer = setTimeout(
+        () => waiter.abort(new DOMException('Enrichment wait timed out.', 'TimeoutError')),
+        waitMs,
+      );
+      let outcome: Settled<LoadedMembers>;
+      try {
+        const load = this.getOrStartMembersLoad(congress, true);
+        outcome = await awaitSharedLoad(
+          this.memberLoads,
+          congress,
+          load,
+          waiter.signal,
+          MEMBERS_CANCEL_MESSAGE,
+        );
+      } catch (error) {
+        if (signal?.aborted) throw requestCancelled(MEMBERS_CANCEL_MESSAGE);
+        if (waiter.signal.aborted) {
+          throw timeout(
+            `Voteview's members file for the ${ordinal(congress)} Congress did not arrive within the enrichment wait timeout.`,
+            { reason: 'upstream_timeout', retryable: true, recovery: CROSSWALK_RECOVERY },
+            { cause: error },
+          );
+        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onCallerAbort);
+      }
+      if (!outcome.ok) throw toCrosswalkError(outcome.error, congress);
+      return outcome.value.members;
+    }
+
+    const operation = `VoteviewSource wait S${congress} members`;
+    const outcome = await withCallBudget(
+      (attempt) =>
+        awaitSharedLoad(
+          this.memberLoads,
+          congress,
+          this.getOrStartMembersLoad(congress, true),
+          attempt.signal,
+          MEMBERS_CANCEL_MESSAGE,
+        ),
+      {
+        call: ctx,
+        /** The wait has no timeout of its own: the call's budget is what bounds it. */
+        attemptTimeoutMs: CALL_BUDGET_MS,
+        upstream: 'Voteview',
+        request: `the Senate members file for the ${ordinal(congress)} Congress`,
+        recovery: CROSSWALK_RECOVERY,
+        operation,
+        context: this.requestContext(ctx, operation),
+        maxRetries: 0,
+        ...(signal ? { signal } : {}),
+      },
+    );
+    if (!outcome.ok) throw toCrosswalkError(outcome.error, congress);
+    return outcome.value.members;
+  }
+
   /** The congress from the cache, else from a load shared with every concurrent call. */
   private async congressData(
     congress: number,
     ctx: Context | undefined,
     signal: AbortSignal | undefined,
   ): Promise<VoteviewCongress> {
-    const cached = this.cache.get(congress);
-    if (cached) {
-      this.cache.delete(congress);
-      if (Date.now() - cached.loadedAt < CACHE_TTL_MS) {
-        this.cache.set(congress, cached);
-        return cached.data;
-      }
-      this.cachedBytes -= cached.data.retainedBytes;
-    }
-    const load = this.loads.get(congress) ?? this.startLoad(congress);
-    return await this.waitFor(load, congress, ctx, signal);
-  }
-
-  private startLoad(congress: number): SharedLoad {
-    const controller = new AbortController();
-    const settled = this.fetchCongress(congress, controller.signal).then(
-      (value): Settled<VoteviewCongress> => {
-        this.finish(congress, load);
-        this.store(congress, value);
-        return { ok: true, value };
-      },
-      (error: unknown): Settled<VoteviewCongress> => {
-        this.finish(congress, load);
-        return { ok: false, error };
-      },
-    );
-    const load: SharedLoad = { controller, settled, waiters: 0 };
-    this.loads.set(congress, load);
-    return load;
-  }
-
-  private finish(congress: number, load: SharedLoad): void {
-    if (this.loads.get(congress) === load) this.loads.delete(congress);
-  }
-
-  /**
-   * Wait on a shared load under this call's own budget and cancellation. The last
-   * waiter to leave an unfinished load aborts it; a failed load is not cached, so
-   * the next call starts a new one.
-   *
-   * Only the wait runs under the budget. The load's own failure is rethrown
-   * after it, untouched: inside the budget's ladder, a Voteview attempt timeout
-   * in its cause chain would read as the budget running out.
-   */
-  private async waitFor(
-    load: SharedLoad,
-    congress: number,
-    ctx: Context | undefined,
-    signal: AbortSignal | undefined,
-  ): Promise<VoteviewCongress> {
-    load.waiters++;
+    const cached = this.getCached(`c:${congress}`);
+    if (cached?.kind === 'congress') return cached.data;
     const operation = `VoteviewSource wait S${congress}`;
-    let outcome: Settled<VoteviewCongress>;
-    try {
-      outcome = await withCallBudget((attempt) => settledOrAborted(load.settled, attempt.signal), {
+    /**
+     * Only the wait runs under the budget. The load's own failure is rethrown
+     * after it, untouched: inside the budget's ladder, a Voteview attempt timeout
+     * in its cause chain would read as the budget running out.
+     */
+    const outcome = await withCallBudget(
+      (attempt) =>
+        awaitSharedLoad(
+          this.loads,
+          congress,
+          this.loads.get(congress) ?? this.startCongressLoad(congress),
+          attempt.signal,
+          CONGRESS_CANCEL_MESSAGE,
+        ),
+      {
         call: ctx,
         /** The wait has no timeout of its own: the call's budget is what bounds it. */
         attemptTimeoutMs: CALL_BUDGET_MS,
@@ -249,48 +371,206 @@ export class VoteviewSource {
         context: this.requestContext(ctx, operation),
         maxRetries: 0,
         ...(signal ? { signal } : {}),
-      });
-    } finally {
-      load.waiters--;
-      if (load.waiters === 0 && this.loads.get(congress) === load) {
-        this.loads.delete(congress);
-        load.controller.abort(new DOMException('No call is waiting on this load.', 'AbortError'));
-      }
-    }
+      },
+    );
     if (!outcome.ok) throw outcome.error;
+    return outcome.value.data;
+  }
+
+  private getCached(key: CacheKey): CacheEntry | undefined {
+    const cached = this.cache.get(key);
+    if (!cached) return;
+    this.cache.delete(key);
+    if (Date.now() - cached.loadedAt < CACHE_TTL_MS) {
+      this.cache.set(key, cached);
+      return cached;
+    }
+    this.cachedBytes -= cached.retainedBytes;
+    return;
+  }
+
+  private cachedMembers(congress: number): LoadedMembers | undefined {
+    const full = this.getCached(`c:${congress}`);
+    if (full?.kind === 'congress') return { loadedAt: full.loadedAt, members: full.members };
+    const standalone = this.getCached(`m:${congress}`);
+    if (standalone?.kind === 'members') {
+      return { loadedAt: standalone.loadedAt, members: standalone.data };
+    }
+    return;
+  }
+
+  private startCongressLoad(congress: number): CongressSharedLoad {
+    const controller = new AbortController();
+    const onMembersResolved = (loaded: LoadedMembers): void => {
+      load.resolvedMembers = loaded;
+    };
+    const settled = this.fetchCongress(congress, controller.signal, onMembersResolved).then(
+      (value): Settled<LoadedCongress> => {
+        this.finish(this.loads, congress, load);
+        if (!load.controller.signal.aborted) this.storeCongress(congress, value);
+        return { ok: true, value };
+      },
+      (error: unknown): Settled<LoadedCongress> => {
+        this.finish(this.loads, congress, load);
+        return { ok: false, error };
+      },
+    );
+    const load: CongressSharedLoad = { controller, settled, waiters: 0 };
+    this.loads.set(congress, load);
+    return load;
+  }
+
+  private getOrStartMembersLoad(congress: number, persist: boolean): MembersSharedLoad {
+    const existing = this.memberLoads.get(congress);
+    if (existing) {
+      if (persist) existing.persist = true;
+      return existing;
+    }
+    const controller = new AbortController();
+    const settled = this.fetchMembers(congress, controller.signal).then(
+      (value): Settled<LoadedMembers> => {
+        this.finish(this.memberLoads, congress, load);
+        if (load.persist && !load.controller.signal.aborted) this.storeMembers(congress, value);
+        return { ok: true, value };
+      },
+      (error: unknown): Settled<LoadedMembers> => {
+        this.finish(this.memberLoads, congress, load);
+        return { ok: false, error };
+      },
+    );
+    const load: MembersSharedLoad = { controller, persist, settled, waiters: 0 };
+    this.memberLoads.set(congress, load);
+    return load;
+  }
+
+  private finish<T>(map: Map<number, SharedLoad<T>>, congress: number, load: SharedLoad<T>): void {
+    if (map.get(congress) === load) map.delete(congress);
+  }
+
+  private storeCongress(congress: number, loaded: LoadedCongress): void {
+    if (loaded.data.retainedBytes > this.maxBytes) return;
+    /** Full-congress `retainedBytes` includes `members`, so absorb any standalone entry first. */
+    const membersKey: CacheKey = `m:${congress}`;
+    const existingMembers = this.cache.get(membersKey);
+    if (existingMembers) {
+      this.cache.delete(membersKey);
+      this.cachedBytes -= existingMembers.retainedBytes;
+    }
+    this.storeEntry(`c:${congress}`, {
+      data: loaded.data,
+      kind: 'congress',
+      loadedAt: loaded.loadedAt,
+      members: loaded.members,
+      retainedBytes: loaded.data.retainedBytes,
+    });
+  }
+
+  private storeMembers(congress: number, loaded: LoadedMembers): void {
+    const full = this.cache.get(`c:${congress}`);
+    if (
+      full?.kind === 'congress' &&
+      Date.now() - full.loadedAt < CACHE_TTL_MS &&
+      full.loadedAt >= loaded.loadedAt
+    ) {
+      return;
+    }
+    this.storeEntry(`m:${congress}`, {
+      data: loaded.members,
+      kind: 'members',
+      loadedAt: loaded.loadedAt,
+      retainedBytes: loaded.members.retainedBytes,
+    });
+  }
+
+  private storeEntry(key: CacheKey, entry: CacheEntry): void {
+    const previous = this.cache.get(key);
+    if (previous) {
+      this.cache.delete(key);
+      this.cachedBytes -= previous.retainedBytes;
+    }
+    if (entry.retainedBytes > this.maxBytes) return;
+    this.cache.set(key, entry);
+    this.cachedBytes += entry.retainedBytes;
+    for (const [candidateKey, candidate] of this.cache) {
+      if (this.cachedBytes <= this.maxBytes) break;
+      this.cache.delete(candidateKey);
+      this.cachedBytes -= candidate.retainedBytes;
+    }
+  }
+
+  private async fetchMembers(congress: number, signal: AbortSignal): Promise<LoadedMembers> {
+    const text = await this.fetchFile(congress, 'members', signal);
+    try {
+      return { loadedAt: Date.now(), members: parseVoteviewMembers(text) };
+    } catch (error) {
+      const failure = serviceUnavailable(
+        `Voteview's Senate vote files for the ${ordinal(congress)} Congress are not in the format this server reads.`,
+        { reason: 'upstream_error', retryable: false, recovery: UNAVAILABLE_RECOVERY },
+        { cause: error },
+      );
+      malformedErrors.add(failure);
+      throw failure;
+    }
+  }
+
+  private async acquireMembersForCongress(
+    congress: number,
+    signal: AbortSignal,
+    onResolved: (loaded: LoadedMembers) => void,
+  ): Promise<LoadedMembers> {
+    const load = this.getOrStartMembersLoad(congress, false);
+    const outcome = await awaitSharedLoad(
+      this.memberLoads,
+      congress,
+      load,
+      signal,
+      MEMBERS_CANCEL_MESSAGE,
+    );
+    if (!outcome.ok) throw outcome.error;
+    onResolved(outcome.value);
     return outcome.value;
   }
 
-  private store(congress: number, data: VoteviewCongress): void {
-    const previous = this.cache.get(congress);
-    if (previous) {
-      this.cache.delete(congress);
-      this.cachedBytes -= previous.data.retainedBytes;
-    }
-    if (data.retainedBytes > this.maxBytes) return;
-    this.cache.set(congress, { data, loadedAt: Date.now() });
-    this.cachedBytes += data.retainedBytes;
-    for (const [key, entry] of this.cache) {
-      if (this.cachedBytes <= this.maxBytes) break;
-      this.cache.delete(key);
-      this.cachedBytes -= entry.data.retainedBytes;
-    }
-  }
-
-  /** Fetch the three files together and parse them; a failure cancels the others. */
-  private async fetchCongress(congress: number, signal: AbortSignal): Promise<VoteviewCongress> {
+  /** Fetch the congress files together (reusing cached or in-flight members); a failure cancels the others. */
+  private async fetchCongress(
+    congress: number,
+    signal: AbortSignal,
+    onMembersResolved: (loaded: LoadedMembers) => void,
+  ): Promise<LoadedCongress> {
     const sibling = new AbortController();
     const linked = AbortSignal.any([signal, sibling.signal]);
-    let texts: string[];
+    const cached = this.cachedMembers(congress);
+    const membersPromise = cached
+      ? Promise.resolve(cached)
+      : this.acquireMembersForCongress(congress, linked, onMembersResolved);
+    let rollcalls: string;
+    let votes: string;
+    let loadedMembers: LoadedMembers;
     try {
-      texts = await Promise.all(FILE_KINDS.map((kind) => this.fetchFile(congress, kind, linked)));
+      [rollcalls, votes, loadedMembers] = await Promise.all([
+        this.fetchFile(congress, 'rollcalls', linked),
+        this.fetchFile(congress, 'votes', linked),
+        membersPromise,
+      ]);
     } catch (error) {
       sibling.abort();
+      await membersPromise.catch(() => {
+        // Ensure the shared members waiter unwinds before reporting the sibling failure.
+      });
       throw error;
     }
-    const [rollcalls, votes, members] = texts as [string, string, string];
     try {
-      return parseVoteviewCongress(congress, { rollcalls, votes, members });
+      const data = parseVoteviewCongressWithMembers(
+        congress,
+        rollcalls,
+        votes,
+        loadedMembers.members,
+      );
+      return {
+        data,
+        loadedAt: Math.min(loadedMembers.loadedAt, Date.now()),
+        members: loadedMembers.members,
+      };
     } catch (error) {
       throw serviceUnavailable(
         `Voteview's Senate vote files for the ${ordinal(congress)} Congress are not in the format this server reads.`,
@@ -300,11 +580,7 @@ export class VoteviewSource {
     }
   }
 
-  private fetchFile(
-    congress: number,
-    kind: (typeof FILE_KINDS)[number],
-    signal: AbortSignal,
-  ): Promise<string> {
+  private fetchFile(congress: number, kind: FileKind, signal: AbortSignal): Promise<string> {
     const file = `S${congress}_${kind}.csv`;
     const url = `${this.baseUrl}/${kind}/${file}`;
     const operation = `VoteviewSource GET ${file}`;
@@ -395,6 +671,93 @@ export class VoteviewSource {
   }
 }
 
+function remainingBudgetMs(ctx: Context | undefined): number | undefined {
+  if (ctx === undefined) return;
+  return Math.min(Date.parse(ctx.timestamp) + CALL_BUDGET_MS - Date.now(), CALL_BUDGET_MS);
+}
+
+/**
+ * Wait on a shared load under `signal`, releasing the waiter synchronously on
+ * abort so the last caller leaving cancels the underlying request immediately.
+ */
+async function awaitSharedLoad<T>(
+  map: Map<number, SharedLoad<T>>,
+  congress: number,
+  load: SharedLoad<T>,
+  signal: AbortSignal,
+  cancelMessage: string,
+): Promise<Settled<T>> {
+  load.waiters++;
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    load.waiters--;
+    if (load.waiters === 0 && map.get(congress) === load) {
+      map.delete(congress);
+      load.controller.abort(new DOMException('No call is waiting on this load.', 'AbortError'));
+    }
+  };
+  if (signal.aborted) {
+    release();
+    throw requestCancelled(cancelMessage);
+  }
+  signal.addEventListener('abort', release, { once: true });
+  try {
+    return await settledOrAborted(load.settled, signal, cancelMessage);
+  } finally {
+    signal.removeEventListener('abort', release);
+    release();
+  }
+}
+
+/**
+ * Translate a shared `S{congress}_members.csv` failure into the crosswalk wording
+ * for an LIS-served `members` call filtered by `bioguideId`, without altering the
+ * fallback wording seen by any concurrent `fetchCongress` waiter.
+ */
+function toCrosswalkError(error: unknown, congress: number): unknown {
+  if (!(error instanceof McpError)) return error;
+  if (error.code === JsonRpcErrorCode.RequestCancelled) return error;
+  if (error.code === JsonRpcErrorCode.Timeout && error.data?.reason === 'upstream_timeout') {
+    return error;
+  }
+  const label = `Voteview's members file for the ${ordinal(congress)} Congress`;
+  if (error.code === JsonRpcErrorCode.RateLimited) {
+    const retryAfter =
+      typeof error.data?.retryAfter === 'string' ? error.data.retryAfter : undefined;
+    const asked = retryAfter === undefined ? '' : `, Retry-After ${retryAfter}`;
+    return rateLimited(
+      `Voteview is rate-limiting requests for its members file (HTTP 429${asked}), so Senate positions cannot be filtered by bioguideId.`,
+      {
+        reason: 'rate_limited',
+        ...(retryAfter === undefined ? {} : { retryAfter }),
+        recovery: CROSSWALK_RATE_LIMITED_RECOVERY,
+      },
+      { cause: error },
+    );
+  }
+  if (error.code === JsonRpcErrorCode.NotFound) {
+    return serviceUnavailable(
+      `${label} is not available (HTTP 404), so Senate positions cannot be filtered by bioguideId.`,
+      { reason: 'upstream_error', retryable: false, recovery: CROSSWALK_RECOVERY },
+      { cause: error },
+    );
+  }
+  const message = malformedErrors.has(error)
+    ? `${label} is not in the format this server reads, so Senate positions cannot be filtered by bioguideId.`
+    : `${label} is temporarily unavailable, so Senate positions cannot be filtered by bioguideId.`;
+  return serviceUnavailable(
+    message,
+    {
+      reason: 'upstream_error',
+      recovery: CROSSWALK_RECOVERY,
+      ...(error.data?.retryable === false ? { retryable: false } : {}),
+    },
+    { cause: error },
+  );
+}
+
 /**
  * Resolve with the load's outcome, or reject as cancelled as soon as `signal`
  * aborts — leaving the load to its other waiters.
@@ -402,10 +765,10 @@ export class VoteviewSource {
 async function settledOrAborted<T>(
   settled: Promise<Settled<T>>,
   signal: AbortSignal,
+  cancelMessage: string,
 ): Promise<Settled<T>> {
   const { promise: aborted, reject } = Promise.withResolvers<never>();
-  const onAbort = () =>
-    reject(requestCancelled("The wait for Voteview's Senate vote files was cancelled."));
+  const onAbort = () => reject(requestCancelled(cancelMessage));
   if (signal.aborted) onAbort();
   else signal.addEventListener('abort', onAbort, { once: true });
   try {

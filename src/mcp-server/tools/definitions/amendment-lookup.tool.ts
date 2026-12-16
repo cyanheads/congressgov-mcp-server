@@ -4,7 +4,6 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
 
 import { formatAmendments } from '@/mcp-server/tools/format-helpers.js';
 import { recordedRollVote, recordedRollVoteSchema } from '@/mcp-server/tools/roll-vote-pointer.js';
@@ -19,8 +18,10 @@ import {
   documentWindowInput,
   documentWindowQuery,
   identityErrorContracts,
+  invalidDateRangeErrorContract,
   listEnrichment,
   listOrDetail,
+  missingIdentityErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
@@ -54,9 +55,15 @@ function publishedFormats(formats: unknown): Array<{ type: string; url: string }
 
 export const amendmentLookupTool = tool('congressgov_amendment_lookup', {
   title: 'Congress.gov Amendment Lookup',
-  description: `Browse and retrieve U.S. congressional amendments from Congress.gov — House (hamdt), Senate (samdt), and Senate unprinted (suamdt, 97th and 98th Congresses only). An amendment is addressed by congress + amendmentType + amendmentNumber, the identifiers other tools return: congressgov_bill_lookup 'amendments' rows (type and number), House votes from congressgov_roll_votes (amendmentType and amendmentNumber), and amendment rows from congressgov_member_lookup 'sponsored'/'cosponsored' (amendmentNumber, with the type in the row's url); either letter case is accepted. Use 'list' to browse one congress, optionally one amendmentType (newest update first; fromDateTime/toDateTime filter on update date), 'get' for the record (sponsor, purpose, description, the bill or amendment it amends, latest action), or drill in with 'actions', 'cosponsors', 'amendments' (amendments to this amendment), or 'text'. 'text' lists the published text versions — the Congressional Record pages that print the amendment, often alongside the surrounding floor proceedings — and 'content' reads one version's HTML as plain text, a bounded character window at a time. On that page a Senate amendment is printed under 'SA {number}' or 'Amendment No. {number}'; a House amendment is not printed under its HAMDT number — find it at the Record page its 'actions' rows cite ('text: CR H3582-3583' is the '[[Page H3582]]' marker) or under 'Amendment No. N Offered by', where N is the number the description from 'get' gives it ('An amendment numbered 64 printed in House Report 118-142'). An 'actions' row that records a roll call vote carries rollVote — the chamber, congress, session, and voteNumber congressgov_roll_votes takes to return that vote and each member's position.`,
+  description: `Browse and retrieve U.S. congressional amendments from Congress.gov — House (hamdt), Senate (samdt), and Senate unprinted (suamdt, 97th and 98th Congresses only). An amendment is addressed by congress + amendmentType + amendmentNumber, the identifiers other tools return: congressgov_bill_lookup 'amendments' rows (type and number), House votes and Senate LIS votes from congressgov_roll_votes (amendmentType and amendmentNumber; Senate Voteview fallback omits them), and amendment rows from congressgov_member_lookup 'sponsored'/'cosponsored' (amendmentNumber, with the type in the row's url); either letter case is accepted. Use 'list' to browse one congress, optionally one amendmentType (newest update first; fromDateTime/toDateTime filter on update date), 'get' for the record (sponsor, purpose, description, the bill or amendment it amends, latest action), or drill in with 'actions', 'cosponsors', 'amendments' (amendments to this amendment), or 'text'. 'text' lists the published text versions — the Congressional Record pages that print the amendment, often alongside the surrounding floor proceedings — and 'content' reads one version's HTML as plain text, a bounded character window at a time. On that page a Senate amendment is printed under 'SA {number}' or 'Amendment No. {number}'; a House amendment is not printed under its HAMDT number — find it at the Record page its 'actions' rows cite ('text: CR H3582-3583' is the '[[Page H3582]]' marker) or under 'Amendment No. N Offered by', where N is the number the description from 'get' gives it ('An amendment numbered 64 printed in House Report 118-142'). An 'actions' row that records a roll call vote carries rollVote — the chamber, congress, session, and voteNumber congressgov_roll_votes takes to return that vote and each member's position.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  errors: [...congressErrorContracts, ...documentErrorContracts, ...identityErrorContracts],
+  errors: [
+    ...congressErrorContracts,
+    ...documentErrorContracts,
+    ...identityErrorContracts,
+    missingIdentityErrorContract,
+    invalidDateRangeErrorContract,
+  ],
   inputAliases: { type: 'amendmentType', number: 'amendmentNumber' },
   input: z.object({
     operation: z
@@ -73,13 +80,13 @@ export const amendmentLookupTool = tool('congressgov_amendment_lookup', {
       .string()
       .optional()
       .describe(
-        "Start of the update-date window for 'list' (ISO 8601, e.g. 2026-10-01T00:00:00Z): when Congress.gov last touched the record, not when the amendment was offered. Other operations ignore it and say so in the notice.",
+        "Start of the update-date window for 'list' (ISO 8601 date, e.g. 2026-10-01, or UTC date-time, e.g. 2026-10-01T00:00:00Z; a plain date expands to T00:00:00Z): when Congress.gov last touched the record, not when the amendment was offered. Other operations ignore it and say so in the notice.",
       ),
     toDateTime: z
       .string()
       .optional()
       .describe(
-        "End of the update-date window for 'list' (ISO 8601). Same field semantics as fromDateTime.",
+        "End of the update-date window for 'list' (ISO 8601 date, e.g. 2026-10-01, or UTC date-time, e.g. 2026-10-01T23:59:59Z; a plain date expands to T23:59:59Z). Same field semantics as fromDateTime.",
       ),
     order: z
       .enum(['recent', 'oldest'])
@@ -174,7 +181,8 @@ export const amendmentLookupTool = tool('congressgov_amendment_lookup', {
     }
 
     if (!input.amendmentType || !input.amendmentNumber) {
-      throw validationError(
+      throw ctx.fail(
+        'missing_identity',
         `The '${input.operation}' operation requires congress, amendmentType, and amendmentNumber. Use 'list' first to find the amendment, then request its ${input.operation}.`,
         {
           operation: input.operation,

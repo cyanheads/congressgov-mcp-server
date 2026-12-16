@@ -9,10 +9,11 @@ import { SENATE_VOTE_COVERAGE, SENATE_VOTE_FIRST_CONGRESS } from '@/services/sen
 import { congressFirstYear, ordinal } from '@/utils/congress-calendar.js';
 
 /**
- * First congress Congress.gov's `house-vote` data covers: `/house-vote/114/1`
- * reports `count: 0` and `/house-vote/115/1` lists 710 votes (as of 2026-11-03).
+ * First congress Congress.gov's `house-vote` data covers: `/house-vote/108/1`
+ * and `/house-vote/108/2` report `count: 0`, and `/house-vote/109/1` lists
+ * 671 votes (as of 2026-12-16).
  */
-export const HOUSE_VOTE_FIRST_CONGRESS = 115;
+export const HOUSE_VOTE_FIRST_CONGRESS = 109;
 
 /** Where House vote coverage starts, as a clause for notices and descriptions. */
 export const HOUSE_VOTE_COVERAGE = `Congress.gov publishes House roll call votes from the ${ordinal(HOUSE_VOTE_FIRST_CONGRESS)} Congress (${congressFirstYear(HOUSE_VOTE_FIRST_CONGRESS)}) onward`;
@@ -29,7 +30,7 @@ export interface RollVotePointer<C extends RollVoteChamber = RollVoteChamber> {
 
 /**
  * The `congressgov_roll_votes` arguments for a vote, or `undefined` when that
- * tool has no data for the vote: a House vote before the 115th Congress, a
+ * tool has no data for the vote: a House vote before the 109th Congress, a
  * Senate vote before the 101st, or a session or vote number it doesn't accept.
  */
 export function rollVotePointer<C extends RollVoteChamber>(

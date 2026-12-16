@@ -296,7 +296,7 @@ const SENATE_309_ACTION = {
   type: 'Floor',
 };
 
-/** /amendment/114/hamdt/5/actions — a House roll call before Congress.gov's House vote data begins. */
+/** /amendment/114/hamdt/5/actions — a 114th-Congress House roll call, inside the 109th floor. */
 const HOUSE_114_ROLL_ACTION = {
   actionCode: 'H32111',
   actionDate: '2015-01-13',
@@ -314,6 +314,23 @@ const HOUSE_114_ROLL_ACTION = {
   sourceSystem: { code: 2, name: 'House floor actions' },
   text: 'On agreeing to the Connolly amendment (A004) Failed by recorded vote: 178 - 248 (Roll no. 26). ',
   type: 'Floor',
+};
+
+/** 108th-Congress House roll call boundary, before Congress.gov's House vote floor (109th). */
+const HOUSE_108_ROLL_ACTION = {
+  ...HOUSE_114_ROLL_ACTION,
+  actionDate: '2003-01-28',
+  recordedVotes: [
+    {
+      chamber: 'House',
+      congress: 108,
+      date: '2003-01-28T20:00:00Z',
+      rollNumber: 14,
+      sessionNumber: 1,
+      url: 'https://clerk.house.gov/evs/2003/roll014.xml',
+    },
+  ],
+  text: 'On agreeing to the amendment Failed by recorded vote (Roll no. 14).',
 };
 
 /** /amendment/117/samdt/2137/cosponsors — the first of 9. */
@@ -521,6 +538,7 @@ beforeEach(() => {
     pagedList('actions', [SENATE_312_ACTION, SENATE_CONSIDERED_ACTION, SENATE_309_ACTION]),
   );
   apiRoutes.set('/v3/amendment/114/hamdt/5/actions', pagedList('actions', [HOUSE_114_ROLL_ACTION]));
+  apiRoutes.set('/v3/amendment/108/hamdt/1/actions', pagedList('actions', [HOUSE_108_ROLL_ACTION]));
   apiRoutes.set('/v3/amendment/117/samdt/2137/cosponsors', (url) => ({
     body: {
       cosponsors: Number(url.searchParams.get('offset') ?? 0) === 0 ? [PORTMAN_COSPONSOR] : [],
@@ -833,11 +851,22 @@ describe("congressgov_amendment_lookup — 'actions' roll vote pointer", () => {
     );
   });
 
-  it('gives a 114th-Congress House roll call none — Congress.gov serves House votes from the 115th', async () => {
-    const { rows, text } = await actionsOf(114, 'hamdt', 5);
-    expect(rows).toEqual([HOUSE_114_ROLL_ACTION]);
-    expect(text).not.toContain('Roll Vote:**');
-    expect(text).toContain('rollNumber: 26');
+  it('points a 114th-Congress House roll call at its vote and gives a 108th-Congress one none', async () => {
+    const { rows: rows114, text: text114 } = await actionsOf(114, 'hamdt', 5);
+    expect(rows114).toEqual([
+      {
+        ...HOUSE_114_ROLL_ACTION,
+        rollVote: { chamber: 'house', congress: 114, session: 1, voteNumber: 26 },
+      },
+    ]);
+    expect(text114).toContain(
+      '**House Roll Vote:** congressgov_roll_votes chamber=house, congress=114, session=1, voteNumber=26',
+    );
+
+    const { rows: rows108, text: text108 } = await actionsOf(108, 'hamdt', 1);
+    expect(rows108).toEqual([HOUSE_108_ROLL_ACTION]);
+    expect(text108).not.toContain('Roll Vote:**');
+    expect(text108).toContain('rollNumber: 14');
   });
 
   it('gives a row recording several votes none', async () => {
@@ -1124,7 +1153,7 @@ describe("congressgov_amendment_lookup — 'list'", () => {
   });
 
   it.each([
-    { fromDateTime: '2023-01-01' },
+    { fromDateTime: '2023-01-01T00:00:00' },
     { fromDateTime: '2023-02-30T00:00:00Z' },
     { fromDateTime: '2024-01-01T00:00:00Z', toDateTime: '2023-01-01T00:00:00Z' },
   ])('rejects a malformed or reversed window before any request: %j', async (bounds) => {

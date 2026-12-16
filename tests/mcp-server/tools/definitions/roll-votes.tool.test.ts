@@ -5,7 +5,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -13,6 +13,7 @@ import {
   CLIENT_TIMEOUT_MS,
   expectBudgetTimeout,
   jsonResponse,
+  retryAfterResponse,
   scriptedCongressApi,
   track,
   useFakeClock,
@@ -830,12 +831,12 @@ describe('rollVotesTool — member filters on the House roster (issue #102)', ()
 });
 
 describe('rollVotesTool — member filters on the Senate roster (issue #102)', () => {
-  let fetchMock: ReturnType<typeof upstreamFetch>;
+  let upstream: ReturnType<typeof senateSourcesFetch>;
 
   beforeEach(() => {
     vi.clearAllMocks();
-    fetchMock = upstreamFetch();
-    vi.stubGlobal('fetch', fetchMock);
+    upstream = senateSourcesFetch(lisAnswering);
+    vi.stubGlobal('fetch', upstream.fetch);
     vi.mocked(getSenateVoteService).mockReturnValue(new SenateVoteService());
   });
   afterEach(() => {
@@ -884,23 +885,31 @@ describe('rollVotesTool — member filters on the Senate roster (issue #102)', (
     expect(contentOf(result)).not.toContain('No member positions recorded');
   });
 
-  it('rejects bioguideId on a Senate roster, naming stateCode, before fetching', async () => {
+  it('filters a Senate LIS roster by bioguideId case-insensitively and drops unsupported_filter', async () => {
+    expect((rollVotesTool.errors ?? []).map((entry) => entry.reason)).not.toContain(
+      'unsupported_filter',
+    );
     const result = await runToolContract(rollVotesTool, {
       ...senateMembers,
+      bioguideId: 's000033',
+    });
+    const output = structuredOf(result);
+    expect(lastNames(output)).toEqual(['Sanders']);
+    expect(output.data[0]).toMatchObject({
       bioguideId: 'S000033',
+      nominateDim1: -0.546,
+      nominateDim2: -0.429,
     });
-    expect(result.isError).toBe(true);
-    const error = (result.structuredContent as { error: Record<string, unknown> }).error;
-    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
-    expect(error.data).toMatchObject({
-      reason: 'unsupported_filter',
-      field: 'bioguideId',
-      chamber: 'senate',
+    expect(output.pagination).toEqual({ count: 1, nextOffset: null });
+    expect(output.memberFilter).toEqual({ bioguideId: 'S000033', rosterCount: 8 });
+    expect(output).not.toHaveProperty('source');
+    expect(output).toMatchObject({
+      scoreSource: { name: 'Voteview', url: 'https://voteview.com/', citation: VOTEVIEW_CITATION },
     });
-    expect(error.message).toContain('stateCode');
-    expect(contentOf(result)).toContain('stateCode');
-    expect(contentOf(result)).toContain('Recovery:');
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(contentOf(result)).toContain('**Filter:** bioguideId=S000033 — matches 1 of 8');
+    expect(contentOf(result)).toContain('bioguideId: S000033');
+    expect(contentOf(result)).toContain('**Score source:** DW-NOMINATE scores from Voteview');
+    expect(upstream.hosts).toEqual({ 'www.senate.gov': 1, 'voteview.com': 1 });
   });
 
   it('treats a blank bioguideId from a form-based client as omitted', async () => {
@@ -981,7 +990,7 @@ describe('rollVotesTool — filters on list and get (issue #102)', () => {
     const ctx = createMockContext({ errors: rollVotesTool.errors });
     const input = rollVotesTool.input.parse({
       operation: 'list',
-      congress: 114,
+      congress: 108,
       session: 1,
       order: 'oldest',
       party: 'D',
@@ -1059,18 +1068,18 @@ describe('rollVotesTool — House coverage (issue #102)', () => {
   });
 
   it.each(['recent', 'oldest'] as const)(
-    "names the 115th Congress floor when a House 'list' (%s) finds no votes",
+    "names the 109th Congress floor when a House 'list' (%s) finds no votes",
     async (order) => {
       const ctx = createMockContext({ errors: rollVotesTool.errors });
       const input = rollVotesTool.input.parse({
         operation: 'list',
-        congress: 114,
+        congress: 108,
         session: 1,
         order,
       });
       await rollVotesTool.handler(input, ctx);
       expect(getEnrichment(ctx).notice).toBe(
-        'No votes found. Verify the congress and session numbers — Congress.gov publishes House roll call votes from the 115th Congress (2017) onward.',
+        'No votes found. Verify the congress and session numbers — Congress.gov publishes House roll call votes from the 109th Congress (2005) onward.',
       );
     },
   );
@@ -1078,7 +1087,7 @@ describe('rollVotesTool — House coverage (issue #102)', () => {
   it('names the chain from bill actions and both coverage floors in the description', () => {
     expect(rollVotesTool.description).toContain('congressgov_bill_lookup');
     expect(rollVotesTool.description).toContain('rollVote');
-    expect(rollVotesTool.description).toContain('115th Congress');
+    expect(rollVotesTool.description).toContain('109th Congress');
     expect(rollVotesTool.description).toContain('101st');
   });
 });
@@ -1196,6 +1205,7 @@ type VoteOutput = {
   pagination?: { count: number; nextOffset: number | null };
   memberFilter?: Record<string, unknown>;
   source?: unknown;
+  scoreSource?: unknown;
   effectiveQuery: string;
   totalCount: number;
   notice?: string;
@@ -1286,6 +1296,8 @@ describe('rollVotesTool — Senate votes from Voteview when the LIS feed is refu
         state: 'WA',
         voteCast: 'Nay',
         bioguideId: 'C000127',
+        nominateDim1: -0.308,
+        nominateDim2: -0.402,
       },
       {
         chamber: 'senate',
@@ -1294,6 +1306,8 @@ describe('rollVotesTool — Senate votes from Voteview when the LIS feed is refu
         state: 'WA',
         voteCast: 'Nay',
         bioguideId: 'M001111',
+        nominateDim1: -0.357,
+        nominateDim2: -0.311,
       },
     ]);
     expect(output.pagination).toEqual({ count: 2, nextOffset: null });
@@ -1345,6 +1359,8 @@ describe('rollVotesTool — Senate votes from Voteview when the LIS feed is refu
       '_Page is empty — offset is past the end of 100 member positions._',
     );
     expect(contentOf(pastEnd)).toContain(SOURCE_LINE_119);
+    expect(empty).not.toHaveProperty('scoreSource');
+    expect(contentOf(pastEnd)).not.toContain('**Score source:**');
     /** The second call reads the congress from the cache; only the LIS feed is asked again. */
     expect(upstream.hosts).toEqual({ 'www.senate.gov': 2, 'voteview.com': 3 });
   });
@@ -1462,17 +1478,34 @@ describe('rollVotesTool — Senate votes from Voteview when the LIS feed is refu
     expect(contentOf(result)).toContain('session 1 runs through vote 13');
   });
 
-  it('still rejects bioguideId on a Senate roster before any request, though Voteview rows carry it', async () => {
+  it('filters a Voteview-served Senate roster by bioguideId case-insensitively', async () => {
     const result = await runToolContract(rollVotesTool, {
       operation: 'members',
       ...vote256,
-      bioguideId: 'C000127',
+      bioguideId: 'c000127',
     });
-    const error = errorOf(result);
-    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
-    expect(error.data).toMatchObject({ reason: 'unsupported_filter', field: 'bioguideId' });
-    expect(contentOf(result)).toContain('stateCode');
-    expect(upstream.fetch).not.toHaveBeenCalled();
+    const output = outputOf(result);
+    expect(output.data).toEqual([
+      {
+        chamber: 'senate',
+        name: 'CANTWELL, Maria E.',
+        party: 'D',
+        state: 'WA',
+        voteCast: 'Nay',
+        bioguideId: 'C000127',
+        nominateDim1: -0.308,
+        nominateDim2: -0.402,
+      },
+    ]);
+    expect(output.pagination).toEqual({ count: 1, nextOffset: null });
+    expect(output.memberFilter).toEqual({ bioguideId: 'C000127', rosterCount: 100 });
+    expect(output.source).toEqual(SOURCE_119);
+    expect(output).toMatchObject({
+      scoreSource: { name: 'Voteview', url: 'https://voteview.com/', citation: VOTEVIEW_CITATION },
+    });
+    expect(contentOf(result)).toContain(SOURCE_LINE_119);
+    expect(contentOf(result)).toContain('**Score source:** DW-NOMINATE scores from Voteview');
+    expect(upstream.hosts).toEqual({ 'www.senate.gov': 1, 'voteview.com': 3 });
   });
 
   it('fails as upstream_error on both surfaces when Voteview cannot be read either', async () => {
@@ -1520,8 +1553,6 @@ describe('rollVotesTool — Senate votes while the LIS feed answers (issue #90)'
 
   it.each([
     ['get', { voteNumber: 1 }],
-    ['members', { voteNumber: 1 }],
-    ['members', { voteNumber: 1, stateCode: 'ME' }],
     ['list', {}],
   ] as const)('%s %o carries no source and asks Voteview nothing', async (operation, extra) => {
     const result = await runToolContract(rollVotesTool, {
@@ -1532,10 +1563,39 @@ describe('rollVotesTool — Senate votes while the LIS feed answers (issue #90)'
       ...extra,
     });
     expect(outputOf(result)).not.toHaveProperty('source');
+    expect(outputOf(result)).not.toHaveProperty('scoreSource');
     expect(contentOf(result)).not.toContain('Voteview');
     expect(contentOf(result)).not.toContain('**Source:**');
     expect(upstream.hosts).toEqual({ 'www.senate.gov': 1 });
   });
+
+  it.each([
+    ['members', { voteNumber: 1 }],
+    ['members', { voteNumber: 1, stateCode: 'ME' }],
+  ] as const)(
+    '%s %o carries scoreSource without source and fetches only the Voteview members file',
+    async (operation, extra) => {
+      const result = await runToolContract(rollVotesTool, {
+        operation,
+        chamber: 'senate',
+        congress: 118,
+        session: 2,
+        ...extra,
+      });
+      const output = outputOf(result);
+      expect(output).not.toHaveProperty('source');
+      expect(output).toMatchObject({
+        scoreSource: {
+          name: 'Voteview',
+          url: 'https://voteview.com/',
+          citation: VOTEVIEW_CITATION,
+        },
+      });
+      expect(contentOf(result)).not.toContain('**Source:**');
+      expect(contentOf(result)).toContain('**Score source:** DW-NOMINATE scores from Voteview');
+      expect(upstream.hosts).toEqual({ 'www.senate.gov': 1, 'voteview.com': 1 });
+    },
+  );
 
   it('renders an LIS vote with its timestamp and document and no Voteview-only lines', async () => {
     const result = await runToolContract(rollVotesTool, {
@@ -1557,40 +1617,106 @@ describe('rollVotesTool — Senate votes while the LIS feed answers (issue #90)'
   });
 });
 
-// ── House votes before the 115th Congress (issue #109) ────────────────────────
+// ── House votes 109th–114th and post-404 coverage hint (issues #109, #136) ───
 
-/** Congress.gov's House vote coverage, as issue #109 states it. */
 const HOUSE_COVERAGE =
-  'Congress.gov publishes House roll call votes from the 115th Congress (2017) onward';
+  'Congress.gov publishes House roll call votes from the 109th Congress (2005) onward';
 
-/**
- * api.congress.gov for the coverage boundary: every 114th Congress House vote path
- * answers 404, as Congress.gov does for a vote it doesn't hold, and the 115th's
- * first roll call answers with a record trimmed to its identifiers.
- */
-function houseCoverageFetch() {
-  return vi.fn(async (url: string | URL) => {
+/** Trimmed from live Congress.gov captures (2026-12-16). */
+const HOUSE_109_1_100 = {
+  congress: 109,
+  identifier: 10912005100,
+  legislationNumber: '202',
+  legislationType: 'HRES',
+  result: 'Passed',
+  rollCallNumber: 100,
+  sessionNumber: 1,
+  startDate: '2005-04-13T14:18:00-04:00',
+  voteQuestion: 'On Ordering the Previous Question',
+};
+const HOUSE_114_1_705 = {
+  congress: 114,
+  identifier: 11412015705,
+  legislationNumber: '2029',
+  legislationType: 'HR',
+  result: 'Passed',
+  rollCallNumber: 705,
+  sessionNumber: 1,
+  startDate: '2015-12-18T09:49:00-05:00',
+  voteQuestion: 'On Concurring in Senate Amdt with Amdt Specified in Section 3(a) of H.Res. 566',
+};
+const HOUSE_114_MEMBER = {
+  bioguideID: 'P000373',
+  firstName: 'JOSEPH',
+  lastName: 'PITTS',
+  voteCast: 'Yea',
+  voteParty: 'R',
+  voteState: 'PA',
+};
+const HOUSE_109_MEMBER = {
+  bioguideID: 'A000014',
+  firstName: 'NEIL',
+  lastName: 'ABERCROMBIE',
+  voteCast: 'Nay',
+  voteParty: 'D',
+  voteState: 'HI',
+};
+
+const notFoundResponse = (congress: string) =>
+  new Response(
+    JSON.stringify({
+      error: 'No Vote matches the given query.',
+      request: { congress, contentType: 'application/json', format: 'json', session: '1' },
+    }),
+    { status: 404, headers: { 'content-type': 'application/json' } },
+  );
+
+function houseCoverageFetch(
+  override?: (
+    pathname: string,
+    init: RequestInit | undefined,
+  ) => Response | Promise<Response> | undefined,
+) {
+  return vi.fn(async (url: string | URL, init?: RequestInit) => {
     const parsed = new URL(String(url));
-    if (parsed.hostname === 'api.congress.gov') {
-      if (parsed.pathname.startsWith('/v3/house-vote/114/')) {
-        return new Response(JSON.stringify({ error: 'Not Found' }), {
-          status: 404,
-          headers: { 'content-type': 'application/json' },
-        });
-      }
-      const identifiers = { congress: 115, sessionNumber: 1, rollCallNumber: 1 };
-      if (parsed.pathname === '/v3/house-vote/115/1/1') {
-        return jsonResponse({ houseRollCallVote: identifiers });
-      }
-      if (parsed.pathname === '/v3/house-vote/115/1/1/members') {
-        return jsonResponse({ houseRollCallVoteMemberVotes: { ...identifiers, results: [] } });
-      }
+    if (parsed.hostname !== 'api.congress.gov') {
+      throw new Error(`unmocked fetch ${parsed.hostname}${parsed.pathname}`);
     }
-    throw new Error(`unrouted request ${parsed.hostname}${parsed.pathname}`);
+    const custom = override ? await override(parsed.pathname, init) : undefined;
+    if (custom) return custom;
+    if (
+      parsed.pathname === '/v3/house-vote/108/1/1' ||
+      parsed.pathname === '/v3/house-vote/108/1/1/members'
+    ) {
+      return notFoundResponse('108');
+    }
+    if (
+      parsed.pathname === '/v3/house-vote/119/1/9999' ||
+      parsed.pathname === '/v3/house-vote/109/1/9999'
+    ) {
+      return notFoundResponse(parsed.pathname.split('/')[3] ?? '119');
+    }
+    if (parsed.pathname === '/v3/house-vote/109/1/100') {
+      return jsonResponse({ houseRollCallVote: HOUSE_109_1_100 });
+    }
+    if (parsed.pathname === '/v3/house-vote/109/1/100/members') {
+      return jsonResponse({
+        houseRollCallVoteMemberVotes: { ...HOUSE_109_1_100, results: [HOUSE_109_MEMBER] },
+      });
+    }
+    if (parsed.pathname === '/v3/house-vote/114/1/705') {
+      return jsonResponse({ houseRollCallVote: HOUSE_114_1_705 });
+    }
+    if (parsed.pathname === '/v3/house-vote/114/1/705/members') {
+      return jsonResponse({
+        houseRollCallVoteMemberVotes: { ...HOUSE_114_1_705, results: [HOUSE_114_MEMBER] },
+      });
+    }
+    throw new Error(`unmocked fetch ${parsed.hostname}${parsed.pathname}`);
   });
 }
 
-describe('rollVotesTool — House votes before the 115th Congress (issue #109)', () => {
+describe('rollVotesTool — House coverage and post-404 hint (issues #109, #136)', () => {
   let fetchMock: ReturnType<typeof houseCoverageFetch>;
 
   beforeEach(() => {
@@ -1600,26 +1726,27 @@ describe('rollVotesTool — House votes before the 115th Congress (issue #109)',
     vi.mocked(getCongressApi).mockReturnValue(new CongressApiService());
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
-  /** H.R. 2029's actions cite this roll call (clerk.house.gov/evs/2015/roll705.xml). */
-  const roll705 = { congress: 114, session: 1, voteNumber: 705 } as const;
+  const roll108 = { congress: 108, session: 1, voteNumber: 1 } as const;
 
   it.each([
-    ['get', {}],
-    ['members', {}],
-    ['members', { stateCode: 'WA', limit: 5 }],
+    ['get', {}, '/v3/house-vote/108/1/1'],
+    ['members', {}, '/v3/house-vote/108/1/1/members'],
+    ['members', { stateCode: 'WA', limit: 5 }, '/v3/house-vote/108/1/1/members'],
   ] as const)(
-    '%s %o fails as not found naming the coverage and the Clerk XML, before any request',
-    async (operation, extra) => {
-      const result = await runToolContract(rollVotesTool, { operation, ...roll705, ...extra });
+    '%s %o for 108/1/1 asks Congress.gov once and rewraps 404 with coverage and Clerk XML hint',
+    async (operation, extra, path) => {
+      const result = await runToolContract(rollVotesTool, { operation, ...roll108, ...extra });
       const error = errorOf(result);
       expect(error.code).toBe(JsonRpcErrorCode.NotFound);
       expect(error.message).toBe(
-        `House roll call vote 705 of the 114th Congress, session 1 is not on Congress.gov: ${HOUSE_COVERAGE}. A bill action that records the vote carries the House Clerk's vote XML in its recordedVotes entry.`,
+        `House roll call vote 1 of the 108th Congress, session 1 is not on Congress.gov: ${HOUSE_COVERAGE}. A bill action that records the vote carries the House Clerk's vote XML in its recordedVotes entry.`,
       );
-      expect(error.data).toMatchObject({ reason: 'not_found', ...roll705 });
+      expect(error.data).toMatchObject({ reason: 'not_found', ...roll108 });
+      expect(error.data).not.toHaveProperty('cause');
       const hint = hintOf(error);
       expect(hint).toContain("congressgov_bill_lookup 'actions'");
       expect(hint).toContain('recordedVotes');
@@ -1631,23 +1758,287 @@ describe('rollVotesTool — House votes before the 115th Congress (issue #109)',
       expect(content).toContain('recordedVotes');
       expect(content).toContain(hint);
       expect(content).not.toContain('list or browse');
-      expect(fetchMock).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(new URL(String(fetchMock.mock.calls[0]?.[0])).pathname).toBe(path);
+    },
+  );
+
+  it('preserves the upstream NotFound error as cause when rewrapping 108/1/1', async () => {
+    const ctx = createMockContext({ errors: rollVotesTool.errors });
+    const input = rollVotesTool.input.parse({ operation: 'get', ...roll108 });
+    let thrown: unknown;
+    try {
+      await rollVotesTool.handler(input, ctx);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(McpError);
+    const mcpError = thrown as McpError;
+    expect(mcpError.cause).toBeInstanceOf(McpError);
+    expect((mcpError.cause as McpError).code).toBe(JsonRpcErrorCode.NotFound);
+    expect(mcpError.data).not.toHaveProperty('cause');
+  });
+
+  it.each(['get', 'members'] as const)(
+    'passes through HTTP 200 for 108/1/1 %s without intercepting',
+    async (operation) => {
+      const vote108 = { congress: 108, sessionNumber: 1, rollCallNumber: 1, result: 'Passed' };
+      fetchMock = houseCoverageFetch((pathname) => {
+        if (pathname === '/v3/house-vote/108/1/1')
+          return jsonResponse({ houseRollCallVote: vote108 });
+        if (pathname === '/v3/house-vote/108/1/1/members') {
+          return jsonResponse({
+            houseRollCallVoteMemberVotes: { ...vote108, results: [HOUSE_109_MEMBER] },
+          });
+        }
+        return;
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const result = await runToolContract(rollVotesTool, { operation, ...roll108 });
+      const output = outputOf(result);
+      expect(output.vote).toMatchObject({ congress: 108, rollCallNumber: 1, result: 'Passed' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('propagates HTTP 429 on 108/1/1 unchanged', async () => {
+    fetchMock = houseCoverageFetch(
+      () =>
+        new Response(JSON.stringify({ error: { code: 'OVER_RATE_LIMIT' } }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '12' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const error = errorOf(await runToolContract(rollVotesTool, { operation: 'get', ...roll108 }));
+    expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(error.data).toMatchObject({ reason: 'rate_limited' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('propagates HTTP 503 on 108/1/1 unchanged', async () => {
+    useFakeClock();
+    fetchMock = houseCoverageFetch(() => new Response('Service Unavailable', { status: 503 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const call = track(runToolContract(rollVotesTool, { operation: 'get', ...roll108 }));
+    await vi.advanceTimersByTimeAsync(CLIENT_TIMEOUT_MS);
+    const error = errorOf(call.state.value as ContractResult);
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data).toMatchObject({ reason: 'upstream_error' });
+  });
+
+  it('propagates caller timeout on 108/1/1 unchanged', async () => {
+    useFakeClock();
+    fetchMock = houseCoverageFetch(
+      (_pathname, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const call = track(runToolContract(rollVotesTool, { operation: 'members', ...roll108 }));
+    await vi.advanceTimersByTimeAsync(CLIENT_TIMEOUT_MS);
+    const error = errorOf(call.state.value as ContractResult);
+    expect(error.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(error.data).toMatchObject({ reason: 'upstream_timeout' });
+  });
+
+  it('propagates caller cancellation on 108/1/1 unchanged', async () => {
+    const controller = new AbortController();
+    fetchMock = houseCoverageFetch(
+      (_pathname, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+          controller.abort(new DOMException('cancelled', 'AbortError'));
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const ctx = createMockContext({ errors: rollVotesTool.errors, signal: controller.signal });
+    const input = rollVotesTool.input.parse({ operation: 'get', ...roll108 });
+    let thrown: unknown;
+    try {
+      await rollVotesTool.handler(input, ctx);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(McpError);
+    expect((thrown as McpError).code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['get', 109, 100, '/v3/house-vote/109/1/100', '202'],
+    ['members', 109, 100, '/v3/house-vote/109/1/100/members', '202'],
+    ['get', 114, 705, '/v3/house-vote/114/1/705', '2029'],
+    ['members', 114, 705, '/v3/house-vote/114/1/705/members', '2029'],
+  ] as const)(
+    'retrieves %s for %i/1/%i directly in one upstream request',
+    async (operation, congress, voteNumber, path, legislationNumber) => {
+      const result = await runToolContract(rollVotesTool, {
+        operation,
+        congress,
+        session: 1,
+        voteNumber,
+      });
+      const output = outputOf(result);
+      expect(output.vote).toMatchObject({
+        congress,
+        rollCallNumber: voteNumber,
+        legislationNumber,
+      });
+      if (operation === 'members') expect(output.data).toHaveLength(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(new URL(String(fetchMock.mock.calls[0]?.[0])).pathname).toBe(path);
     },
   );
 
   it.each([
-    ['get', '/v3/house-vote/115/1/1'],
-    ['members', '/v3/house-vote/115/1/1/members'],
-  ] as const)('still asks Congress.gov for %s at the 115th Congress', async (operation, path) => {
-    const result = await runToolContract(rollVotesTool, {
-      operation,
-      congress: 115,
-      session: 1,
-      voteNumber: 1,
+    [119, 'House roll call vote 9999 not found in the 119th Congress, session 1.'],
+    [109, 'House roll call vote 9999 not found in the 109th Congress, session 1.'],
+  ] as const)(
+    'keeps the standard not_found message and list hint for %i/1/9999',
+    async (congress, message) => {
+      const error = errorOf(
+        await runToolContract(rollVotesTool, {
+          operation: 'get',
+          congress,
+          session: 1,
+          voteNumber: 9999,
+        }),
+      );
+      expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(error.message).toBe(message);
+      expect(hintOf(error)).toMatch(/\blist\b/);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
+describe('rollVotesTool — parsed Senate identifiers on both surfaces (issue #133)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const SENATE_AMENDMENT = readFileSync(
+    new URL('../../../services/senate-lis/fixtures/vote-amendment.xml', import.meta.url),
+    'utf8',
+  );
+
+  it('surfaces parsed identifiers on LIS list, get, and members without extra upstream requests', async () => {
+    const upstream = senateSourcesFetch((url) => {
+      const body = url.pathname.includes('/roll_call_lists/') ? LIS_MENU : SENATE_AMENDMENT;
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/xml' } });
     });
-    expect(result.isError).toBeFalsy();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(new URL(String(fetchMock.mock.calls[0]?.[0])).pathname).toBe(path);
+    vi.stubGlobal('fetch', upstream.fetch);
+    vi.mocked(getSenateVoteService).mockReturnValue(new SenateVoteService());
+
+    const listed = await runToolContract(rollVotesTool, {
+      operation: 'list',
+      chamber: 'senate',
+      congress: 118,
+      session: 2,
+    });
+    const rows = outputOf(listed).data ?? [];
+    expect(rows.find((r) => r.voteNumber === 339)).toMatchObject({
+      billType: 'hr',
+      billNumber: 10545,
+    });
+    expect(rows.find((r) => r.voteNumber === 336)).toMatchObject({
+      billType: 'hr',
+      billNumber: 82,
+      amendmentType: 'samdt',
+      amendmentNumber: 3331,
+    });
+    expect(rows.find((r) => r.voteNumber === 1)).toMatchObject({ nominationNumber: 'PN1020' });
+    const listText = contentOf(listed);
+    expect(listText).toContain('**amendmentType:** samdt');
+    expect(listText).toContain('**amendmentNumber:** 3331');
+    expect(listText).toContain('**nominationNumber:** PN1020');
+
+    const detail = await runToolContract(rollVotesTool, {
+      operation: 'get',
+      chamber: 'senate',
+      congress: 118,
+      session: 2,
+      voteNumber: 336,
+    });
+    expect(outputOf(detail).vote).toMatchObject({
+      billType: 'hr',
+      billNumber: 82,
+      amendmentType: 'samdt',
+      amendmentNumber: 3331,
+    });
+    expect(contentOf(detail)).toContain('**amendmentType:** samdt');
+    expect(contentOf(detail)).toContain('**billNumber:** 82');
+
+    const members = await runToolContract(rollVotesTool, {
+      operation: 'members',
+      chamber: 'senate',
+      congress: 118,
+      session: 2,
+      voteNumber: 336,
+      limit: 2,
+    });
+    expect(outputOf(members).vote).toMatchObject({
+      billType: 'hr',
+      billNumber: 82,
+      amendmentType: 'samdt',
+      amendmentNumber: 3331,
+    });
+    expect(contentOf(members)).toContain('**amendmentNumber:** 3331');
+    expect(upstream.hosts).toEqual({ 'www.senate.gov': 3, 'voteview.com': 1 });
+  });
+
+  it('surfaces billType/billNumber only on Voteview fallback and omits amendment/nomination IDs', async () => {
+    const upstream = senateSourcesFetch();
+    vi.stubGlobal('fetch', upstream.fetch);
+    vi.mocked(getSenateVoteService).mockReturnValue(new SenateVoteService());
+
+    const listed = await runToolContract(rollVotesTool, {
+      operation: 'list',
+      chamber: 'senate',
+      congress: 119,
+      session: 2,
+    });
+    const billRow = outputOf(listed).data?.find((r) => r.voteNumber === 254);
+    expect(billRow).toMatchObject({ issue: 'HR9340', billType: 'hr', billNumber: 9340 });
+    expect(contentOf(listed)).toContain('**billType:** hr');
+    expect(contentOf(listed)).toContain('**billNumber:** 9340');
+
+    const nomRow = outputOf(listed).data?.find((r) => r.voteNumber === 256);
+    expect(nomRow).toMatchObject({ issue: 'PN1129' });
+    expect(nomRow).not.toHaveProperty('nominationNumber');
+    expect(upstream.hosts).toEqual({ 'www.senate.gov': 1, 'voteview.com': 3 });
+
+    const detail = await runToolContract(rollVotesTool, {
+      operation: 'get',
+      chamber: 'senate',
+      congress: 118,
+      session: 2,
+      voteNumber: 336,
+    });
+    expect(outputOf(detail).vote).toMatchObject({ issue: 'HR82', billType: 'hr', billNumber: 82 });
+    expect(outputOf(detail).vote).not.toHaveProperty('amendmentType');
+    expect(outputOf(detail).vote).not.toHaveProperty('amendmentNumber');
+    expect(contentOf(detail)).toContain('**billType:** hr');
+    expect(contentOf(detail)).toContain('**billNumber:** 82');
+
+    const members = await runToolContract(rollVotesTool, {
+      operation: 'members',
+      chamber: 'senate',
+      congress: 118,
+      session: 2,
+      voteNumber: 336,
+      limit: 1,
+    });
+    expect(outputOf(members).vote).toMatchObject({ issue: 'HR82', billType: 'hr', billNumber: 82 });
+    expect(outputOf(members).vote).not.toHaveProperty('amendmentType');
+    expect(contentOf(members)).toContain('**billNumber:** 82');
+    expect(upstream.hosts).toEqual({ 'www.senate.gov': 3, 'voteview.com': 6 });
   });
 });
 
@@ -1657,5 +2048,320 @@ describe('rollVotesTool — description', () => {
     expect(rollVotesTool.description).toContain(
       "A House vote on an amendment carries amendmentType and amendmentNumber; pass them, with congress, to congressgov_amendment_lookup for the amendment's sponsor, actions, cosponsors, and text.",
     );
+    for (const token of [
+      'billType',
+      'billNumber',
+      'amendmentType',
+      'amendmentNumber',
+      'nominationNumber',
+      'congressgov_senate_nominations',
+      'Voteview',
+      'nominateDim1',
+      'nominateDim2',
+      'liberal (negative)',
+      'conservative (positive)',
+      'career-wide',
+      'party tenure',
+      'shift as votes are added',
+    ]) {
+      expect(rollVotesTool.description).toContain(token);
+    }
+    expect((rollVotesTool.errors ?? []).map((entry) => entry.reason)).not.toContain(
+      'unsupported_filter',
+    );
+  });
+});
+
+describe('rollVotesTool — Senate bioguideId enrichment, filtering, and scoreSource (issues #134, #145)', () => {
+  const HEADER =
+    'congress,chamber,icpsr,state_abbrev,party_code,bioname,bioguide_id,nominate_dim1,nominate_dim2';
+  const SCORE_SOURCE = {
+    name: 'Voteview',
+    url: 'https://voteview.com/',
+    citation: VOTEVIEW_CITATION,
+  };
+  const VOTE_XML = (membersXml: string, congress = 119, session = 1, voteNumber = 363) =>
+    `<?xml version="1.0" encoding="UTF-8"?><roll_call_vote><congress>${congress}</congress><session>${session}</session><vote_number>${voteNumber}</vote_number><count><yeas>1</yeas><nays>1</nays><present>0</present><absent>0</absent></count><members>${membersXml}</members></roll_call_vote>`;
+  const MEMBER_XML = (
+    first: string,
+    last: string,
+    party: string,
+    state: string,
+    cast: string,
+    id: string,
+  ) =>
+    `<member><member_full>${last} (${party}-${state})</member_full><last_name>${last}</last_name><first_name>${first}</first_name><party>${party}</party><state>${state}</state><vote_cast>${cast}</vote_cast><lis_member_id>${id}</lis_member_id></member>`;
+
+  function setup(lisBody: string, membersCsv: string | (() => Response)) {
+    const hosts: Record<string, number> = {};
+    const fetch = vi.fn(async (url: string | URL) => {
+      const parsed = new URL(String(url));
+      hosts[parsed.hostname] = (hosts[parsed.hostname] ?? 0) + 1;
+      if (parsed.hostname === 'www.senate.gov') {
+        return new Response(lisBody, { status: 200, headers: { 'content-type': 'text/xml' } });
+      }
+      if (parsed.hostname === 'voteview.com' && parsed.pathname.includes('/members/')) {
+        return typeof membersCsv === 'string'
+          ? new Response(membersCsv, { status: 200, headers: { 'content-type': 'text/csv' } })
+          : membersCsv();
+      }
+      throw new Error(`unrouted request ${parsed.hostname}${parsed.pathname}`);
+    });
+    vi.stubGlobal('fetch', fetch);
+    vi.mocked(getSenateVoteService).mockReturnValue(new SenateVoteService());
+    return { fetch, hosts };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('rejects malformed bioguideId before calling any upstream, and ignores bioguideId on Senate list/get with 0 Voteview requests', async () => {
+    const { fetch, hosts } = setup(LIS_MENU, HEADER);
+    const bad = await runToolContract(rollVotesTool, {
+      operation: 'members',
+      chamber: 'senate',
+      congress: 119,
+      session: 1,
+      voteNumber: 363,
+      bioguideId: 'BAD',
+    });
+    expect(bad.isError).toBe(true);
+    expect(fetch).not.toHaveBeenCalled();
+
+    for (const [operation, body, extra] of [
+      ['list', LIS_MENU, {}],
+      ['get', SENATE_CLOTURE, { voteNumber: 1 }],
+    ] as const) {
+      const run = setup(body, HEADER);
+      const res = await runToolContract(rollVotesTool, {
+        operation,
+        chamber: 'senate',
+        congress: 118,
+        session: 2,
+        bioguideId: 'T000476',
+        ...extra,
+      });
+      expect(outputOf(res).notice).toBe(
+        `'${operation}' does not use bioguideId, so it was ignored.`,
+      );
+      expect(outputOf(res)).not.toHaveProperty('scoreSource');
+      expect(run.hosts).toEqual({ 'www.senate.gov': 1 });
+    }
+    expect(hosts).toEqual({});
+  });
+
+  it('emits exactly one combined notice and omits scoreSource on unfiltered LIS unavailability (including blank bioguideId)', async () => {
+    useFakeClock();
+    const xml = VOTE_XML(MEMBER_XML('Thomas', 'Tillis', 'R', 'NC', 'Nay', 'S384'));
+    setup(xml, () => new Response('Service Unavailable', { status: 503 }));
+
+    const pending = runToolContract(rollVotesTool, {
+      operation: 'members',
+      chamber: 'senate',
+      congress: 119,
+      session: 1,
+      voteNumber: 363,
+      bioguideId: '',
+    });
+    await vi.runAllTimersAsync();
+    const result = await pending;
+    const output = outputOf(result);
+    expect(output.data).toHaveLength(1);
+    expect(output.data?.[0]).not.toHaveProperty('bioguideId');
+    expect(output).not.toHaveProperty('memberEnrichmentUnavailable');
+    expect(output).not.toHaveProperty('source');
+    expect(output).not.toHaveProperty('scoreSource');
+    expect(output.notice).toContain('bioguideId');
+    expect(output.notice).toContain('DW-NOMINATE scores');
+    expect(output.notice?.split('. ').filter(Boolean)).toHaveLength(1);
+    expect(contentOf(result)).toContain('bioguideId');
+    expect(contentOf(result)).toContain('DW-NOMINATE scores');
+    expect(contentOf(result)).not.toContain('**Score source:**');
+  });
+
+  it('degrades stateCode-only LIS members (without bioguideId) instead of failing closed', async () => {
+    useFakeClock();
+    const xml = VOTE_XML(MEMBER_XML('Thomas', 'Tillis', 'R', 'NC', 'Nay', 'S384'));
+    setup(xml, () => new Response('Service Unavailable', { status: 503 }));
+    const pending = runToolContract(rollVotesTool, {
+      operation: 'members',
+      chamber: 'senate',
+      congress: 119,
+      session: 1,
+      voteNumber: 363,
+      stateCode: 'NC',
+    });
+    await vi.runAllTimersAsync();
+    const output = outputOf(await pending);
+    expect(output.data).toHaveLength(1);
+    expect(output.data?.[0]?.lastName).toBe('Tillis');
+    expect(output.notice).toContain('DW-NOMINATE scores');
+    expect(output).not.toHaveProperty('scoreSource');
+  });
+
+  it('fails closed on filtered bioguideId LIS unavailability without leaking static/data/out', async () => {
+    const xml = VOTE_XML(MEMBER_XML('Thomas', 'Tillis', 'R', 'NC', 'Nay', 'S384'));
+    setup(xml, () => new Response('Not Found', { status: 404 }));
+
+    const result404 = await runToolContract(rollVotesTool, {
+      operation: 'members',
+      chamber: 'senate',
+      congress: 120,
+      session: 1,
+      voteNumber: 1,
+      bioguideId: 'T000476',
+    });
+    const error404 = errorOf(result404);
+    expect(error404.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error404.data).toMatchObject({ reason: 'upstream_error', retryable: false });
+    expect(error404.message).toContain("Voteview's members file");
+    expect(hintOf(error404)).toContain('stateCode');
+    expect(contentOf(result404)).toContain('stateCode');
+    expect(contentOf(result404)).not.toContain('static/data/out');
+
+    setup(xml, () => retryAfterResponse(429, 25));
+    const result429 = await runToolContract(rollVotesTool, {
+      operation: 'members',
+      chamber: 'senate',
+      congress: 119,
+      session: 1,
+      voteNumber: 363,
+      bioguideId: 'T000476',
+    });
+    const error429 = errorOf(result429);
+    expect(error429.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(error429.data).toMatchObject({ reason: 'rate_limited', retryAfter: '25' });
+    expect(hintOf(error429)).toContain('stateCode');
+  });
+
+  it.each([
+    [
+      1,
+      '1 position on this roll call could not be matched to a bioguideId; try filtering by stateCode instead.',
+    ],
+    [
+      2,
+      '2 positions on this roll call could not be matched to a bioguideId; try filtering by stateCode instead.',
+    ],
+  ] as const)(
+    'appends unmatchedCount (%i) hint when bioguideId matches 0 rows and unfiltered rows lack bioguideId',
+    async (unmatched, expectedSentence) => {
+      const extras = Array.from({ length: unmatched }, (_, i) =>
+        MEMBER_XML(`Jane${i}`, `Mystery${i}`, 'D', 'CA', 'Yea', `S90${i}`),
+      ).join('');
+      const xml = VOTE_XML(MEMBER_XML('Thomas', 'Tillis', 'R', 'NC', 'Nay', 'S384') + extras);
+      const csv = [
+        HEADER,
+        '119,Senate,41504,NC,200,"TILLIS, Thomas Roland (Thom)",T000476,0.388,-0.118',
+      ].join('\n');
+      setup(xml, csv);
+
+      const zero = await runToolContract(rollVotesTool, {
+        operation: 'members',
+        chamber: 'senate',
+        congress: 119,
+        session: 1,
+        voteNumber: 363,
+        bioguideId: 'Z000000',
+      });
+      const zeroOut = outputOf(zero);
+      expect(zeroOut.data).toEqual([]);
+      expect(zeroOut.pagination).toEqual({ count: 0, nextOffset: null });
+      expect(zeroOut).not.toHaveProperty('scoreSource');
+      expect(zeroOut.notice).toContain(expectedSentence);
+
+      /** When bioguideId matches a row, no notice is emitted despite other unmatched rows. */
+      const hit = await runToolContract(rollVotesTool, {
+        operation: 'members',
+        chamber: 'senate',
+        congress: 119,
+        session: 1,
+        voteNumber: 363,
+        bioguideId: 't000476',
+      });
+      const hitOut = outputOf(hit);
+      expect(hitOut.data).toHaveLength(1);
+      expect(hitOut.data?.[0]).toMatchObject({
+        lastName: 'Tillis',
+        voteCast: 'Nay',
+        bioguideId: 'T000476',
+      });
+      expect(hitOut.notice).toBeUndefined();
+      expect(hitOut.scoreSource).toEqual(SCORE_SOURCE);
+    },
+  );
+
+  it('omits the unmatchedCount sentence when all rows have bioguideId and emits scoreSource only when a returned row has a score', async () => {
+    const xml = VOTE_XML(
+      MEMBER_XML('Dean', 'Barkley', 'I', 'MN', 'Yea', 'S280') +
+        MEMBER_XML('Zero', 'Center', 'I', 'ME', 'Nay', 'S281'),
+      107,
+      2,
+      250,
+    );
+    const csv = [
+      HEADER,
+      '107,Senate,40106,MN,328,"BARKLEY, Dean",B001237,,',
+      '107,Senate,40107,ME,328,"CENTER, Zero",C000001,0,',
+    ].join('\n');
+    setup(xml, csv);
+
+    /** Unscored-only filtered result omits scoreSource and emits no unavailable notice. */
+    const unscored = await runToolContract(rollVotesTool, {
+      operation: 'members',
+      chamber: 'senate',
+      congress: 107,
+      session: 2,
+      voteNumber: 250,
+      bioguideId: 'B001237',
+    });
+    const unscoredOut = outputOf(unscored);
+    expect(unscoredOut.data?.[0]).toMatchObject({ bioguideId: 'B001237' });
+    expect(unscoredOut.data?.[0]).not.toHaveProperty('nominateDim1');
+    expect(unscoredOut).not.toHaveProperty('scoreSource');
+    expect(unscoredOut.notice).toBeUndefined();
+    expect(contentOf(unscored)).not.toContain('**Score source:**');
+    expect(contentOf(unscored)).not.toContain('undefined');
+
+    /** Zero is a valid score and triggers scoreSource. */
+    const zeroScore = await runToolContract(rollVotesTool, {
+      operation: 'members',
+      chamber: 'senate',
+      congress: 107,
+      session: 2,
+      voteNumber: 250,
+      bioguideId: 'C000001',
+    });
+    const zeroOut = outputOf(zeroScore);
+    expect(zeroOut.data?.[0]).toMatchObject({ bioguideId: 'C000001', nominateDim1: 0 });
+    expect(zeroOut.scoreSource).toEqual(SCORE_SOURCE);
+    expect(contentOf(zeroScore)).toContain('nominateDim1: 0');
+    expect(contentOf(zeroScore)).toContain('**Score source:** DW-NOMINATE scores from Voteview');
+
+    /** Zero-match with 0 unmatched rows emits the standard no-match notice only. */
+    const miss = await runToolContract(rollVotesTool, {
+      operation: 'members',
+      chamber: 'senate',
+      congress: 107,
+      session: 2,
+      voteNumber: 250,
+      bioguideId: 'Z999999',
+    });
+    expect(outputOf(miss).notice).not.toContain('could not be matched');
+    expect(outputOf(miss)).not.toHaveProperty('scoreSource');
+
+    /** Past-end page omits scoreSource even though the roster contains a scored row. */
+    const pastEnd = await runToolContract(rollVotesTool, {
+      operation: 'members',
+      chamber: 'senate',
+      congress: 107,
+      session: 2,
+      voteNumber: 250,
+      offset: 5,
+    });
+    expect(outputOf(pastEnd).data).toEqual([]);
+    expect(outputOf(pastEnd)).not.toHaveProperty('scoreSource');
   });
 });

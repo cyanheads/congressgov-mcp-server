@@ -24,6 +24,12 @@
  */
 
 import { XMLParser } from 'fast-xml-parser';
+import {
+  AMENDMENT_TYPE_CODES,
+  type AmendmentType,
+  BILL_TYPE_CODES,
+  type BillType,
+} from '@/services/congress-api/types.js';
 import { congressFirstYear, FIRST_CONGRESS_YEAR, ordinal } from '@/utils/congress-calendar.js';
 import type {
   ParsedRollCallVote,
@@ -32,6 +38,7 @@ import type {
   SenateVoteAmendment,
   SenateVoteDetail,
   SenateVoteDocument,
+  SenateVoteIdentifiers,
   SenateVoteSummary,
 } from './types.js';
 
@@ -85,6 +92,96 @@ export function defined<T extends XmlRecord>(
   const out: XmlRecord = {};
   for (const [key, value] of Object.entries(obj)) if (value !== undefined) out[key] = value;
   return out as Partial<{ [K in keyof T]: Exclude<T[K], undefined> }>;
+}
+
+const BILL_TYPE_SET = new Set<string>(BILL_TYPE_CODES);
+const AMENDMENT_TYPE_SET = new Set<string>(AMENDMENT_TYPE_CODES);
+
+/**
+ * Anchored citation prefix + integer suffix (`H.R. 10545`, `HR9340`, `S.Amdt. 2814`).
+ * Prefix and digit classes are disjoint, so matching is strictly linear and dots or
+ * spaces inside the numeric portion (`S. 1.5`, `H.R. 1 2`) are rejected.
+ */
+const MEASURE_CITATION_RE = /^([A-Za-z][A-Za-z.\s]*)(\d+)$/;
+
+/**
+ * Anchored presidential nomination citation (`PN373`, `PN12-24`), case-insensitive,
+ * preserving any `-part` suffix as accepted by `congressgov_senate_nominations`.
+ */
+const NOMINATION_CITATION_RE = /^pn(\d+(?:-\d+)?)$/i;
+
+function splitMeasureCitation(value: string): { prefix: string; number: number } | undefined {
+  const match = MEASURE_CITATION_RE.exec(value.trim());
+  if (!match) return;
+  const number = Number.parseInt(match[2] as string, 10);
+  if (!Number.isSafeInteger(number) || number < 1) return;
+  return { prefix: (match[1] as string).replace(/[.\s]+/g, '').toLowerCase(), number };
+}
+
+/**
+ * Parse a bill or resolution citation from LIS or Voteview into lowercase
+ * `billType` and positive safe integer `billNumber`, or `undefined` when unmatched.
+ */
+export function parseBillIdentifier(
+  value: string | undefined,
+): { billType: BillType; billNumber: number } | undefined {
+  if (!value) return;
+  const parts = splitMeasureCitation(value);
+  if (!parts || !BILL_TYPE_SET.has(parts.prefix)) return;
+  return { billType: parts.prefix as BillType, billNumber: parts.number };
+}
+
+function parseAmendmentIdentifier(
+  value: string | undefined,
+): { amendmentType: AmendmentType; amendmentNumber: number } | undefined {
+  if (!value) return;
+  const parts = splitMeasureCitation(value);
+  if (!parts || !AMENDMENT_TYPE_SET.has(parts.prefix)) return;
+  return { amendmentType: parts.prefix as AmendmentType, amendmentNumber: parts.number };
+}
+
+function parseNominationIdentifier(value: string | undefined): string | undefined {
+  if (!value) return;
+  const match = NOMINATION_CITATION_RE.exec(value.trim());
+  return match ? `PN${match[1]}` : undefined;
+}
+
+function menuIdentifiers(
+  vote: XmlRecord,
+  issue: string | undefined,
+  measure: string | undefined,
+): SenateVoteIdentifiers {
+  const hasMultipleMeasures =
+    typeof vote.question === 'object' &&
+    vote.question !== null &&
+    Array.isArray((vote.question as XmlRecord).measure);
+  if (vote.en_bloc !== undefined || Array.isArray(vote.issue) || hasMultipleMeasures) return {};
+  const amendment = parseAmendmentIdentifier(measure) ?? parseAmendmentIdentifier(issue);
+  const bill = parseBillIdentifier(issue);
+  if (amendment || bill) return { ...bill, ...amendment };
+  const nominationNumber = parseNominationIdentifier(issue);
+  return nominationNumber ? { nominationNumber } : {};
+}
+
+function detailIdentifiers(
+  document: SenateVoteDocument | undefined,
+  amendment: SenateVoteAmendment | undefined,
+): SenateVoteIdentifiers {
+  const documentCitation =
+    document?.name ??
+    (document?.type && document.number ? `${document.type} ${document.number}` : undefined);
+  const amendmentId =
+    parseAmendmentIdentifier(amendment?.number) ?? parseAmendmentIdentifier(documentCitation);
+  const billId = parseBillIdentifier(amendment?.toDocumentNumber ?? documentCitation);
+  if (amendmentId || billId) return { ...billId, ...amendmentId };
+  if (amendment) return {};
+  const nominationCitation =
+    document?.name ??
+    (document?.type?.toUpperCase() === 'PN' && document.number
+      ? `PN${document.number}`
+      : undefined);
+  const nominationNumber = parseNominationIdentifier(nominationCitation);
+  return nominationNumber ? { nominationNumber } : {};
 }
 
 /** Menu rows publish `DD-Mon`; the year lives on the menu root, not the row. */
@@ -234,6 +331,7 @@ export function parseVoteMenu(xml: string): SenateVoteSummary[] {
 
   return votes.map((vote, index): SenateVoteSummary => {
     const { question, measure } = questionParts(vote.question);
+    const issue = opt(vote.issue);
     const tally = (vote.vote_tally ?? {}) as XmlRecord;
     return {
       chamber: 'senate',
@@ -243,12 +341,13 @@ export function parseVoteMenu(xml: string): SenateVoteSummary[] {
       ...defined({
         voteDate: voteDates[index],
         voteDateIso: resolvedDates[index],
-        issue: opt(vote.issue),
+        issue,
         question,
         measure,
         result: opt(vote.result),
         title: opt(vote.title),
       }),
+      ...menuIdentifiers(vote, issue, measure),
     };
   });
 }
@@ -307,8 +406,18 @@ export function parseRollCallVote(xml: string): ParsedRollCallVote {
   }
 
   const count = (root.count ?? {}) as XmlRecord;
-  const document = buildDocument((root.document ?? {}) as XmlRecord);
-  const amendment = buildAmendment((root.amendment ?? {}) as XmlRecord);
+  /** En bloc votes repeat `<document>`/`<amendment>`; never pick a single identifier from them. */
+  const hasMultipleMatters =
+    Array.isArray(root.document) || Array.isArray(root.amendment) || root.en_bloc !== undefined;
+  const document =
+    typeof root.document === 'object' && root.document !== null && !Array.isArray(root.document)
+      ? buildDocument(root.document as XmlRecord)
+      : undefined;
+  const amendment =
+    typeof root.amendment === 'object' && root.amendment !== null && !Array.isArray(root.amendment)
+      ? buildAmendment(root.amendment as XmlRecord)
+      : undefined;
+  const identifiers = hasMultipleMatters ? {} : detailIdentifiers(document, amendment);
   const membersNode = root.members as { member?: unknown } | undefined;
   const members = (toArray(membersNode?.member) as XmlRecord[]).map(buildMember);
 
@@ -336,6 +445,7 @@ export function parseRollCallVote(xml: string): ParsedRollCallVote {
       document,
       amendment,
     }),
+    ...identifiers,
   };
 
   return { vote, members };

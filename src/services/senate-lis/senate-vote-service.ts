@@ -54,10 +54,12 @@ import type {
   SenateVoteSource,
   SenateVoteSummary,
 } from './types.js';
+import { enrichSenateMembers } from './voteview-parse.js';
 import { UNAVAILABLE_RECOVERY, VoteviewSource } from './voteview-source.js';
 
 const DEFAULT_BASE_URL = 'https://www.senate.gov/legislative/LIS';
 const REQUEST_TIMEOUT_MS = 12_000;
+const ENRICHMENT_TIMEOUT_MS = 5_000;
 const MAX_ATTEMPTS = 3;
 const BASE_BACKOFF_MS = 1000;
 
@@ -113,6 +115,8 @@ interface GetVoteParams {
 interface GetVoteMembersParams extends GetVoteParams {
   limit: number;
   offset: number;
+  /** When true, wait under the full call budget and fail closed if Voteview's members file is unavailable. */
+  requireBioguideId?: boolean;
 }
 
 type Pagination = {
@@ -137,6 +141,8 @@ export type SenateVoteMembersResult = {
   vote: SenateVoteDetail;
   pagination: Pagination;
   source?: SenateVoteSource;
+  /** True when Voteview's members file could not be read on an LIS `members` call without `requireBioguideId`. */
+  memberEnrichmentUnavailable?: boolean;
 };
 
 /**
@@ -242,14 +248,46 @@ export class SenateVoteService {
   ): Promise<SenateVoteMembersResult> {
     const { vote, members, source } = await this.fetchVote(params, ctx);
     const slice = members.slice(params.offset, params.offset + params.limit);
+    let data = slice;
+    let memberEnrichmentUnavailable = false;
+    if (!source && slice.length > 0 && voteviewAnswersFor(params.congress)) {
+      const signal = this.getAbortSignal(ctx);
+      if (params.requireBioguideId) {
+        const voteviewMembers = await this.voteview.members(params.congress, ctx, signal);
+        data = enrichSenateMembers(slice, voteviewMembers);
+      } else {
+        try {
+          const voteviewMembers = await this.voteview.members(params.congress, ctx, signal, {
+            maxWaitMs: ENRICHMENT_TIMEOUT_MS,
+          });
+          data = enrichSenateMembers(slice, voteviewMembers);
+        } catch (error) {
+          if (
+            signal?.aborted ||
+            (error instanceof McpError && error.code === JsonRpcErrorCode.RequestCancelled)
+          ) {
+            throw error;
+          }
+          memberEnrichmentUnavailable = true;
+          ctx?.log.warning(
+            "Voteview's members file could not be read; returning Senate positions without bioguideId or DW-NOMINATE scores.",
+            {
+              congress: params.congress,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          );
+        }
+      }
+    }
     const nextOffset =
       params.offset + slice.length < members.length ? params.offset + slice.length : null;
     return {
       chamber: 'senate',
-      data: slice,
+      data,
       vote,
       pagination: { count: members.length, nextOffset },
       ...(source ? { source } : {}),
+      ...(memberEnrichmentUnavailable ? { memberEnrichmentUnavailable: true } : {}),
     };
   }
 

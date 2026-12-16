@@ -32,6 +32,7 @@ import {
 import {
   CAPTURED_SOURCE_119,
   cutOffResponse,
+  heldUntilReleased,
   neverAnswers,
   type Responder,
   routeFetch,
@@ -229,7 +230,11 @@ describe('SenateVoteService', () => {
 
   describe('members', () => {
     it('paginates the roster and carries the vote as a sibling', async () => {
-      mockFetch.mockResolvedValue(xmlResponse(CLOTURE));
+      const router = routeFetch({
+        [SENATE_HOST]: async () => xmlResponse(CLOTURE),
+        [VOTEVIEW_HOST]: voteviewServing(),
+      });
+      vi.stubGlobal('fetch', router.fetch);
       const result = await service.getVoteMembers(
         { congress: 118, session: 2, voteNumber: 1, limit: 3, offset: 0 },
         createMockContext(),
@@ -239,6 +244,12 @@ describe('SenateVoteService', () => {
       expect(result.vote.voteNumber).toBe(1);
       /** The roster lives in `data[]`; the vote sibling omits the derived party totals. */
       expect(result.vote.partyTotals).toBeUndefined();
+      expect(result.data[0]).toMatchObject({
+        lastName: 'Baldwin',
+        bioguideId: 'B001230',
+        nominateDim1: -0.484,
+        nominateDim2: -0.123,
+      });
     });
   });
 
@@ -305,12 +316,23 @@ describe('SenateVoteService', () => {
         expect(router.hits(VOTEVIEW_HOST)).toBe(0);
       });
 
-      it('gets and pages members from one senate.gov request each, without Voteview', async () => {
+      it('gets without Voteview and fetches only S{congress}_members.csv on members, carrying no source', async () => {
         serve(async () => xmlResponse(CLOTURE));
         const vote = await settle(
           service.getVote({ congress: 118, session: 2, voteNumber: 1 }, createMockContext()),
         );
         expect(Object.keys(vote.value ?? {})).toEqual(['chamber', 'vote']);
+        expect(router.hits(VOTEVIEW_HOST)).toBe(0);
+        /** Past-end unfiltered members call skips Voteview entirely when slice is empty. */
+        const pastEnd = await settle(
+          service.getVoteMembers(
+            { congress: 118, session: 2, voteNumber: 1, limit: 3, offset: 500 },
+            createMockContext(),
+          ),
+        );
+        expect(pastEnd.value?.data).toEqual([]);
+        expect(router.hits(VOTEVIEW_HOST)).toBe(0);
+
         const members = await settle(
           service.getVoteMembers(
             { congress: 118, session: 2, voteNumber: 1, limit: 3, offset: 0 },
@@ -318,8 +340,377 @@ describe('SenateVoteService', () => {
           ),
         );
         expect(Object.keys(members.value ?? {})).toEqual(['chamber', 'data', 'vote', 'pagination']);
-        expect(router.hits(SENATE_HOST)).toBe(2);
+        expect(router.hits(SENATE_HOST)).toBe(3);
+        expect(voteviewRequests()).toEqual([
+          'https://voteview.com/static/data/out/members/S118_members.csv',
+        ]);
+
+        /** Repeat members call reads from the 1-hour members cache (0 additional requests). */
+        await settle(
+          service.getVoteMembers(
+            { congress: 118, session: 2, voteNumber: 1, limit: 3, offset: 3 },
+            createMockContext(),
+          ),
+        );
+        expect(router.hits(VOTEVIEW_HOST)).toBe(1);
+      });
+    });
+
+    describe('LIS member enrichment (issues #134, #145)', () => {
+      const EMPTY_ROSTER_XML = CLOTURE.replace(/<members>[\s\S]*<\/members>/, '<members/>');
+      const MEMBERS_118_URL = 'https://voteview.com/static/data/out/members/S118_members.csv';
+
+      const singleMemberXml = (
+        congress: number,
+        session: number,
+        voteNumber: number,
+        first: string,
+        last: string,
+        party: string,
+        state: string,
+        cast: string,
+      ) => `<?xml version="1.0" encoding="UTF-8"?>
+<roll_call_vote>
+  <congress>${congress}</congress>
+  <session>${session}</session>
+  <vote_number>${voteNumber}</vote_number>
+  <count><yeas>1</yeas><nays>0</nays><present>0</present><absent>0</absent></count>
+  <members>
+    <member>
+      <member_full>${last} (${party}-${state})</member_full>
+      <last_name>${last}</last_name>
+      <first_name>${first}</first_name>
+      <party>${party}</party>
+      <state>${state}</state>
+      <vote_cast>${cast}</vote_cast>
+      <lis_member_id>S001</lis_member_id>
+    </member>
+  </members>
+</roll_call_vote>`;
+
+      it('skips Voteview on not_found, empty roster, and pre-101st congresses', async () => {
+        serve(async (url) => {
+          if (url.pathname.includes('vote1001')) {
+            return xmlResponse(singleMemberXml(100, 1, 1, 'Ted', 'Kennedy', 'D', 'MA', 'Yea'));
+          }
+          if (url.pathname.includes('00999')) return xmlResponse(HTML_404_PAGE);
+          return xmlResponse(EMPTY_ROSTER_XML);
+        });
+
+        const missing = await settle(
+          service.getVoteMembers(
+            { congress: 118, session: 2, voteNumber: 999, limit: 5, offset: 0 },
+            createMockContext(),
+          ),
+        );
+        expect(missing.error?.code).toBe(JsonRpcErrorCode.NotFound);
+
+        const empty = await settle(
+          service.getVoteMembers(
+            { congress: 118, session: 2, voteNumber: 1, limit: 5, offset: 0 },
+            createMockContext(),
+          ),
+        );
+        expect(empty.value?.data).toEqual([]);
+        expect(empty.value).not.toHaveProperty('memberEnrichmentUnavailable');
+
+        const pre101 = await settle(
+          service.getVoteMembers(
+            { congress: 100, session: 1, voteNumber: 1, limit: 5, offset: 0 },
+            createMockContext(),
+          ),
+        );
+        expect(pre101.value?.data).toHaveLength(1);
+        expect(pre101.value?.data[0]).not.toHaveProperty('bioguideId');
+        expect(pre101.value).not.toHaveProperty('memberEnrichmentUnavailable');
         expect(router.hits(VOTEVIEW_HOST)).toBe(0);
+      });
+
+      it('isolates returned rows from cached Voteview data on both LIS and Voteview paths', async () => {
+        serve(async () => xmlResponse(CLOTURE));
+        const first = await settle(
+          service.getVoteMembers(
+            { congress: 118, session: 2, voteNumber: 1, limit: 2, offset: 0 },
+            createMockContext(),
+          ),
+        );
+        first.value!.data[0]!.bioguideId = 'MUTATED';
+        first.value!.data[0]!.nominateDim1 = 999;
+        first.value!.data.push({ chamber: 'senate' });
+
+        const second = await settle(
+          service.getVoteMembers(
+            { congress: 118, session: 2, voteNumber: 1, limit: 2, offset: 0 },
+            createMockContext(),
+          ),
+        );
+        expect(second.value?.data).toHaveLength(2);
+        expect(second.value?.data[0]).toMatchObject({
+          bioguideId: 'B001230',
+          nominateDim1: -0.484,
+        });
+
+        /** Voteview fallback path: mutating a returned row never alters the next read. */
+        const fallbackService = new SenateVoteService();
+        serve(refused);
+        const vv1 = await settle(
+          fallbackService.getVoteMembers(
+            { ...VOTE_119_2_256, limit: 1, offset: 0 },
+            createMockContext(),
+          ),
+        );
+        vv1.value!.data[0]!.bioguideId = 'MUTATED';
+        const vv2 = await settle(
+          fallbackService.getVoteMembers(
+            { ...VOTE_119_2_256, limit: 1, offset: 0 },
+            createMockContext(),
+          ),
+        );
+        expect(vv2.value?.data[0]?.bioguideId).toBe('A000382');
+      });
+
+      it('attaches party-switcher tenure scores for Jeffords (107th) and Manchin (118th)', async () => {
+        const csv107 = [
+          'congress,chamber,icpsr,state_abbrev,party_code,bioname,bioguide_id,nominate_dim1,nominate_dim2',
+          '107,Senate,14240,VT,200,"JEFFORDS, James Merrill",J000072,0.014,-0.687',
+          '107,Senate,94240,VT,328,"JEFFORDS, James Merrill",J000072,-0.277,-0.603',
+        ].join('\n');
+        serve(
+          async (url) => {
+            if (url.pathname.includes('vote_107_1_00165')) {
+              return xmlResponse(
+                singleMemberXml(107, 1, 165, 'James', 'Jeffords', 'R', 'VT', 'Yea'),
+              );
+            }
+            if (url.pathname.includes('vote_107_1_00175')) {
+              return xmlResponse(
+                singleMemberXml(107, 1, 175, 'James', 'Jeffords', 'I', 'VT', 'Yea'),
+              );
+            }
+            if (url.pathname.includes('vote_118_1_00172')) {
+              return xmlResponse(
+                singleMemberXml(118, 1, 172, 'Joseph', 'Manchin', 'D', 'WV', 'Yea'),
+              );
+            }
+            return xmlResponse(
+              singleMemberXml(118, 2, 339, 'Joseph', 'Manchin', 'I', 'WV', 'Not Voting'),
+            );
+          },
+          voteviewServing({ 'S107_members.csv': csv107 }),
+        );
+
+        const j165 = await settle(
+          service.getVoteMembers(
+            { congress: 107, session: 1, voteNumber: 165, limit: 5, offset: 0 },
+            createMockContext(),
+          ),
+        );
+        const j175 = await settle(
+          service.getVoteMembers(
+            { congress: 107, session: 1, voteNumber: 175, limit: 5, offset: 0 },
+            createMockContext(),
+          ),
+        );
+        const m172 = await settle(
+          service.getVoteMembers(
+            { congress: 118, session: 1, voteNumber: 172, limit: 5, offset: 0 },
+            createMockContext(),
+          ),
+        );
+        const m339 = await settle(
+          service.getVoteMembers(
+            { congress: 118, session: 2, voteNumber: 339, limit: 5, offset: 0 },
+            createMockContext(),
+          ),
+        );
+
+        expect(j165.value?.data[0]).toMatchObject({
+          bioguideId: 'J000072',
+          nominateDim1: 0.014,
+          nominateDim2: -0.687,
+        });
+        expect(j175.value?.data[0]).toMatchObject({
+          bioguideId: 'J000072',
+          nominateDim1: -0.277,
+          nominateDim2: -0.603,
+        });
+        expect(m172.value?.data[0]).toMatchObject({
+          bioguideId: 'M001183',
+          nominateDim1: -0.057,
+          nominateDim2: 0.4,
+        });
+        expect(m339.value?.data[0]).toMatchObject({
+          bioguideId: 'M001183',
+          nominateDim1: -0.06,
+          nominateDim2: -0.805,
+        });
+        expect(voteviewRequests()).toEqual([
+          'https://voteview.com/static/data/out/members/S107_members.csv',
+          MEMBERS_118_URL,
+        ]);
+      });
+
+      it.each([
+        ['503', async () => textResponse('Service Unavailable', 503)],
+        ['429', async () => retryAfterResponse(429, 30)],
+        ['404', async () => textResponse('Not Found', 404)],
+        ['malformed CSV', async () => textResponse(SENATE_FIREWALL_PAGE)],
+        ['timeout past 5 s', neverAnswers],
+      ] as const)('degrades unfiltered LIS members on %s', async (_label, voteview) => {
+        serve(async () => xmlResponse(CLOTURE), voteview);
+        const { value, error } = await settle(
+          service.getVoteMembers(
+            { congress: 118, session: 2, voteNumber: 1, limit: 2, offset: 0 },
+            createMockContext(),
+          ),
+        );
+        expect(error).toBeUndefined();
+        expect(value?.memberEnrichmentUnavailable).toBe(true);
+        expect(value).not.toHaveProperty('source');
+        expect(value?.data).toHaveLength(2);
+        expect(value?.data[0]).not.toHaveProperty('bioguideId');
+        expect(value?.data[0]).not.toHaveProperty('nominateDim1');
+      });
+
+      it('degrades unfiltered LIS members without fetching when 0 ms remain', async () => {
+        const ctx = createMockContext();
+        const startedAt = Date.now();
+        serve(async () => {
+          vi.setSystemTime(startedAt + CALL_BUDGET_MS);
+          return xmlResponse(CLOTURE);
+        });
+        const { value, error } = await settle(
+          service.getVoteMembers(
+            { congress: 118, session: 2, voteNumber: 1, limit: 2, offset: 0 },
+            ctx,
+          ),
+        );
+        expect(error).toBeUndefined();
+        expect(value?.memberEnrichmentUnavailable).toBe(true);
+        expect(router.hits(VOTEVIEW_HOST)).toBe(0);
+      });
+
+      it('rethrows RequestCancelled when unfiltered LIS members is cancelled during enrichment', async () => {
+        const controller = new AbortController();
+        serve(
+          async () => xmlResponse(CLOTURE),
+          (_url, init) => {
+            queueMicrotask(() => controller.abort());
+            return neverAnswers(_url, init);
+          },
+        );
+        const { error } = await settle(
+          service.getVoteMembers(
+            { congress: 118, session: 2, voteNumber: 1, limit: 2, offset: 0 },
+            createMockContext({ signal: controller.signal }),
+          ),
+        );
+        expect(error?.code).toBe(JsonRpcErrorCode.RequestCancelled);
+      });
+
+      it('degrades the 5 s unfiltered waiter without aborting a concurrent filtered caller', async () => {
+        const held = heldUntilReleased(voteviewServing());
+        serve(async () => xmlResponse(CLOTURE), held.responder);
+
+        const unfiltered = service.getVoteMembers(
+          { congress: 118, session: 2, voteNumber: 1, limit: 2, offset: 0 },
+          createMockContext(),
+        );
+        const filtered = service.getVoteMembers(
+          {
+            congress: 118,
+            session: 2,
+            voteNumber: 1,
+            limit: 100,
+            offset: 0,
+            requireBioguideId: true,
+          },
+          createMockContext(),
+        );
+
+        await vi.advanceTimersByTimeAsync(5_000);
+        const degraded = await unfiltered;
+        expect(degraded.memberEnrichmentUnavailable).toBe(true);
+        expect(degraded.data[0]).not.toHaveProperty('bioguideId');
+        expect(held.signals[0]?.aborted).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(4_000);
+        held.release();
+        const enriched = await filtered;
+        expect(enriched).not.toHaveProperty('memberEnrichmentUnavailable');
+        expect(enriched.data.find((m) => m.bioguideId === 'S000033')?.lastName).toBe('Sanders');
+        expect(voteviewRequests()).toEqual([MEMBERS_118_URL]);
+      });
+
+      it.each([
+        [
+          '429',
+          async () => retryAfterResponse(429, 30),
+          JsonRpcErrorCode.RateLimited,
+          { reason: 'rate_limited', retryAfter: '30' },
+        ],
+        [
+          '404',
+          async () => textResponse('Not Found', 404),
+          JsonRpcErrorCode.ServiceUnavailable,
+          { reason: 'upstream_error', retryable: false },
+        ],
+        [
+          '503',
+          async () => textResponse('Service Unavailable', 503),
+          JsonRpcErrorCode.ServiceUnavailable,
+          { reason: 'upstream_error' },
+        ],
+        [
+          'malformed CSV',
+          async () => textResponse(SENATE_FIREWALL_PAGE),
+          JsonRpcErrorCode.ServiceUnavailable,
+          { reason: 'upstream_error', retryable: false },
+        ],
+      ] as const)(
+        'fails closed when requireBioguideId is true on %s',
+        async (_label, voteview, code, data) => {
+          serve(async () => xmlResponse(CLOTURE), voteview);
+          const { error } = await settle(
+            service.getVoteMembers(
+              {
+                congress: 118,
+                session: 2,
+                voteNumber: 1,
+                limit: 100,
+                offset: 0,
+                requireBioguideId: true,
+              },
+              createMockContext(),
+            ),
+          );
+          expect(error?.code).toBe(code);
+          expect(error?.data).toMatchObject(data);
+          expect((error?.data?.recovery as { hint: string } | undefined)?.hint).toContain(
+            'stateCode',
+          );
+        },
+      );
+
+      it('fails closed with upstream_timeout when requireBioguideId exceeds the remaining call budget', async () => {
+        serve(async () => xmlResponse(CLOTURE), neverAnswers);
+        const ctx = createMockContext();
+        await vi.advanceTimersByTimeAsync(CALL_BUDGET_MS - 4_000);
+        const { error } = await settle(
+          service.getVoteMembers(
+            {
+              congress: 118,
+              session: 2,
+              voteNumber: 1,
+              limit: 100,
+              offset: 0,
+              requireBioguideId: true,
+            },
+            ctx,
+          ),
+        );
+        expect(error?.code).toBe(JsonRpcErrorCode.Timeout);
+        expect(error?.data).toMatchObject({ reason: 'upstream_timeout', budgetMs: CALL_BUDGET_MS });
       });
     });
 
@@ -417,6 +808,8 @@ describe('SenateVoteService', () => {
             state: 'MD',
             voteCast: 'Nay',
             bioguideId: 'A000382',
+            nominateDim1: -0.455,
+            nominateDim2: 0.059,
           },
           {
             chamber: 'senate',
@@ -425,6 +818,8 @@ describe('SenateVoteService', () => {
             state: 'OK',
             voteCast: 'Yea',
             bioguideId: 'A000383',
+            nominateDim1: 0.647,
+            nominateDim2: -0.23,
           },
           {
             chamber: 'senate',
@@ -433,6 +828,8 @@ describe('SenateVoteService', () => {
             state: 'WI',
             voteCast: 'Nay',
             bioguideId: 'B001230',
+            nominateDim1: -0.484,
+            nominateDim2: -0.123,
           },
         ]);
         expect(value?.pagination).toEqual({ count: 100, nextOffset: 3 });

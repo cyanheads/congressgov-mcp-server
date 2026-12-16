@@ -14,14 +14,14 @@ import { SENATE_VOTE_FIRST_CONGRESS } from '@/services/senate-lis/parse.js';
 
 describe('rollVotePointer', () => {
   it('builds a House pointer from the first congress Congress.gov serves House votes for', () => {
-    expect(HOUSE_VOTE_FIRST_CONGRESS).toBe(115);
-    expect(rollVotePointer('house', 115, 1, 1)).toEqual({
+    expect(HOUSE_VOTE_FIRST_CONGRESS).toBe(109);
+    expect(rollVotePointer('house', 109, 1, 1)).toEqual({
       chamber: 'house',
-      congress: 115,
+      congress: 109,
       session: 1,
       voteNumber: 1,
     });
-    expect(rollVotePointer('house', 114, 1, 178)).toBeUndefined();
+    expect(rollVotePointer('house', 108, 1, 1)).toBeUndefined();
   });
 
   it('builds a Senate pointer from the 101st Congress', () => {
@@ -35,9 +35,9 @@ describe('rollVotePointer', () => {
     expect(rollVotePointer('senate', 100, 2, 7)).toBeUndefined();
   });
 
-  it('keeps the Senate floor below the House floor: a 110th Congress vote points only in the Senate', () => {
-    expect(rollVotePointer('senate', 110, 1, 1)).toBeDefined();
-    expect(rollVotePointer('house', 110, 1, 1)).toBeUndefined();
+  it('keeps the Senate floor below the House floor: a 105th Congress vote points only in the Senate', () => {
+    expect(rollVotePointer('senate', 105, 1, 1)).toBeDefined();
+    expect(rollVotePointer('house', 105, 1, 1)).toBeUndefined();
   });
 
   it.each([
@@ -53,7 +53,7 @@ describe('rollVotePointer', () => {
 
   it('names the House floor in its coverage sentence', () => {
     expect(HOUSE_VOTE_COVERAGE).toBe(
-      'Congress.gov publishes House roll call votes from the 115th Congress (2017) onward',
+      'Congress.gov publishes House roll call votes from the 109th Congress (2005) onward',
     );
   });
 });
@@ -129,16 +129,43 @@ describe('recordedRollVote', () => {
     ).toEqual({ chamber: 'senate', congress: 117, session: 1, voteNumber: 314 });
   });
 
-  it('gives a 114th Congress House entry none, and its Senate entry one', () => {
-    /** /bill/114/hr/2029/actions — Roll no. 705 and Record Vote Number 339. */
+  it('points 114th Congress House and Senate entries at their roll calls', () => {
+    /** /bill/114/hr/2029/actions — House rolls 703/705 and Senate Record Vote Number 339. */
+    const house703 = { ...house369, congress: 114, rollNumber: 703, sessionNumber: 1 };
     const house705 = { ...house369, congress: 114, rollNumber: 705, sessionNumber: 1 };
     const senate339 = { ...senate314, congress: 114, rollNumber: 339, sessionNumber: 1 };
-    expect(recordedRollVote([house705])).toBeUndefined();
+    expect(recordedRollVote([house703])).toEqual({
+      chamber: 'house',
+      congress: 114,
+      session: 1,
+      voteNumber: 703,
+    });
+    expect(recordedRollVote([house705])).toEqual({
+      chamber: 'house',
+      congress: 114,
+      session: 1,
+      voteNumber: 705,
+    });
     expect(recordedRollVote([senate339])).toEqual({
       chamber: 'senate',
       congress: 114,
       session: 1,
       voteNumber: 339,
+    });
+  });
+
+  it('gives 108th Congress House entries none, and its Senate entry one', () => {
+    /** /bill/108/hr/1/actions — House rolls 669/670 and Senate Record Vote Number 459. */
+    const house669 = { ...house369, congress: 108, rollNumber: 669, sessionNumber: 1 };
+    const house670 = { ...house369, congress: 108, rollNumber: 670, sessionNumber: 1 };
+    const senate459 = { ...senate314, congress: 108, rollNumber: 459, sessionNumber: 1 };
+    expect(recordedRollVote([house669])).toBeUndefined();
+    expect(recordedRollVote([house670])).toBeUndefined();
+    expect(recordedRollVote([senate459])).toEqual({
+      chamber: 'senate',
+      congress: 108,
+      session: 1,
+      voteNumber: 459,
     });
   });
 

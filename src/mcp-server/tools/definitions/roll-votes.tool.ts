@@ -8,7 +8,7 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 
 import { formatVotes } from '@/mcp-server/tools/format-helpers.js';
 import {
@@ -24,6 +24,7 @@ import {
   identityErrorContracts,
   listEnrichment,
   listOrDetail,
+  missingIdentityErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
@@ -32,7 +33,8 @@ import {
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 import { SENATE_VOTE_COVERAGE } from '@/services/senate-lis/parse.js';
 import { getSenateVoteService } from '@/services/senate-lis/senate-vote-service.js';
-import type { SenateVoteSource } from '@/services/senate-lis/types.js';
+import type { SenateScoreSource, SenateVoteSource } from '@/services/senate-lis/types.js';
+import { VOTEVIEW_CITATION, VOTEVIEW_URL } from '@/services/senate-lis/voteview-source.js';
 import { currentCongressNumber, ordinal } from '@/utils/congress-calendar.js';
 
 const ChamberEnum = anyLetterCase(z.enum(['house', 'senate']));
@@ -54,11 +56,11 @@ type MemberFilterField = (typeof MEMBER_FILTER_FIELDS)[number];
 /** The `members` filters a call supplied, uppercased — roster codes are uppercase. */
 type MemberFilter = Partial<Record<MemberFilterField, string>>;
 
-/** The roster field each filter reads, per chamber: Senate LIS rows carry no bioguide ID. */
+/** The roster field each filter reads, per chamber. */
 const ROSTER_FIELDS = {
   house: { bioguideId: 'bioguideId', stateCode: 'voteState', party: 'voteParty' },
-  senate: { stateCode: 'state', party: 'party' },
-} as const satisfies Record<'house' | 'senate', MemberFilter>;
+  senate: { bioguideId: 'bioguideId', stateCode: 'state', party: 'party' },
+} as const satisfies Record<'house' | 'senate', Required<MemberFilter>>;
 
 /**
  * Both services fetch a vote's whole roster in one request and page it client-side,
@@ -70,6 +72,15 @@ const HOUSE_NO_VOTES_NOTICE = `No votes found. Verify the congress and session n
 
 const HOUSE_CLERK_VOTE_HINT =
   "Find a bill action that records the vote with congressgov_bill_lookup 'actions': its recordedVotes entry carries the House Clerk's vote XML URL (clerk.house.gov/evs/{year}/roll{number}.xml), which holds the question, result, and each member's position.";
+
+const SENATE_ENRICHMENT_UNAVAILABLE_NOTICE =
+  "Voteview's members file could not be read, so Senate positions were returned without bioguideId or DW-NOMINATE scores.";
+
+const SENATE_SCORE_SOURCE: SenateScoreSource = {
+  name: 'Voteview',
+  url: VOTEVIEW_URL,
+  citation: VOTEVIEW_CITATION,
+};
 
 /**
  * Where a Senate response came from when Voteview answered for the LIS feed —
@@ -104,6 +115,22 @@ function renderSenateSource(source: SenateVoteSource | undefined): string {
   return `**Source:** Voteview (${source.url}) answered for the Senate's LIS feed, which could not be read. Its latest Senate vote for the ${ordinal(source.congress)} Congress is session ${latestVote.session} vote ${latestVote.voteNumber} (${latestVote.date})${later}. Cite as: ${source.citation}`;
 }
 
+const senateScoreSourceSchema = z
+  .object({
+    name: z.literal('Voteview').describe('The source of the DW-NOMINATE scores: Voteview (UCLA).'),
+    url: z.string().describe("Voteview's home page."),
+    citation: z.string().describe('The citation Voteview asks its users to give.'),
+  })
+  .optional()
+  .describe(
+    'Present on Senate `members` calls whenever at least one returned row carries `nominateDim1` or `nominateDim2`, whether the LIS feed or Voteview answered the vote. Absent on House calls, `list`/`get`, empty or past-end pages, unscored-only rows, and when Voteview could not be read. `nominateDim1` runs liberal (negative) to conservative (positive); both dimensions are career-wide estimates per party tenure (not single-Congress scores) and shift as votes are added.',
+  );
+
+function renderSenateScoreSource(scoreSource: SenateScoreSource | undefined): string {
+  if (!scoreSource) return '';
+  return `**Score source:** DW-NOMINATE scores from Voteview (${scoreSource.url}). Cite as: ${scoreSource.citation}`;
+}
+
 const VOTE_RECORD_DESCRIPTION =
   'Vote record for `get` and `members` (question, result, party totals, member positions); absent for `list`.';
 
@@ -129,20 +156,9 @@ const rollVotesOutput = listOrDetail({ vote: 'record' }, VOTE_RECORD_DESCRIPTION
 
 export const rollVotesTool = tool('congressgov_roll_votes', {
   title: 'Congress.gov Roll Votes',
-  description: `Retrieve U.S. congressional roll call votes and individual member voting positions for either chamber. Set 'chamber' to 'house' (default, from the Congress.gov API — ${HOUSE_VOTE_COVERAGE}) or 'senate' (from the Senate's official LIS feed — ${SENATE_VOTE_COVERAGE}). When the LIS feed can't be read (senate.gov refuses automated requests), Senate calls are answered from Voteview's published vote files instead, and 'source' names Voteview and its latest vote; a later vote is not found until Voteview adds it. Use 'list' to find votes by congress and session (newest first by default), 'get' for vote details (question, result, tallies, party breakdown, associated bill/nomination/amendment), or 'members' for how each member voted. 'members' narrows the roster by bioguideId (House only), stateCode, and party before paging, so one member's or one delegation's position takes one call. A bill action that records a roll call carries rollVote in congressgov_bill_lookup 'actions' — pass its chamber, congress, session, and voteNumber here. A House vote on an amendment carries amendmentType and amendmentNumber; pass them, with congress, to congressgov_amendment_lookup for the amendment's sponsor, actions, cosponsors, and text.`,
+  description: `Retrieve U.S. congressional roll call votes and individual member voting positions for either chamber. Set 'chamber' to 'house' (default, from the Congress.gov API — ${HOUSE_VOTE_COVERAGE}) or 'senate' (from the Senate's official LIS feed — ${SENATE_VOTE_COVERAGE}). When the LIS feed can't be read (senate.gov refuses automated requests), Senate calls are answered from Voteview's published vote files instead, and 'source' names Voteview and its latest vote; a later vote is not found until Voteview adds it. Use 'list' to find votes by congress and session (newest first by default), 'get' for vote details (question, result, tallies, party breakdown, associated bill/nomination/amendment), or 'members' for how each member voted. 'members' narrows the roster by bioguideId, stateCode, and party in either chamber before paging, so one member's or one delegation's position takes one call. A bill action that records a roll call carries rollVote in congressgov_bill_lookup 'actions' — pass its chamber, congress, session, and voteNumber here. A House vote on an amendment carries amendmentType and amendmentNumber; pass them, with congress, to congressgov_amendment_lookup for the amendment's sponsor, actions, cosponsors, and text. Senate votes also carry parsed lowercase billType and positive integer billNumber on bill, resolution, and amendment votes (ready for congressgov_bill_lookup), plus amendmentType and amendmentNumber (for congressgov_amendment_lookup) or nominationNumber (e.g. 'PN12-24', for congressgov_senate_nominations) when served by the Senate LIS feed; Voteview fallback emits only billType and billNumber, and treaties, motions, and en bloc votes omit all five. Senate 'members' rows also carry bioguideId and optional DW-NOMINATE scores (nominateDim1 and nominateDim2) from Voteview's members file (with 'scoreSource' attributed whenever at least one returned row carries a score); nominateDim1 runs liberal (negative) to conservative (positive), and both dimensions are career-wide estimates per party tenure (not single-Congress scores) that shift as votes are added.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  errors: [
-    ...congressErrorContracts,
-    ...identityErrorContracts,
-    {
-      code: JsonRpcErrorCode.ValidationError,
-      reason: 'unsupported_filter',
-      retryable: false,
-      when: "A Senate 'members' call filters by bioguideId — the Senate's LIS roll call feed identifies senators by its own member IDs, never by bioguide ID.",
-      recovery:
-        "Filter the Senate roster by stateCode (a state's two senators), optionally with party, and find the senator by name in the rows returned.",
-    },
-  ],
+  errors: [...congressErrorContracts, ...identityErrorContracts, missingIdentityErrorContract],
   input: z.object({
     operation: z.enum(['list', 'get', 'members']).describe('Which data to retrieve.'),
     /** `prefault`, not `default`: the advertised input schema drops a `default` over a preprocess. */
@@ -167,7 +183,7 @@ export const rollVotesTool = tool('congressgov_roll_votes', {
     bioguideId: memberFilterField(
       /^[A-Za-z]\d{6}$/,
       'A bioguide ID: one letter and six digits.',
-      "For 'members' on a House vote: return only the position of the member with this bioguide ID (e.g. 'J000298', as congressgov_member_lookup returns it), in any letter case. The Senate's LIS feed identifies senators by its own IDs, so a Senate 'members' call rejects it — filter by stateCode instead. Ignored by 'list' and 'get'.",
+      "For 'members': return only the position of the member with this bioguide ID (e.g. 'J000298' or 'T000476', as congressgov_member_lookup returns it), in any letter case. Works on both chambers (Senate positions are matched against Voteview's members file; if Voteview is unavailable, filter by stateCode instead). Ignored by 'list' and 'get'.",
     ),
     stateCode: memberFilterField(
       /^[A-Za-z]{2}$/,
@@ -189,8 +205,15 @@ export const rollVotesTool = tool('congressgov_roll_votes', {
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
   }),
   output: rollVotesOutput,
-  enrichment: { ...listEnrichment, source: senateSourceSchema },
-  enrichmentTrailer: { source: { render: renderSenateSource } },
+  enrichment: {
+    ...listEnrichment,
+    source: senateSourceSchema,
+    scoreSource: senateScoreSourceSchema,
+  },
+  enrichmentTrailer: {
+    source: { render: renderSenateSource },
+    scoreSource: { render: renderSenateScoreSource },
+  },
   format: formatVotes,
 
   async handler(input, ctx) {
@@ -208,12 +231,6 @@ export const rollVotesTool = tool('congressgov_roll_votes', {
         stateCode: input.stateCode,
         party: input.party,
       });
-    } else if (input.chamber === 'senate' && memberFilter?.bioguideId) {
-      throw ctx.fail(
-        'unsupported_filter',
-        "bioguideId cannot filter a Senate roll call roster: the Senate's LIS feed identifies senators by its own member IDs. Filter by stateCode (a state's two senators), optionally with party, instead.",
-        { field: 'bioguideId', chamber: input.chamber },
-      );
     }
     if (input.chamber === 'senate') {
       return handleSenateVotes(input, memberFilter, ctx);
@@ -236,7 +253,8 @@ export const rollVotesTool = tool('congressgov_roll_votes', {
     const api = getCongressApi();
 
     if (!input.voteNumber) {
-      throw validationError(
+      throw ctx.fail(
+        'missing_identity',
         `The '${input.operation}' operation requires voteNumber. Use 'list' to browse available votes.`,
         { field: 'voteNumber', operation: input.operation },
       );
@@ -248,25 +266,35 @@ export const rollVotesTool = tool('congressgov_roll_votes', {
       voteNumber: input.voteNumber,
     };
 
-    /** Congress.gov holds no earlier House vote; asking would only return its generic 404. */
-    if (input.congress < HOUSE_VOTE_FIRST_CONGRESS) {
+    const failBeforeCoverage = (cause: McpError): never => {
       throw ctx.fail(
         'not_found',
         `House roll call vote ${input.voteNumber} of the ${ordinal(input.congress)} Congress, session ${input.session} is not on Congress.gov: ${HOUSE_VOTE_COVERAGE}. A bill action that records the vote carries the House Clerk's vote XML in its recordedVotes entry.`,
         { ...voteParams, recovery: { hint: HOUSE_CLERK_VOTE_HINT } },
+        { cause },
       );
-    }
+    };
 
     if (input.operation === 'members') {
       const limit = clampPageLimit(ctx, input.limit);
+      const rawMembers = await withHouseCoverageNotFound(
+        input.congress,
+        ctx.signal,
+        () =>
+          api.getVoteMembers(
+            memberFilter
+              ? { ...voteParams, ...WHOLE_ROSTER }
+              : { ...voteParams, limit, offset: input.offset },
+            ctx,
+          ),
+        failBeforeCoverage,
+      );
       const membersResult = memberFilter
-        ? applyMemberFilter(
-            await api.getVoteMembers({ ...voteParams, ...WHOLE_ROSTER }, ctx),
-            memberFilter,
-            ROSTER_FIELDS.house,
-            { limit, offset: input.offset },
-          )
-        : await api.getVoteMembers({ ...voteParams, limit, offset: input.offset }, ctx);
+        ? applyMemberFilter(rawMembers, memberFilter, ROSTER_FIELDS.house, {
+            limit,
+            offset: input.offset,
+          })
+        : rawMembers;
       ctx.log.info('Vote retrieved', { ...voteParams, operation: input.operation });
       ctx.enrich.echo(
         buildEffectiveQuery(
@@ -279,7 +307,12 @@ export const rollVotesTool = tool('congressgov_roll_votes', {
       return membersResult;
     }
 
-    const result = await api.getVote(voteParams, ctx);
+    const result = await withHouseCoverageNotFound(
+      input.congress,
+      ctx.signal,
+      () => api.getVote(voteParams, ctx),
+      failBeforeCoverage,
+    );
     ctx.log.info('Vote retrieved', { ...voteParams, operation: input.operation });
     ctx.enrich.echo(
       `roll call ${input.voteNumber} in the ${ordinal(input.congress)} Congress, session ${input.session}`,
@@ -288,6 +321,33 @@ export const rollVotesTool = tool('congressgov_roll_votes', {
     return result;
   },
 });
+
+/**
+ * Ask Congress.gov for a House vote regardless of congress so future backfills work
+ * without a release; only rewrite a `NotFound` below `HOUSE_VOTE_FIRST_CONGRESS` into
+ * the coverage message and Clerk XML hint, leaving 200s, non-404 errors, caller aborts,
+ * and misses at or above the floor untouched.
+ */
+async function withHouseCoverageNotFound<T>(
+  congress: number,
+  signal: AbortSignal | undefined,
+  load: () => Promise<T>,
+  onNotFound: (cause: McpError) => never,
+): Promise<T> {
+  try {
+    return await load();
+  } catch (error) {
+    if (
+      congress < HOUSE_VOTE_FIRST_CONGRESS &&
+      !signal?.aborted &&
+      error instanceof McpError &&
+      error.code === JsonRpcErrorCode.NotFound
+    ) {
+      onNotFound(error);
+    }
+    throw error;
+  }
+}
 
 type SenateVoteInput = {
   operation: 'list' | 'get' | 'members';
@@ -359,7 +419,12 @@ async function handleSenateVotes(
   if (!input.voteNumber) {
     throw validationError(
       `The '${input.operation}' operation requires voteNumber. Use 'list' to browse available votes.`,
-      { field: 'voteNumber', operation: input.operation },
+      {
+        reason: 'missing_identity',
+        retryable: false,
+        field: 'voteNumber',
+        operation: input.operation,
+      },
     );
   }
 
@@ -371,17 +436,27 @@ async function handleSenateVotes(
 
   if (input.operation === 'members') {
     const limit = clampPageLimit(ctx, input.limit);
+    const { memberEnrichmentUnavailable, ...withSource } = await senate.getVoteMembers(
+      memberFilter
+        ? {
+            ...voteParams,
+            ...WHOLE_ROSTER,
+            ...(memberFilter.bioguideId ? { requireBioguideId: true } : {}),
+          }
+        : { ...voteParams, limit, offset: input.offset },
+      ctx,
+    );
+    const roster = discloseSource(ctx, withSource);
+    const unmatchedBioguideCount = memberFilter?.bioguideId
+      ? roster.data.filter((row) => !row.bioguideId).length
+      : 0;
     const result = memberFilter
-      ? applyMemberFilter(
-          discloseSource(ctx, await senate.getVoteMembers({ ...voteParams, ...WHOLE_ROSTER }, ctx)),
-          memberFilter,
-          ROSTER_FIELDS.senate,
-          { limit, offset: input.offset },
-        )
-      : discloseSource(
-          ctx,
-          await senate.getVoteMembers({ ...voteParams, limit, offset: input.offset }, ctx),
-        );
+      ? applyMemberFilter(roster, memberFilter, ROSTER_FIELDS.senate, {
+          limit,
+          offset: input.offset,
+        })
+      : roster;
+    if (hasNominateScore(result.data)) ctx.enrich({ scoreSource: SENATE_SCORE_SOURCE });
     ctx.log.info('Senate vote retrieved', { ...voteParams, operation: input.operation });
     ctx.enrich.echo(
       buildEffectiveQuery(
@@ -390,7 +465,8 @@ async function handleSenateVotes(
       ),
     );
     ctx.enrich.total(result.pagination.count);
-    notifyNoPositions(ctx, result, `Senate roll ${input.voteNumber}`);
+    if (memberEnrichmentUnavailable) addNotice(ctx, SENATE_ENRICHMENT_UNAVAILABLE_NOTICE);
+    notifyNoPositions(ctx, result, `Senate roll ${input.voteNumber}`, unmatchedBioguideCount);
     return result;
   }
 
@@ -443,6 +519,14 @@ function applyMemberFilter<R extends { data: Array<Record<string, unknown>> }>(
   };
 }
 
+function hasNominateScore(
+  rows: readonly { nominateDim1?: unknown; nominateDim2?: unknown }[],
+): boolean {
+  return rows.some(
+    (row) => typeof row.nominateDim1 === 'number' || typeof row.nominateDim2 === 'number',
+  );
+}
+
 /**
  * The notice for a `members` call with no position to show. A filter matching none
  * of a vote's recorded positions is not a vote with none recorded, so it says which;
@@ -456,6 +540,7 @@ function notifyNoPositions(
     memberFilter?: MemberFilter & { rosterCount: number };
   },
   rollLabel: string,
+  unmatchedBioguideCount = 0,
 ): void {
   const { memberFilter } = result;
   if (!memberFilter || memberFilter.rosterCount === 0) {
@@ -466,9 +551,13 @@ function notifyNoPositions(
   const terms = MEMBER_FILTER_FIELDS.flatMap((field) =>
     memberFilter[field] ? [`${field}=${memberFilter[field]}`] : [],
   );
+  const unmatchedHint =
+    memberFilter.bioguideId && unmatchedBioguideCount > 0
+      ? ` ${unmatchedBioguideCount} ${unmatchedBioguideCount === 1 ? 'position' : 'positions'} on this roll call could not be matched to a bioguideId; try filtering by stateCode instead.`
+      : '';
   addNotice(
     ctx,
-    `No member position among the ${memberFilter.rosterCount} recorded for ${rollLabel} matches ${terms.join(', ')}. Check the filter values, or drop a filter to widen the match.`,
+    `No member position among the ${memberFilter.rosterCount} recorded for ${rollLabel} matches ${terms.join(', ')}. Check the filter values, or drop a filter to widen the match.${unmatchedHint}`,
   );
 }
 

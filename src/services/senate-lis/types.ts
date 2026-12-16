@@ -14,8 +14,29 @@
  * @module services/senate-lis/types
  */
 
+import type { AmendmentType, BillType } from '@/services/congress-api/types.js';
+
+/**
+ * Parsed, tool-ready legislative identifiers derived from a Senate vote's raw
+ * measure fields. Absent when the vote does not name a single bill, amendment,
+ * or nomination (treaties, motions, blank rows, and en bloc votes). Voteview
+ * responses populate only `billType` and `billNumber`.
+ */
+export type SenateVoteIdentifiers = {
+  /** Lowercase bill or resolution type accepted by `congressgov_bill_lookup` (LIS and Voteview). */
+  billType?: BillType;
+  /** Positive integer bill or resolution number (LIS and Voteview). */
+  billNumber?: number;
+  /** Lowercase amendment type accepted by `congressgov_amendment_lookup` (LIS only). */
+  amendmentType?: AmendmentType;
+  /** Positive integer amendment number (LIS only). */
+  amendmentNumber?: number;
+  /** Uppercase nomination citation accepted by `congressgov_senate_nominations`, e.g. "PN12-24" or "PN373" (LIS only). */
+  nominationNumber?: string;
+};
+
 /** A single row from the Senate vote menu (`vote_menu_{congress}_{session}.xml`). */
-export type SenateVoteSummary = {
+export type SenateVoteSummary = SenateVoteIdentifiers & {
   chamber: 'senate';
   /** Roll call number within the session (1-based, not zero-padded). */
   voteNumber: number;
@@ -88,10 +109,11 @@ export type SenatePartyTotal = {
  * A Senate roll call vote record: parsed from the LIS feed
  * (`vote_{congress}_{session}_{nnnnn}.xml`), or from Voteview's files when the feed
  * can't be read. Voteview publishes a subset — date, question, result,
- * description, measure, majority, and tally — so its records carry `voteDateIso`
- * and `issue` and none of the LIS-only fields.
+ * description, measure, majority, and tally — so its records carry `voteDateIso`,
+ * `issue`, and (for bills/resolutions) `billType`/`billNumber`, omitting all
+ * LIS-only fields including `amendmentType`, `amendmentNumber`, and `nominationNumber`.
  */
-export type SenateVoteDetail = {
+export type SenateVoteDetail = SenateVoteIdentifiers & {
   chamber: 'senate';
   congress: number;
   session: number;
@@ -140,8 +162,24 @@ export type SenateMemberVote = {
   lisMemberId?: string;
   /** Name as Voteview publishes it, surname first, e.g. "BALDWIN, Tammy". */
   name?: string;
-  /** Biographical Directory ID, from Voteview's members file. The LIS feed carries none. */
+  /** Biographical Directory ID, from Voteview's members file (present on Voteview-served and matched LIS-served rows). */
   bioguideId?: string;
+  /** First-dimension DW-NOMINATE score (liberal negative to conservative positive; career-wide estimate per party tenure). Omitted when absent or unresolved. */
+  nominateDim1?: number;
+  /** Second-dimension DW-NOMINATE score (career-wide estimate per party tenure). Omitted when absent or unresolved. */
+  nominateDim2?: number;
+};
+
+/**
+ * Attribution for DW-NOMINATE scores carried on Senate `members` rows. Present
+ * whenever at least one returned row carries `nominateDim1` or `nominateDim2`,
+ * whether the LIS feed or Voteview answered the vote.
+ */
+export type SenateScoreSource = {
+  name: 'Voteview';
+  url: string;
+  /** The citation Voteview asks its users to give. */
+  citation: string;
 };
 
 /**

@@ -14,14 +14,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseRollCallVote } from '@/services/senate-lis/parse.js';
 import type { SenateMemberVote } from '@/services/senate-lis/types.js';
 import {
+  enrichSenateMembers,
   latestVoteviewRollCall,
+  matchVoteviewSenator,
   parseVoteviewCongress,
+  parseVoteviewMembers,
   type VoteviewCongress,
   type VoteviewFiles,
+  type VoteviewMembers,
   voteviewRollCallVote,
   voteviewSessionVotes,
 } from '@/services/senate-lis/voteview-parse.js';
-import { VoteviewSource } from '@/services/senate-lis/voteview-source.js';
+import {
+  VOTEVIEW_CITATION,
+  VOTEVIEW_URL,
+  VoteviewSource,
+} from '@/services/senate-lis/voteview-source.js';
 import {
   CALL_BUDGET_MS,
   retryAfterResponse,
@@ -116,6 +124,8 @@ describe('parseVoteviewCongress — captured files', () => {
       state: 'MD',
       voteCast: 'Nay',
       bioguideId: 'A000382',
+      nominateDim1: -0.455,
+      nominateDim2: 0.059,
     });
     const cast = positions(members);
     expect(cast.get('A000383')).toBe('Yea');
@@ -197,6 +207,8 @@ describe('parseVoteviewCongress — captured files', () => {
       question: 'On Cloture on the Motion to Proceed',
       result: 'Cloture on the Motion to Proceed Rejected',
       title: expect.stringMatching(/^A bill to amend the Public Utility Regulatory Policies Act/),
+      billType: 'hr',
+      billNumber: 9340,
     });
     expect(voteviewSessionVotes(data, 3)).toEqual([]);
   });
@@ -231,6 +243,15 @@ describe('parseVoteviewCongress — captured files', () => {
       voteResult: lis.vote.voteResult,
       majorityRequirement: lis.vote.majorityRequirement,
     });
+    if (voteNumber === 336) {
+      expect(found?.vote).toMatchObject({ billType: 'hr', billNumber: 82 });
+      expect(found?.vote).not.toHaveProperty('amendmentType');
+      expect(found?.vote).not.toHaveProperty('amendmentNumber');
+      expect(found?.vote).not.toHaveProperty('nominationNumber');
+    } else {
+      expect(found?.vote).not.toHaveProperty('billType');
+      expect(found?.vote).not.toHaveProperty('nominationNumber');
+    }
     expect(lis.members.length).toBeGreaterThanOrEqual(6);
     for (const member of lis.members) {
       const surname = member.lastName?.toUpperCase();
@@ -247,7 +268,8 @@ describe('parseVoteviewCongress — captured files', () => {
 });
 
 describe('parseVoteviewCongress — file shapes', () => {
-  const MEMBERS_HEADER = 'congress,chamber,icpsr,state_abbrev,party_code,bioname,bioguide_id';
+  const MEMBERS_HEADER =
+    'congress,chamber,icpsr,state_abbrev,party_code,bioname,bioguide_id,nominate_dim1,nominate_dim2';
   const ROLLCALLS_HEADER =
     'congress,chamber,rollnumber,date,session,clerk_rollnumber,majority_requirement,yea_count,nay_count,bill_number,vote_result,vote_desc,vote_question';
   const VOTES_HEADER = 'congress,chamber,rollnumber,icpsr,cast_code';
@@ -256,11 +278,11 @@ describe('parseVoteviewCongress — file shapes', () => {
   /** One roll call; senator `i` casts code `i` and carries `parties[i]`. */
   function oneRollCall(parties: readonly string[]): VoteviewFiles {
     const members = parties.map(
-      (party, i) => `120,Senate,${i + 1},ST,${party},SENATOR ${i},X00000${i}`,
+      (party, i) => `120,Senate,${i + 1},ST,${party},SENATOR ${i},X00000${i},,`,
     );
     const votes = parties.map((_party, i) => `120,Senate,1,${i + 1},${i}`);
     return {
-      members: [MEMBERS_HEADER, '120,President,99999,USA,200,PRESIDENT,', ...members].join('\n'),
+      members: [MEMBERS_HEADER, '120,President,99999,USA,200,PRESIDENT,,,', ...members].join('\n'),
       rollcalls: [ROLLCALLS_HEADER, ROLL, '120,House,2,2027-01-06,1,1,1/2,1,1,,,,'].join('\n'),
       votes: [VOTES_HEADER, ...votes, '120,Senate,1,99999,1'].join('\n'),
     };
@@ -313,6 +335,20 @@ describe('parseVoteviewCongress — file shapes', () => {
       "Voteview's votes file has no cast_code column.",
     ],
     [
+      'a members header missing nominate_dim1',
+      {
+        members: 'congress,chamber,icpsr,state_abbrev,party_code,bioname,bioguide_id,nominate_dim2',
+      },
+      "Voteview's members file has no nominate_dim1 column.",
+    ],
+    [
+      'a members header missing nominate_dim2',
+      {
+        members: 'congress,chamber,icpsr,state_abbrev,party_code,bioname,bioguide_id,nominate_dim1',
+      },
+      "Voteview's members file has no nominate_dim2 column.",
+    ],
+    [
       'a Senate number that is not whole',
       {
         rollcalls: [ROLLCALLS_HEADER, '120,Senate,1,2027-01-06,1.5,1,1/2,1,1,S1,P,D,Q'].join('\n'),
@@ -328,6 +364,65 @@ describe('parseVoteviewCongress — file shapes', () => {
     const files = { ...oneRollCall(['100']), ...override };
     expect(() => parseVoteviewCongress(120, files)).toThrow(message);
   });
+});
+
+describe('Voteview parsed identifiers — bills only (issue #133)', () => {
+  const MEMBERS =
+    'congress,chamber,icpsr,state_abbrev,party_code,bioname,bioguide_id,nominate_dim1,nominate_dim2\n119,Senate,1,WA,100,DOE,D000001,,';
+  const ROLLCALLS_HEADER =
+    'congress,chamber,rollnumber,date,session,clerk_rollnumber,majority_requirement,yea_count,nay_count,bill_number,vote_result,vote_desc,vote_question';
+  const VOTES = 'congress,chamber,rollnumber,icpsr,cast_code\n119,Senate,1,1,1';
+
+  function parseSingleBill(raw: string) {
+    const data = parseVoteviewCongress(119, {
+      members: MEMBERS,
+      rollcalls: `${ROLLCALLS_HEADER}\n119,Senate,1,2025-07-01,1,1,1/2,1,0,${raw},Passed,Desc,On Passage`,
+      votes: VOTES,
+    });
+    return {
+      row: voteviewSessionVotes(data, 1)[0]!,
+      detail: voteviewRollCallVote(data, 1, 1)!.vote,
+    };
+  }
+
+  it.each([
+    ['HR1', 'hr', 1],
+    ['S5', 's', 5],
+    ['HJRES45', 'hjres', 45],
+    ['SJRES82', 'sjres', 82],
+    ['HCONRES14', 'hconres', 14],
+    ['SCONRES22', 'sconres', 22],
+    ['HRES755', 'hres', 755],
+    ['SRES311', 'sres', 311],
+  ] as const)(
+    'maps %s to { billType: %s, billNumber: %i } on list and detail',
+    (raw, billType, billNumber) => {
+      const { row, detail } = parseSingleBill(raw);
+      expect(row).toMatchObject({ issue: raw, billType, billNumber });
+      expect(detail).toMatchObject({ issue: raw, billType, billNumber });
+      for (const record of [row, detail]) {
+        expect(record).not.toHaveProperty('amendmentType');
+        expect(record).not.toHaveProperty('amendmentNumber');
+        expect(record).not.toHaveProperty('nominationNumber');
+      }
+    },
+  );
+
+  it.each(['PN117', 'PN1224', 'PN373', 'PN252', 'TREATYDOC1128', 'SAMDT2814', ''])(
+    'omits all five parsed identifiers for %j while retaining raw issue',
+    (raw) => {
+      const { row, detail } = parseSingleBill(raw);
+      for (const record of [row, detail]) {
+        if (raw) expect(record.issue).toBe(raw);
+        else expect(record).not.toHaveProperty('issue');
+        expect(record).not.toHaveProperty('billType');
+        expect(record).not.toHaveProperty('billNumber');
+        expect(record).not.toHaveProperty('amendmentType');
+        expect(record).not.toHaveProperty('amendmentNumber');
+        expect(record).not.toHaveProperty('nominationNumber');
+      }
+    },
+  );
 });
 
 describe('VoteviewSource', () => {
@@ -904,4 +999,738 @@ describe('VoteviewSource', () => {
       expect(held.signals.every((signal) => signal.aborted)).toBe(true);
     });
   });
+
+  describe('standalone members file and bidirectional sharing (issues #134, #145)', () => {
+    const MEMBERS_URL_119 = 'https://voteview.com/static/data/out/members/S119_members.csv';
+
+    it('exports VOTEVIEW_URL beside VOTEVIEW_CITATION', () => {
+      expect(VOTEVIEW_URL).toBe('https://voteview.com/');
+      expect(VOTEVIEW_CITATION).toContain('Voteview');
+    });
+
+    it('fetches only S{congress}_members.csv and caches it for one hour', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const start = Date.now();
+      const router = serve(voteviewServing());
+      const source = new VoteviewSource();
+
+      const first = await source.members(119, createMockContext(), undefined);
+      expect(requested(router)).toEqual([MEMBERS_URL_119]);
+      expect(first.senators).toHaveLength(104);
+
+      vi.setSystemTime(start + 60 * 60 * 1000 - 1);
+      await source.members(119, createMockContext(), undefined);
+      expect(router.requests).toHaveLength(1);
+
+      vi.setSystemTime(start + 60 * 60 * 1000);
+      await source.members(119, createMockContext(), undefined);
+      expect(router.requests).toHaveLength(2);
+    });
+
+    it('reuses cached members so a later fetchCongress fetches only rollcalls and votes (2 requests)', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const start = Date.now();
+      const router = serve(voteviewServing());
+      const source = new VoteviewSource();
+
+      await source.members(119, createMockContext(), undefined);
+      expect(router.requests).toHaveLength(1);
+
+      vi.setSystemTime(start + 50 * 60 * 1000);
+      const result = await source.sessionVotes(119, 2, createMockContext(), undefined);
+      expect(result.source).toEqual(CAPTURED_SOURCE_119);
+      expect(router.requests).toHaveLength(3);
+      expect(requested(router)).toEqual(voteviewFileUrls(119).sort());
+
+      /** Full-congress TTL preserves the earlier members load time so members never outlives 1 h. */
+      vi.setSystemTime(start + 60 * 60 * 1000);
+      await source.members(119, createMockContext(), undefined);
+      expect(router.requests).toHaveLength(4);
+    });
+
+    it('serves members from the cache warmed by a completed fetchCongress (0 extra requests)', async () => {
+      const router = serve(voteviewServing());
+      const source = new VoteviewSource();
+
+      await source.sessionVotes(119, 2, createMockContext(), undefined);
+      expect(router.requests).toHaveLength(3);
+
+      const loaded = await source.members(119, createMockContext(), undefined);
+      expect(loaded.senators).toHaveLength(104);
+      expect(router.requests).toHaveLength(3);
+    });
+
+    it('shares an in-flight members load started by members() with a concurrent fetchCongress', async () => {
+      useFakeClock();
+      const serving = voteviewServing();
+      const heldMembers = heldUntilReleased(serving);
+      const router = serve((url, init) =>
+        url.pathname.endsWith('/S119_members.csv')
+          ? heldMembers.responder(url, init)
+          : serving(url, init),
+      );
+      const source = new VoteviewSource();
+
+      const waiter = source
+        .members(119, createMockContext(), undefined, { maxWaitMs: 5_000 })
+        .catch((error: unknown) => error);
+      const fallback = source.sessionVotes(119, 2, createMockContext(), undefined);
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(await waiter).toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        data: { reason: 'upstream_timeout' },
+      });
+      /** Waiter's sub-budget expiry does not abort the shared load still needed by fetchCongress. */
+      expect(heldMembers.signals[0]?.aborted).toBe(false);
+
+      heldMembers.release();
+      await expect(fallback).resolves.toMatchObject({ source: CAPTURED_SOURCE_119 });
+      expect(requested(router)).toEqual(voteviewFileUrls(119).sort());
+    });
+
+    it('shares an in-flight members load started by fetchCongress and keeps it alive if votes 404s', async () => {
+      const serving = voteviewServing();
+      const heldMembers = heldUntilReleased(serving);
+      const heldRollcalls = heldUntilReleased(serving);
+      const heldVotes = heldUntilReleased(() => Promise.resolve(textResponse('Not Found', 404)));
+      const router = serve((url, init) => {
+        if (url.pathname.endsWith('/S119_members.csv')) return heldMembers.responder(url, init);
+        if (url.pathname.endsWith('/S119_rollcalls.csv')) return heldRollcalls.responder(url, init);
+        return heldVotes.responder(url, init);
+      });
+      const source = new VoteviewSource();
+
+      const fallback = source
+        .sessionVotes(119, 2, createMockContext(), undefined)
+        .catch((error: unknown) => error);
+      const standalone = source.members(119, createMockContext(), undefined);
+      await flush();
+
+      heldVotes.release();
+      expect(await fallback).toMatchObject({ code: JsonRpcErrorCode.NotFound });
+      expect(heldRollcalls.signals[0]?.aborted).toBe(true);
+      expect(heldMembers.signals[0]?.aborted).toBe(false);
+
+      heldMembers.release();
+      const loaded = await standalone;
+      expect(loaded.senators).toHaveLength(104);
+      expect(requested(router)).toEqual(voteviewFileUrls(119).sort());
+
+      /** Standalone waiter persisted m:119 even though fetchCongress failed. */
+      await source.members(119, createMockContext(), undefined);
+      expect(router.requests).toHaveLength(3);
+    });
+
+    it('reuses members already resolved inside an in-flight fetchCongress before votes finishes', async () => {
+      const serving = voteviewServing();
+      const heldVotes = heldUntilReleased(serving);
+      const router = serve((url, init) =>
+        url.pathname.endsWith('/S119_votes.csv')
+          ? heldVotes.responder(url, init)
+          : serving(url, init),
+      );
+      const source = new VoteviewSource();
+
+      const fallback = source.sessionVotes(119, 2, createMockContext(), undefined);
+      await flush();
+      const standalone = await source.members(119, createMockContext(), undefined);
+      expect(standalone.senators).toHaveLength(104);
+      heldVotes.release();
+      await expect(fallback).resolves.toMatchObject({ source: CAPTURED_SOURCE_119 });
+      expect(requested(router)).toEqual(voteviewFileUrls(119).sort());
+    });
+
+    it('lets an unfiltered 5 s waiter leave without aborting a concurrent filtered caller', async () => {
+      useFakeClock();
+      const held = heldUntilReleased(voteviewServing());
+      const router = serve(held.responder);
+      const source = new VoteviewSource();
+
+      const unfiltered = source
+        .members(119, createMockContext(), undefined, { maxWaitMs: 5_000 })
+        .catch((error: unknown) => error);
+      const filtered = source.members(119, createMockContext(), undefined);
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(await unfiltered).toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        data: { reason: 'upstream_timeout' },
+      });
+      expect(held.signals[0]?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      held.release();
+      expect((await filtered).senators).toHaveLength(104);
+      expect(requested(router)).toEqual([MEMBERS_URL_119]);
+    });
+
+    it('aborts the load when the sole maxWaitMs waiter expires and clamps to remaining budget', async () => {
+      useFakeClock();
+      const held = heldUntilReleased(voteviewServing());
+      const router = serve(held.responder);
+      const source = new VoteviewSource();
+      const ctx = createMockContext();
+      const start = Date.now();
+      await vi.advanceTimersByTimeAsync(CALL_BUDGET_MS - 2_000);
+
+      const call = track(source.members(119, ctx, undefined, { maxWaitMs: 5_000 }));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(call.state.settledAt).toBe(start + CALL_BUDGET_MS);
+      expect(call.state.error).toMatchObject({ code: JsonRpcErrorCode.Timeout });
+      expect(held.signals[0]?.aborted).toBe(true);
+      expect(router.requests).toHaveLength(1);
+    });
+
+    it('skips fetching when 0 ms remain or the caller signal is already aborted', async () => {
+      useFakeClock();
+      const router = serve(voteviewServing());
+      const source = new VoteviewSource();
+      const spentCtx = createMockContext();
+      await vi.advanceTimersByTimeAsync(CALL_BUDGET_MS);
+
+      await expect(
+        source.members(119, spentCtx, undefined, { maxWaitMs: 5_000 }),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        data: { reason: 'upstream_timeout' },
+      });
+      await expect(source.members(119, spentCtx, undefined)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        data: { reason: 'upstream_timeout', retryAttempts: 0 },
+      });
+
+      const aborted = new AbortController();
+      aborted.abort();
+      await expect(
+        source.members(119, createMockContext(), aborted.signal, { maxWaitMs: 5_000 }),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+      expect(router.requests).toHaveLength(0);
+    });
+
+    it('maps caller cancellation during maxWaitMs wait to RequestCancelled', async () => {
+      useFakeClock();
+      const held = heldUntilReleased(voteviewServing());
+      serve(held.responder);
+      const caller = new AbortController();
+      const pending = new VoteviewSource()
+        .members(119, createMockContext(), caller.signal, { maxWaitMs: 5_000 })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_000);
+      caller.abort();
+      expect(await pending).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+      expect(held.signals[0]?.aborted).toBe(true);
+    });
+
+    it('never caches a standalone members file larger than maxBytes', async () => {
+      const router = serve(voteviewServing());
+      const size = parseVoteviewMembers(capturedFile('S119_members.csv')).retainedBytes;
+      const source = new VoteviewSource(size - 1);
+      await source.members(119, createMockContext(), undefined);
+      await source.members(119, createMockContext(), undefined);
+      expect(router.requests).toHaveLength(2);
+    });
+
+    it.each([
+      [
+        '429 with Retry-After',
+        async () => retryAfterResponse(429, 45),
+        JsonRpcErrorCode.RateLimited,
+        { reason: 'rate_limited', retryAfter: '45' },
+        1,
+        'Retry-After',
+      ],
+      [
+        '429 without Retry-After',
+        async () => textResponse('Too Many Requests', 429),
+        JsonRpcErrorCode.RateLimited,
+        { reason: 'rate_limited' },
+        1,
+        'stateCode',
+      ],
+      [
+        '404 (unpublished congress)',
+        voteviewServing({}),
+        JsonRpcErrorCode.ServiceUnavailable,
+        { reason: 'upstream_error', retryable: false },
+        1,
+        'stateCode',
+      ],
+      [
+        'malformed CSV',
+        voteviewServing({ 'S120_members.csv': SENATE_FIREWALL_PAGE }),
+        JsonRpcErrorCode.ServiceUnavailable,
+        { reason: 'upstream_error', retryable: false },
+        1,
+        'stateCode',
+      ],
+      [
+        '503 after retries',
+        async () => textResponse('Service Unavailable', 503),
+        JsonRpcErrorCode.ServiceUnavailable,
+        { reason: 'upstream_error' },
+        2,
+        'stateCode',
+      ],
+    ] as const)(
+      'maps %s to crosswalk error wording',
+      async (_label, responder, code, data, expectedHits, hintToken) => {
+        useFakeClock();
+        const router = serve(responder);
+        const pending = new VoteviewSource()
+          .members(120, createMockContext(), undefined)
+          .catch((error: unknown) => error as McpError);
+        await vi.runAllTimersAsync();
+        const error = (await pending) as McpError;
+        expect(error).toBeInstanceOf(McpError);
+        expect(error.code).toBe(code);
+        expect(error.message).toContain('members file');
+        expect(error.message).not.toContain('static/data/out');
+        expect(error.data).toMatchObject(data);
+        expect((error.data?.recovery as { hint: string } | undefined)?.hint).toContain(hintToken);
+        expect(router.requests).toHaveLength(expectedHits);
+      },
+    );
+
+    it('names the members file and hints stateCode when filtered wait hits the call budget', async () => {
+      useFakeClock();
+      serve(neverAnswers);
+      const ctx = createMockContext();
+      await vi.advanceTimersByTimeAsync(CALL_BUDGET_MS - 3_000);
+      const pending = new VoteviewSource()
+        .members(119, ctx, undefined)
+        .catch((error: unknown) => error as McpError);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const error = (await pending) as McpError;
+      expect(error.code).toBe(JsonRpcErrorCode.Timeout);
+      expect(error.message).toContain('Senate members file');
+      expect(error.data).toMatchObject({ reason: 'upstream_timeout', budgetMs: CALL_BUDGET_MS });
+      expect((error.data?.recovery as { hint: string } | undefined)?.hint).toContain('stateCode');
+    });
+  });
+});
+
+describe('parseVoteviewMembers, matchVoteviewSenator, and enrichSenateMembers (issues #134, #145)', () => {
+  const HEADER =
+    'congress,chamber,icpsr,state_abbrev,party_code,bioname,bioguide_id,nominate_dim1,nominate_dim2';
+
+  /** Live-captured 107th/111th/118th rows trimmed to the columns read by `parseVoteviewMembers`. */
+  const CAPTURED_107 = [
+    HEADER,
+    '107,Senate,49703,ME,200,"COLLINS, Susan Margaret",C001035,0.124,-0.508',
+    '107,Senate,40106,MN,328,"BARKLEY, Dean",B001237,,',
+    '107,Senate,14240,VT,200,"JEFFORDS, James Merrill",J000072,0.014,-0.687',
+    '107,Senate,94240,VT,328,"JEFFORDS, James Merrill",J000072,-0.277,-0.603',
+  ].join('\n');
+  const CAPTURED_111 = [
+    HEADER,
+    '111,Senate,14910,PA,200,"SPECTER, Arlen",S000709,0.068,-0.627',
+    '111,Senate,94910,PA,100,"SPECTER, Arlen",S000709,-0.321,0.036',
+  ].join('\n');
+
+  it('parses NOMINATE dimensions independently, normalizes -0 to 0, and omits blanks or non-numeric values', () => {
+    const csv = [
+      HEADER,
+      '120,President,99999,USA,200,"TRUMP, Donald John",P000001,0.403,0.162',
+      '120,Senate,1,AL,200,"ALPHA, A",A000001,0,-0',
+      '120,Senate,2,AL,200,"BETA, B",B000002,0.0,-0.0',
+      '120,Senate,3,AL,200,"GAMMA, G",G000003,0.,.5',
+      '120,Senate,4,AL,200,"DELTA, D",D000004,-.25, 0.125 ',
+      '120,Senate,5,AL,200,"EPSILON, E",E000005,NA,-0.5',
+      '120,Senate,6,AL,200,"ZETA, Z",Z000006,0,',
+      `120,Senate,7,AL,200,"ETA, E",E000007,NaN,${'9'.repeat(400)}`,
+      '120,Senate,8,AL,200,"THETA, T",T000008,Infinity,-Infinity',
+      '120,Senate,9,AL,200,"IOTA, I",I000009,1e2,+0.5',
+      '120,Senate,10,AL,200,"KAPPA, K",K000010,.,-.',
+    ].join('\n');
+    const parsedMembers = parseVoteviewMembers(csv);
+    expect(parsedMembers.senators).toHaveLength(10);
+    const byId = new Map(parsedMembers.senators.map((s) => [s.bioguideId, s]));
+
+    expect(Object.is(byId.get('A000001')?.nominateDim1, 0)).toBe(true);
+    expect(Object.is(byId.get('A000001')?.nominateDim2, 0)).toBe(true);
+    expect(Object.is(byId.get('B000002')?.nominateDim1, 0)).toBe(true);
+    expect(Object.is(byId.get('B000002')?.nominateDim2, 0)).toBe(true);
+    expect(byId.get('G000003')).toMatchObject({ nominateDim1: 0, nominateDim2: 0.5 });
+    expect(byId.get('D000004')).toMatchObject({ nominateDim1: -0.25, nominateDim2: 0.125 });
+
+    expect(byId.get('E000005')).not.toHaveProperty('nominateDim1');
+    expect(byId.get('E000005')?.nominateDim2).toBe(-0.5);
+    expect(byId.get('Z000006')?.nominateDim1).toBe(0);
+    expect(byId.get('Z000006')).not.toHaveProperty('nominateDim2');
+
+    for (const id of ['E000007', 'T000008', 'I000009', 'K000010']) {
+      expect(byId.get(id), id).not.toHaveProperty('nominateDim1');
+      expect(byId.get(id), id).not.toHaveProperty('nominateDim2');
+    }
+  });
+
+  it('resolves all tricky 119th, 118th, 111th, and 107th senators including accents, suffixes, and ties', () => {
+    const members119 = parseVoteviewMembers(capturedFile('S119_members.csv'));
+    const members118 = parseVoteviewMembers(capturedFile('S118_members.csv'));
+    const members107 = parseVoteviewMembers(CAPTURED_107);
+    const members111 = parseVoteviewMembers(CAPTURED_111);
+
+    const cases: Array<[VoteviewMembers, string, string, string, string]> = [
+      [members119, 'Ben', 'Lujan', 'NM', 'L000570'],
+      [members119, 'Ben', `Luja${String.fromCodePoint(0x0301)}n`, 'NM', 'L000570'],
+      [members119, 'Lindsey', 'Graham', 'SC', 'G000359'],
+      [members119, 'Darline', 'Graham', 'SC', 'G000608'],
+      [members119, 'Catherine', 'Cortez Masto', 'NV', 'C001113'],
+      [members119, 'Cindy', 'Hyde-Smith', 'MS', 'H001079'],
+      [members119, 'Chris', 'Van Hollen', 'MD', 'V000128'],
+      [members119, 'Shelley', 'Capito', 'WV', 'C001047'],
+      [members119, 'Angus', 'King', 'ME', 'K000383'],
+      [members119, 'James', 'Justice', 'WV', 'J000312'],
+      [members119, 'Tommy', 'Tuberville', 'AL', 'T000278'],
+      [members119, 'Susan', 'Collins', 'ME', 'C001035'],
+      /** 118th LIS `Joseph` Manchin vs two `MANCHIN, Joe, III` rows sharing M001183. */
+      [members118, 'Joseph', 'Manchin', 'WV', 'M001183'],
+      [members107, 'James', 'Jeffords', 'VT', 'J000072'],
+      [members111, 'Arlen', 'Specter', 'PA', 'S000709'],
+    ];
+    for (const [index, firstName, lastName, state, expectedId] of cases) {
+      expect(matchVoteviewSenator({ firstName, lastName, state }, index)?.bioguideId).toBe(
+        expectedId,
+      );
+    }
+
+    /** Tuberville and Collins scores from S119; Barkley blank scores omitted. */
+    const [tuberville, collins] = enrichSenateMembers(
+      [
+        { chamber: 'senate', firstName: 'Tommy', lastName: 'Tuberville', state: 'AL', party: 'R' },
+        { chamber: 'senate', firstName: 'Susan', lastName: 'Collins', state: 'ME', party: 'R' },
+      ],
+      members119,
+    );
+    expect(tuberville).toMatchObject({
+      bioguideId: 'T000278',
+      nominateDim1: 0.936,
+      nominateDim2: -0.352,
+    });
+    expect(collins).toMatchObject({
+      bioguideId: 'C001035',
+      nominateDim1: 0.124,
+      nominateDim2: -0.508,
+    });
+
+    const [barkley] = enrichSenateMembers(
+      [{ chamber: 'senate', firstName: 'Dean', lastName: 'Barkley', state: 'MN', party: 'I' }],
+      members107,
+    );
+    expect(barkley?.bioguideId).toBe('B001237');
+    expect(barkley).not.toHaveProperty('nominateDim1');
+    expect(barkley).not.toHaveProperty('nominateDim2');
+  });
+
+  it('prefers leading token and parenthetical nickname over middle names, and refuses unresolved or blank-ID ties', () => {
+    const csv = [
+      HEADER,
+      '120,Senate,1,TX,200,"SMITH, John Adam",S000001,0.1,0.1',
+      '120,Senate,2,TX,100,"SMITH, Robert John",S000002,0.2,0.2',
+      '120,Senate,3,TX,200,"SMITH, Thomas (Jack)",S000003,0.3,0.3',
+      '120,Senate,4,TX,100,"SMITH, William Mitt",S000004,0.4,0.4',
+      '120,Senate,5,OH,100,"JONES, Thomas (Jack)",J000001,0.1,0.1',
+      '120,Senate,6,OH,200,"JONES, Jack",J000002,0.2,0.2',
+      '120,Senate,7,FL,200,"BROWN, Jane",B000001,0.1,0.1',
+      '120,Senate,8,FL,200,"BROWN, Jane",,0.2,0.2',
+      '120,Senate,9,FL,200,"BROWN, Alice",B000002,0.3,0.3',
+      '120,Senate,10,GA,200,"CLARK, Pat",,0.5,0.5',
+      '120,Senate,11,VA,100,"LEE, Joe",L000001,-0.1,0.1',
+      '120,Senate,12,VA,328,"LEE, Joe",L000001,-0.2,-0.2',
+      '120,Senate,13,VA,200,"LEE, Jane",L000002,0.5,0.5',
+    ].join('\n');
+    const index = parseVoteviewMembers(csv);
+
+    expect(
+      matchVoteviewSenator({ firstName: 'John', lastName: 'Smith', state: 'TX' }, index)
+        ?.bioguideId,
+    ).toBe('S000001');
+    expect(
+      matchVoteviewSenator({ firstName: 'Jack', lastName: 'Smith', state: 'TX' }, index)
+        ?.bioguideId,
+    ).toBe('S000003');
+    expect(
+      matchVoteviewSenator({ firstName: 'Mitt', lastName: 'Smith', state: 'TX' }, index)
+        ?.bioguideId,
+    ).toBe('S000004');
+    expect(
+      matchVoteviewSenator({ firstName: 'Jack', lastName: 'Jones', state: 'OH' }, index),
+    ).toBeUndefined();
+    expect(
+      matchVoteviewSenator({ firstName: 'Jane', lastName: 'Brown', state: 'FL' }, index),
+    ).toBeUndefined();
+    expect(
+      matchVoteviewSenator({ firstName: 'Alice', lastName: 'Brown', state: 'FL' }, index)
+        ?.bioguideId,
+    ).toBe('B000002');
+    expect(
+      matchVoteviewSenator({ firstName: 'Pat', lastName: 'Clark', state: 'GA' }, index),
+    ).toBeUndefined();
+    expect(matchVoteviewSenator({ lastName: 'Smith', state: 'TX' }, index)).toBeUndefined();
+    expect(
+      matchVoteviewSenator({ firstName: 'Unknown', lastName: 'Smith', state: 'TX' }, index),
+    ).toBeUndefined();
+
+    /** Party switcher sharing a surname with a distinct senator narrows to the switcher's tenure rows. */
+    const [leeI] = enrichSenateMembers(
+      [{ chamber: 'senate', firstName: 'Joe', lastName: 'Lee', state: 'VA', party: 'I' }],
+      index,
+    );
+    expect(leeI).toMatchObject({ bioguideId: 'L000001', nominateDim1: -0.2, nominateDim2: -0.2 });
+  });
+
+  it('picks party-switcher tenure scores on LIS and omits scores on unresolved party ties while keeping bioguideId', () => {
+    const members107 = parseVoteviewMembers(CAPTURED_107);
+    const members111 = parseVoteviewMembers(CAPTURED_111);
+    const members118 = parseVoteviewMembers(capturedFile('S118_members.csv'));
+
+    const [jeffordsR, jeffordsI] = enrichSenateMembers(
+      [
+        { chamber: 'senate', firstName: 'James', lastName: 'Jeffords', state: 'VT', party: 'R' },
+        { chamber: 'senate', firstName: 'James', lastName: 'Jeffords', state: 'VT', party: 'I' },
+      ],
+      members107,
+    );
+    expect(jeffordsR).toMatchObject({
+      bioguideId: 'J000072',
+      nominateDim1: 0.014,
+      nominateDim2: -0.687,
+    });
+    expect(jeffordsI).toMatchObject({
+      bioguideId: 'J000072',
+      nominateDim1: -0.277,
+      nominateDim2: -0.603,
+    });
+
+    const [specterR, specterD] = enrichSenateMembers(
+      [
+        { chamber: 'senate', firstName: 'Arlen', lastName: 'Specter', state: 'PA', party: 'R' },
+        { chamber: 'senate', firstName: 'Arlen', lastName: 'Specter', state: 'PA', party: 'D' },
+      ],
+      members111,
+    );
+    expect(specterR).toMatchObject({
+      bioguideId: 'S000709',
+      nominateDim1: 0.068,
+      nominateDim2: -0.627,
+    });
+    expect(specterD).toMatchObject({
+      bioguideId: 'S000709',
+      nominateDim1: -0.321,
+      nominateDim2: 0.036,
+    });
+
+    const [manchinD, manchinI, manchinR, manchinNone] = enrichSenateMembers(
+      [
+        { chamber: 'senate', firstName: 'Joseph', lastName: 'Manchin', state: 'WV', party: 'D' },
+        { chamber: 'senate', firstName: 'Joseph', lastName: 'Manchin', state: 'WV', party: 'I' },
+        { chamber: 'senate', firstName: 'Joseph', lastName: 'Manchin', state: 'WV', party: 'R' },
+        { chamber: 'senate', firstName: 'Joseph', lastName: 'Manchin', state: 'WV' },
+      ],
+      members118,
+    );
+    expect(manchinD).toMatchObject({
+      bioguideId: 'M001183',
+      nominateDim1: -0.057,
+      nominateDim2: 0.4,
+    });
+    expect(manchinI).toMatchObject({
+      bioguideId: 'M001183',
+      nominateDim1: -0.06,
+      nominateDim2: -0.805,
+    });
+    for (const unresolved of [manchinR, manchinNone]) {
+      expect(unresolved?.bioguideId).toBe('M001183');
+      expect(unresolved).not.toHaveProperty('nominateDim1');
+      expect(unresolved).not.toHaveProperty('nominateDim2');
+    }
+
+    /** Two rows with the same bioguideId and same mapped party omit both scores. */
+    const samePartyDup = parseVoteviewMembers(
+      [
+        HEADER,
+        '120,Senate,1,WV,100,"MANCHIN, Joe, III",M001183,-0.057,0.4',
+        '120,Senate,2,WV,100,"MANCHIN, Joe, III",M001183,-0.06,-0.805',
+      ].join('\n'),
+    );
+    const [tied] = enrichSenateMembers(
+      [{ chamber: 'senate', firstName: 'Joseph', lastName: 'Manchin', state: 'WV', party: 'D' }],
+      samePartyDup,
+    );
+    expect(tied?.bioguideId).toBe('M001183');
+    expect(tied).not.toHaveProperty('nominateDim1');
+    expect(tied).not.toHaveProperty('nominateDim2');
+  });
+
+  it('uses each Voteview vote row icpsr directly for party switchers', () => {
+    const data = parseVoteviewCongress(118, {
+      members: capturedFile('S118_members.csv'),
+      rollcalls: [
+        'congress,chamber,rollnumber,date,session,clerk_rollnumber,majority_requirement,yea_count,nay_count,bill_number,vote_result,vote_desc,vote_question',
+        '118,Senate,1,2024-01-08,2,1,1/2,1,0,,Agreed to,Before switch,On Cloture',
+        '118,Senate,2,2024-12-20,2,336,1/2,1,0,,Agreed to,After switch,On Passage',
+      ].join('\n'),
+      votes: [
+        'congress,chamber,rollnumber,icpsr,cast_code',
+        '118,Senate,1,40915,1',
+        '118,Senate,2,90915,6',
+      ].join('\n'),
+    });
+    expect(voteviewRollCallVote(data, 2, 1)?.members[0]).toMatchObject({
+      bioguideId: 'M001183',
+      party: 'D',
+      nominateDim1: -0.057,
+      nominateDim2: 0.4,
+    });
+    expect(voteviewRollCallVote(data, 2, 336)?.members[0]).toMatchObject({
+      bioguideId: 'M001183',
+      party: 'I',
+      nominateDim1: -0.06,
+      nominateDim2: -0.805,
+    });
+  });
+
+  it('protects cached VoteviewMembers from mutation and rejects unindexed instances', () => {
+    const index = parseVoteviewMembers(CAPTURED_107);
+    expect(Object.isFrozen(index)).toBe(true);
+    expect(Object.isFrozen(index.senators)).toBe(true);
+    expect(() => {
+      (index.senators[0] as { bioguideId?: string }).bioguideId = 'X000000';
+    }).toThrow(TypeError);
+
+    const match = matchVoteviewSenator(
+      { firstName: 'Susan', lastName: 'Collins', state: 'ME' },
+      index,
+    )!;
+    (match.candidates[0] as { nominateDim1?: number }).nominateDim1 = 999;
+    (match.candidates as unknown[]).push({ bioguideId: 'Z999999' });
+
+    const again = matchVoteviewSenator(
+      { firstName: 'Susan', lastName: 'Collins', state: 'ME' },
+      index,
+    )!;
+    expect(again.candidates).toHaveLength(1);
+    expect(again.candidates[0]?.nominateDim1).toBe(0.124);
+
+    const inputRow: SenateMemberVote = {
+      chamber: 'senate',
+      firstName: 'Susan',
+      lastName: 'Collins',
+      state: 'ME',
+      party: 'R',
+    };
+    const [enriched] = enrichSenateMembers([inputRow], index);
+    expect(inputRow).not.toHaveProperty('bioguideId');
+    expect(enriched?.bioguideId).toBe('C001035');
+
+    expect(() =>
+      matchVoteviewSenator(inputRow, { senators: [], retainedBytes: 0 } as VoteviewMembers),
+    ).toThrow('parseVoteviewMembers');
+  });
+
+  it('scales linearly across input sizes for score parsing and name folding', () => {
+    const SIZES = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000] as const;
+    const BASE = SIZES[0];
+    const MAX_PER_SIZE_US = 500_000;
+    const MARK = String.fromCodePoint(0x0301);
+
+    function cpuUs(fn: () => void): number {
+      const start = process.threadCpuUsage();
+      fn();
+      const delta = process.threadCpuUsage(start);
+      return delta.user + delta.system;
+    }
+
+    function minPairRatio(
+      baseFn: () => void,
+      targetFn: () => void,
+    ): { maxUs: number; ratio: number } {
+      let bestBase = Number.POSITIVE_INFINITY;
+      let bestTarget = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < 4; i++) {
+        bestBase = Math.min(bestBase, cpuUs(baseFn));
+        bestTarget = Math.min(bestTarget, cpuUs(targetFn));
+      }
+      const denom = Math.max(bestBase, 100);
+      return { maxUs: bestTarget, ratio: bestTarget / denom };
+    }
+
+    const shapes: ReadonlyArray<readonly [string, (n: number) => () => void]> = [
+      [
+        'score integer non-match',
+        (n) => {
+          const csv = `${HEADER}\n120,Senate,1,AL,200,"DOE, A",D000001,${'1'.repeat(n)}!,`;
+          return () => parseVoteviewMembers(csv);
+        },
+      ],
+      [
+        'score fractional non-match',
+        (n) => {
+          const csv = `${HEADER}\n120,Senate,1,AL,200,"DOE, A",D000001,0.${'1'.repeat(n)}!,`;
+          return () => parseVoteviewMembers(csv);
+        },
+      ],
+      [
+        'name combining marks',
+        (n) => {
+          const csv = `${HEADER}\n120,Senate,1,AL,200,"A${MARK.repeat(n)}, B",D000001,,`;
+          return () => parseVoteviewMembers(csv);
+        },
+      ],
+      [
+        'given-name unclosed delimiters',
+        (n) => {
+          const index = parseVoteviewMembers(
+            `${HEADER}\n120,Senate,1,AL,200,"SMITH, (${'a'.repeat(n)}",S000001,,\n120,Senate,2,AL,200,"SMITH, ${'('.repeat(n)}",S000002,,`,
+          );
+          return () =>
+            matchVoteviewSenator({ firstName: 'z', lastName: 'Smith', state: 'AL' }, index);
+        },
+      ],
+      [
+        'given-name repeated prefix',
+        (n) => {
+          const index = parseVoteviewMembers(
+            `${HEADER}\n120,Senate,1,AL,200,"SMITH, ${'(a'.repeat(n)}",S000001,,\n120,Senate,2,AL,200,"SMITH, Jane",S000002,,`,
+          );
+          return () =>
+            matchVoteviewSenator({ firstName: 'z', lastName: 'Smith', state: 'AL' }, index);
+        },
+      ],
+      [
+        'long line ending in newline',
+        (n) => {
+          const index = parseVoteviewMembers(
+            `${HEADER}\n120,Senate,1,AL,200,"SMITH, ${'a'.repeat(n)}\n",S000001,,\n120,Senate,2,AL,200,"SMITH, Jane",S000002,,`,
+          );
+          return () =>
+            matchVoteviewSenator({ firstName: 'z', lastName: 'Smith', state: 'AL' }, index);
+        },
+      ],
+      [
+        'repeated whitespace line breaks',
+        (n) => {
+          const index = parseVoteviewMembers(
+            `${HEADER}\n120,Senate,1,AL,200,"SMITH, ${'  \r\n'.repeat(n)}",S000001,,\n120,Senate,2,AL,200,"SMITH, Jane",S000002,,`,
+          );
+          return () =>
+            matchVoteviewSenator({ firstName: 'z', lastName: 'Smith', state: 'AL' }, index);
+        },
+      ],
+    ];
+
+    for (const [label, build] of shapes) {
+      const baseFn = build(BASE);
+      baseFn();
+      let fullSpanRatio = 0;
+      for (const size of SIZES.slice(1)) {
+        const targetFn = build(size);
+        const { maxUs, ratio } = minPairRatio(baseFn, targetFn);
+        expect(maxUs, `${label} @ ${size} cpuUs`).toBeLessThan(MAX_PER_SIZE_US);
+        if (size === SIZES.at(-1)) fullSpanRatio = ratio;
+      }
+      expect(fullSpanRatio, `${label} 64x ratio`).toBeLessThan(256);
+    }
+  }, 0);
 });

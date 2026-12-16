@@ -18,7 +18,7 @@
  */
 
 import { readCsv } from './csv.js';
-import { defined } from './parse.js';
+import { defined, parseBillIdentifier } from './parse.js';
 import type {
   ParsedRollCallVote,
   SenateMemberVote,
@@ -46,12 +46,43 @@ type VoteviewRollCall = {
   majorityRequirement?: string;
 };
 
-type VoteviewSenator = {
+/** One senator row as Voteview publishes it in `S{congress}_members.csv`. */
+export type VoteviewSenator = {
   name?: string;
   bioguideId?: string;
   party?: string;
   state?: string;
+  nominateDim1?: number;
+  nominateDim2?: number;
 };
+
+/** Parsed `S{congress}_members.csv` Senate rows, frozen to protect cached instances. */
+export type VoteviewMembers = {
+  /** Ordered by name, then ICPSR. */
+  readonly senators: readonly Readonly<VoteviewSenator>[];
+  /**
+   * Upper bound on the heap this record keeps alive: the members CSV text at two
+   * bytes a character plus a fixed allowance per senator.
+   */
+  readonly retainedBytes: number;
+};
+
+/** A unique `bioguideId` match from Voteview's members file plus its cloned candidate row(s). */
+export type VoteviewSenatorMatch = {
+  readonly bioguideId: string;
+  /** One row normally; multiple rows when the senator switched parties during the congress. */
+  readonly candidates: readonly VoteviewSenator[];
+};
+
+type ParsedMembersIndex = {
+  readonly byStateSurname: ReadonlyMap<
+    string,
+    ReadonlyMap<string, readonly Readonly<VoteviewSenator>[]>
+  >;
+  readonly icpsrIndex: ReadonlyMap<number, number>;
+};
+
+const membersIndexes = new WeakMap<VoteviewMembers, ParsedMembersIndex>();
 
 /** One congress of Voteview Senate data, parsed. */
 export type VoteviewCongress = {
@@ -108,11 +139,35 @@ const CAST_LABELS = [
 
 /** Integers as Voteview writes them: `12`, or `12.0` in its older files. */
 const WHOLE_NUMBER_RE = /^\d+(?:\.0*)?$/;
+/** Decimal score with disjoint alternatives so non-matching digit runs stay linear. */
+const NOMINATE_SCORE_RE = /^-?(?:\d+(?:\.\d*)?|\.\d+)$/;
+const COMBINING_MARKS_RE = /\p{M}+/gu;
+const WHITESPACE_RUN_RE = /\s+/g;
+const GIVEN_NAME_SEP_RE = /[\s,().]+/;
 
 function wholeNumber(value: string | undefined): number | undefined {
   if (value === undefined || !WHOLE_NUMBER_RE.test(value)) return;
   const parsed = Number.parseInt(value, 10);
   return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function nominateScore(value: string | undefined): number | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed || !NOMINATE_SCORE_RE.test(trimmed)) return;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return;
+  return parsed === 0 ? 0 : parsed;
+}
+
+/** Fold a name via NFKD, stripping combining marks before and after so long runs stay linear. */
+function foldName(value: string): string {
+  return value
+    .replace(COMBINING_MARKS_RE, '')
+    .normalize('NFKD')
+    .replace(COMBINING_MARKS_RE, '')
+    .toLowerCase()
+    .trim()
+    .replace(WHITESPACE_RUN_RE, ' ');
 }
 
 function opt(value: string | undefined): string | undefined {
@@ -159,43 +214,245 @@ function required(fields: string[], index: number, file: string, name: string): 
 }
 
 /**
+ * Parse one congress's `S{congress}_members.csv` file into sorted, frozen Senate
+ * rows indexed by ICPSR and by `(state, folded surname)` for LIS enrichment.
+ *
+ * Rows with blank `bioguide_id` remain in the surname bucket so they still flag ties.
+ *
+ * @throws {Error} When the file is empty, lacks a required column, or carries a
+ * Senate row whose `icpsr` is not a whole number.
+ */
+export function parseVoteviewMembers(text: string): VoteviewMembers {
+  const memberRows: Array<{ icpsr: number; senator: Readonly<VoteviewSenator> }> = [];
+  eachRow(
+    text,
+    'members',
+    [
+      'chamber',
+      'icpsr',
+      'bioname',
+      'bioguide_id',
+      'party_code',
+      'state_abbrev',
+      'nominate_dim1',
+      'nominate_dim2',
+    ],
+    (fields, c) => {
+      if (fields[c.chamber] !== 'Senate') return;
+      const partyCode = wholeNumber(fields[c.party_code]);
+      const senator: VoteviewSenator = defined({
+        name: opt(fields[c.bioname]),
+        bioguideId: opt(fields[c.bioguide_id]),
+        party: partyCode === undefined ? undefined : PARTY_CODES.get(partyCode),
+        state: opt(fields[c.state_abbrev]),
+        nominateDim1: nominateScore(fields[c.nominate_dim1]),
+        nominateDim2: nominateScore(fields[c.nominate_dim2]),
+      });
+      memberRows.push({
+        icpsr: required(fields, c.icpsr, 'members', 'icpsr'),
+        senator: Object.freeze(senator),
+      });
+    },
+  );
+  /** Code-point order, the same on every runtime; surnames lead in upper case. */
+  memberRows.sort((a, b) => {
+    const left = a.senator.name ?? '';
+    const right = b.senator.name ?? '';
+    return left < right ? -1 : left > right ? 1 : a.icpsr - b.icpsr;
+  });
+
+  const icpsrIndex = new Map<number, number>();
+  const byStateSurname = new Map<string, Map<string, Readonly<VoteviewSenator>[]>>();
+  const senators: Readonly<VoteviewSenator>[] = [];
+  for (let i = 0; i < memberRows.length; i++) {
+    const row = memberRows[i] as { icpsr: number; senator: Readonly<VoteviewSenator> };
+    icpsrIndex.set(row.icpsr, i);
+    senators.push(row.senator);
+
+    const state = row.senator.state?.toUpperCase();
+    const rawName = row.senator.name;
+    if (!state || !rawName) continue;
+    const comma = rawName.indexOf(',');
+    const surname = foldName(comma === -1 ? rawName : rawName.slice(0, comma));
+    if (!surname) continue;
+    let bySurname = byStateSurname.get(state);
+    if (!bySurname) {
+      bySurname = new Map();
+      byStateSurname.set(state, bySurname);
+    }
+    const bucket = bySurname.get(surname);
+    if (bucket) bucket.push(row.senator);
+    else bySurname.set(surname, [row.senator]);
+  }
+  for (const bySurname of byStateSurname.values()) {
+    for (const bucket of bySurname.values()) Object.freeze(bucket);
+  }
+
+  const parsed: VoteviewMembers = Object.freeze({
+    senators: Object.freeze(senators),
+    retainedBytes: 2 * text.length + senators.length * SENATOR_BYTES,
+  });
+  membersIndexes.set(parsed, { byStateSurname, icpsrIndex });
+  return parsed;
+}
+
+function indexOf(members: VoteviewMembers): ParsedMembersIndex {
+  const index = membersIndexes.get(members);
+  if (!index) throw new Error('VoteviewMembers must be created by parseVoteviewMembers.');
+  return index;
+}
+
+/**
+ * Extract folded given-name tokens after the first comma in a single forward pass:
+ * `primary` holds the leading token and any parenthetical nickname tokens; `all`
+ * holds every token split on `[\s,().]+`.
+ */
+function givenNameTokens(name: string | undefined): { all: string[]; primary: string[] } {
+  if (!name) return { all: [], primary: [] };
+  const comma = name.indexOf(',');
+  if (comma === -1) return { all: [], primary: [] };
+  const folded = foldName(name.slice(comma + 1));
+  if (!folded) return { all: [], primary: [] };
+  const all = folded.split(GIVEN_NAME_SEP_RE).filter((token) => token.length > 0);
+  const primary: string[] = [];
+  if (all[0] !== undefined) primary.push(all[0]);
+  let pos = 0;
+  while (pos < folded.length) {
+    const open = folded.indexOf('(', pos);
+    if (open === -1) break;
+    const close = folded.indexOf(')', open + 1);
+    if (close === -1) break;
+    for (const part of folded.slice(open + 1, close).split(GIVEN_NAME_SEP_RE)) {
+      if (part) primary.push(part);
+    }
+    pos = close + 1;
+  }
+  return { all, primary };
+}
+
+function uniqueBioguideId(candidates: readonly Readonly<VoteviewSenator>[]): string | undefined {
+  if (candidates.length === 0) return;
+  let id: string | undefined;
+  for (const candidate of candidates) {
+    if (!candidate.bioguideId) return;
+    if (id === undefined) id = candidate.bioguideId;
+    else if (id !== candidate.bioguideId) return;
+  }
+  return id;
+}
+
+/**
+ * Match an LIS senator row against a parsed Voteview members file.
+ *
+ * Keys by `(state, folded surname)`, deduplicates `bioguideId` before applying
+ * the `firstName` tie-breaker (preferring leading given-name token or
+ * parenthetical nickname before other tokens), and returns cloned candidate rows
+ * only when every narrowed candidate shares one non-empty `bioguideId`.
+ */
+export function matchVoteviewSenator(
+  member: Pick<SenateMemberVote, 'firstName' | 'lastName' | 'state'>,
+  members: VoteviewMembers,
+): VoteviewSenatorMatch | undefined {
+  const state = member.state?.trim().toUpperCase();
+  const surname = member.lastName ? foldName(member.lastName) : '';
+  if (!state || !surname) return;
+  const bucket = indexOf(members).byStateSurname.get(state)?.get(surname);
+  if (!bucket || bucket.length === 0) return;
+
+  const bucketId = uniqueBioguideId(bucket);
+  if (bucketId !== undefined) {
+    return { bioguideId: bucketId, candidates: bucket.map((row) => ({ ...row })) };
+  }
+  if (bucket.length === 1 || !member.firstName) return;
+
+  const foldedFirst = foldName(member.firstName);
+  if (!foldedFirst) return;
+  const primaryMatches: Readonly<VoteviewSenator>[] = [];
+  const allMatches: Readonly<VoteviewSenator>[] = [];
+  for (const candidate of bucket) {
+    const tokens = givenNameTokens(candidate.name);
+    if (tokens.primary.includes(foldedFirst)) primaryMatches.push(candidate);
+    if (tokens.all.includes(foldedFirst)) allMatches.push(candidate);
+  }
+  const narrowed = primaryMatches.length > 0 ? primaryMatches : allMatches;
+  const narrowedId = uniqueBioguideId(narrowed);
+  if (narrowedId === undefined) return;
+  return { bioguideId: narrowedId, candidates: narrowed.map((row) => ({ ...row })) };
+}
+
+function selectScoreRow(
+  party: string | undefined,
+  candidates: readonly VoteviewSenator[],
+): VoteviewSenator | undefined {
+  if (candidates.length === 1) return candidates[0];
+  if (!party) return;
+  const normalized = party.trim().toUpperCase();
+  const byParty = candidates.filter((candidate) => candidate.party === normalized);
+  return byParty.length === 1 ? byParty[0] : undefined;
+}
+
+/**
+ * Return cloned Senate member rows enriched with `bioguideId` and optional
+ * DW-NOMINATE scores from `members`. When multiple rows share the resolved
+ * `bioguideId` (a party switcher), scores come from the unique row whose mapped
+ * party matches the LIS row's `party`; otherwise `bioguideId` is kept and both
+ * scores are omitted.
+ */
+export function enrichSenateMembers(
+  roster: readonly SenateMemberVote[],
+  members: VoteviewMembers,
+): SenateMemberVote[] {
+  return roster.map((member) => {
+    const match = matchVoteviewSenator(member, members);
+    if (!match) return { ...member };
+    const scoreRow = selectScoreRow(member.party, match.candidates);
+    return {
+      ...member,
+      bioguideId: match.bioguideId,
+      ...(scoreRow
+        ? defined({
+            nominateDim1: scoreRow.nominateDim1,
+            nominateDim2: scoreRow.nominateDim2,
+          })
+        : {}),
+    };
+  });
+}
+
+/**
  * Parse one congress's three files.
  *
  * @throws {Error} When a file is empty, lacks a column this reads, or carries a
  * Senate row whose numbers don't parse — the files are not the ones expected.
  */
 export function parseVoteviewCongress(congress: number, files: VoteviewFiles): VoteviewCongress {
-  const memberRows: Array<VoteviewSenator & { icpsr: number }> = [];
-  eachRow(
-    files.members,
-    'members',
-    ['chamber', 'icpsr', 'bioname', 'bioguide_id', 'party_code', 'state_abbrev'],
-    (fields, c) => {
-      if (fields[c.chamber] !== 'Senate') return;
-      const partyCode = wholeNumber(fields[c.party_code]);
-      memberRows.push({
-        icpsr: required(fields, c.icpsr, 'members', 'icpsr'),
-        ...defined({
-          name: opt(fields[c.bioname]),
-          bioguideId: opt(fields[c.bioguide_id]),
-          party: partyCode === undefined ? undefined : PARTY_CODES.get(partyCode),
-          state: opt(fields[c.state_abbrev]),
-        }),
-      });
-    },
+  return parseVoteviewCongressWithMembers(
+    congress,
+    files.rollcalls,
+    files.votes,
+    parseVoteviewMembers(files.members),
   );
-  /** Code-point order, the same on every runtime; surnames lead in upper case. */
-  memberRows.sort((a, b) => {
-    const left = a.name ?? '';
-    const right = b.name ?? '';
-    return left < right ? -1 : left > right ? 1 : a.icpsr - b.icpsr;
-  });
-  const senatorIndex = new Map(memberRows.map((row, index) => [row.icpsr, index]));
-  const senators = memberRows.map(({ icpsr: _icpsr, ...senator }): VoteviewSenator => senator);
+}
+
+/**
+ * Parse a congress's rollcalls and votes CSVs against an already-parsed
+ * `VoteviewMembers` record, reusing its retained-bytes accounting and ICPSR index.
+ *
+ * @throws {Error} When either file is empty, lacks a required column, or carries
+ * a Senate row whose numbers don't parse.
+ */
+export function parseVoteviewCongressWithMembers(
+  congress: number,
+  rollcallsText: string,
+  votesText: string,
+  parsedMembers: VoteviewMembers,
+): VoteviewCongress {
+  const { icpsrIndex: senatorIndex } = indexOf(parsedMembers);
+  const senators = parsedMembers.senators;
 
   const rollRows: Array<VoteviewRollCall & { rollnumber: number }> = [];
   eachRow(
-    files.rollcalls,
+    rollcallsText,
     'rollcalls',
     [
       'chamber',
@@ -236,7 +493,7 @@ export function parseVoteviewCongress(congress: number, files: VoteviewFiles): V
   const width = senators.length;
   const casts = new Uint8Array(rollRows.length * width);
   const rosterSizes = new Uint16Array(rollRows.length);
-  eachRow(files.votes, 'votes', ['rollnumber', 'icpsr', 'cast_code'], (fields, c) => {
+  eachRow(votesText, 'votes', ['rollnumber', 'icpsr', 'cast_code'], (fields, c) => {
     const rollnumber = wholeNumber(fields[c.rollnumber]);
     const icpsr = wholeNumber(fields[c.icpsr]);
     const roll = rollnumber === undefined ? undefined : rollIndex.get(rollnumber);
@@ -270,10 +527,10 @@ export function parseVoteviewCongress(congress: number, files: VoteviewFiles): V
     senators,
     casts: kept,
     retainedBytes:
-      2 * (files.rollcalls.length + files.members.length) +
+      2 * rollcallsText.length +
       kept.byteLength +
       rollCalls.length * ROLL_CALL_BYTES +
-      senators.length * SENATOR_BYTES,
+      parsedMembers.retainedBytes,
   };
 }
 
@@ -299,6 +556,8 @@ export function voteviewSessionVotes(data: VoteviewCongress, session: number): S
           result: rollCall.result,
           title: rollCall.description,
         }),
+        /** Bills only: Voteview omits amendment numbers, strips hyphens from partitioned PN citations, and collapses en bloc votes. */
+        ...parseBillIdentifier(rollCall.billNumber),
       }),
     );
 }
@@ -332,6 +591,8 @@ export function voteviewRollCallVote(
         state: senator.state,
         voteCast: label,
         bioguideId: senator.bioguideId,
+        nominateDim1: senator.nominateDim1,
+        nominateDim2: senator.nominateDim2,
       }),
     });
   }
@@ -350,6 +611,7 @@ export function voteviewRollCallVote(
       majorityRequirement: rollCall.majorityRequirement,
       issue: rollCall.billNumber,
     }),
+    ...parseBillIdentifier(rollCall.billNumber),
   };
   return { vote, members };
 }

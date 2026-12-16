@@ -423,3 +423,157 @@ describe('formatVotes — chamber dispatch', () => {
     expect(text).not.toContain('Senate Vote');
   });
 });
+
+describe('formatVotes — parsed Senate identifiers on content[] (issue #133)', () => {
+  it('renders billType, billNumber, amendmentType, and amendmentNumber on list, detail, and members', () => {
+    const identifiers = {
+      billType: 'hr',
+      billNumber: 1,
+      amendmentType: 'samdt',
+      amendmentNumber: 2814,
+    };
+    const listText = render({
+      chamber: 'senate',
+      data: [
+        {
+          chamber: 'senate',
+          voteNumber: 363,
+          issue: 'H.R. 1',
+          measure: 'S.Amdt. 2814',
+          yeas: 99,
+          nays: 1,
+          ...identifiers,
+        },
+      ],
+      pagination: { count: 1, nextOffset: null },
+    });
+    const detailText = render({
+      chamber: 'senate',
+      vote: {
+        chamber: 'senate',
+        congress: 119,
+        session: 1,
+        voteNumber: 363,
+        count: { yeas: 99, nays: 1, present: 0, absent: 0 },
+        ...identifiers,
+      },
+    });
+    const membersText = render({
+      chamber: 'senate',
+      data: [{ chamber: 'senate', memberFull: 'Baldwin (D-WI)', voteCast: 'Yea' }],
+      vote: { chamber: 'senate', congress: 119, session: 1, voteNumber: 363, ...identifiers },
+      pagination: { count: 1, nextOffset: null },
+    });
+    for (const output of [listText, detailText, membersText]) {
+      expect(output).toContain('**billType:** hr');
+      expect(output).toContain('**billNumber:** 1');
+      expect(output).toContain('**amendmentType:** samdt');
+      expect(output).toContain('**amendmentNumber:** 2814');
+      expect(output).not.toContain('nominationNumber');
+    }
+  });
+
+  it('renders nominationNumber on list, detail, and members', () => {
+    const listText = render({
+      chamber: 'senate',
+      data: [
+        {
+          chamber: 'senate',
+          voteNumber: 379,
+          issue: 'PN12-24',
+          yeas: 49,
+          nays: 46,
+          nominationNumber: 'PN12-24',
+        },
+      ],
+      pagination: { count: 1, nextOffset: null },
+    });
+    const detailText = render({
+      chamber: 'senate',
+      vote: {
+        chamber: 'senate',
+        congress: 119,
+        session: 1,
+        voteNumber: 379,
+        count: { yeas: 49, nays: 46, present: 0, absent: 5 },
+        nominationNumber: 'PN12-24',
+      },
+    });
+    const membersText = render({
+      chamber: 'senate',
+      data: [{ chamber: 'senate', memberFull: 'Baldwin (D-WI)', voteCast: 'Nay' }],
+      vote: {
+        chamber: 'senate',
+        congress: 119,
+        session: 1,
+        voteNumber: 379,
+        nominationNumber: 'PN12-24',
+      },
+      pagination: { count: 1, nextOffset: null },
+    });
+    for (const output of [listText, detailText, membersText]) {
+      expect(output).toContain('**nominationNumber:** PN12-24');
+      expect(output).not.toContain('billType');
+    }
+  });
+});
+
+describe('formatVotes — Senate bioguideId and NOMINATE scores on content[] (issues #134, #145)', () => {
+  const vote = { chamber: 'senate', congress: 119, session: 1, voteNumber: 363 };
+
+  it('renders bioguideId and NOMINATE scores (including 0 and negatives) on LIS and Voteview rows', () => {
+    const text = render({
+      chamber: 'senate',
+      data: [
+        {
+          chamber: 'senate',
+          memberFull: 'Tuberville (R-AL)',
+          firstName: 'Tommy',
+          lastName: 'Tuberville',
+          party: 'R',
+          state: 'AL',
+          voteCast: 'Yea',
+          lisMemberId: 'S412',
+          bioguideId: 'T000278',
+          nominateDim1: 0.936,
+          nominateDim2: -0.352,
+        },
+        {
+          chamber: 'senate',
+          name: 'ZERO, Pat',
+          party: 'I',
+          state: 'ME',
+          voteCast: 'Present',
+          bioguideId: 'Z000001',
+          nominateDim1: 0,
+          nominateDim2: -0.1,
+        },
+        {
+          chamber: 'senate',
+          memberFull: 'Barkley (I-MN)',
+          firstName: 'Dean',
+          lastName: 'Barkley',
+          party: 'I',
+          state: 'MN',
+          voteCast: 'Yea',
+          lisMemberId: 'S280',
+          bioguideId: 'B001237',
+        },
+      ],
+      vote,
+      pagination: { count: 3, nextOffset: null },
+      memberFilter: { bioguideId: 'T000278', rosterCount: 100 },
+    });
+
+    expect(text).toContain('**Filter:** bioguideId=T000278 — matches 3 of 100 member positions');
+    expect(text).toContain(
+      '- Tuberville (R-AL) → Yea — firstName: Tommy, lisMemberId: S412, bioguideId: T000278, nominateDim1: 0.936, nominateDim2: -0.352',
+    );
+    expect(text).toContain(
+      '- ZERO, Pat (I-ME) → Present — bioguideId: Z000001, nominateDim1: 0, nominateDim2: -0.1',
+    );
+    expect(text).toMatch(
+      /^- Barkley \(I-MN\) → Yea — firstName: Dean, lisMemberId: S280, bioguideId: B001237$/m,
+    );
+  });
+});
