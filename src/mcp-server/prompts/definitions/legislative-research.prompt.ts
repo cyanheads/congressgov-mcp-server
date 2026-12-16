@@ -39,13 +39,13 @@ const NO_MIRROR_PLAN = `This deployment cannot search by topic. The Congress.gov
 
 Ask for one of these seeds before going further, and say why it is needed:
 - a bill — congress + bill type + number (e.g. 119, hr, 4765)
-- a member — bioguideId (e.g. P000197)
+- a member — name or bioguideId (e.g. "Murkowski", P000197)
 - a committee — name or system code (e.g. "armed services", hsas00)
 - a CRS report — report id (e.g. R46991)
 
 From a seed, these steps are executable:
 1. **Bill** — congressgov_bill_lookup with operation='get', then 'summaries', 'subjects', 'actions', 'cosponsors', 'committees', and 'related'. Sponsors and related bills are how the search widens without a keyword index.
-2. **Member** — congressgov_member_lookup with operation='get', 'sponsored', or 'cosponsored'. There is no member name search; a bioguideId comes from a bill's sponsors or from operation='list' filtered by state and district.
+2. **Member** — congressgov_member_lookup with operation='list' and a filter matching a member *name* (optionally narrowed by congress, stateCode, district, or currentMember) to resolve a bioguideId, or pass a known bioguideId directly to 'get', 'sponsored', or 'cosponsored'.
 3. **Committee** — congressgov_committee_lookup with operation='list' and a filter matching a committee *name* to resolve a system code, then 'bills' and 'reports' on that code.
 4. **CRS report** — congressgov_crs_reports with operation='get' and a known report id.`;
 

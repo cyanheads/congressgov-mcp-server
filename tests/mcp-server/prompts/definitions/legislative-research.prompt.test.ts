@@ -187,4 +187,11 @@ describe('legislativeResearchPrompt — mirror disabled', () => {
       expect(text).toMatch(/congressgov_crs_reports[^.]*(get|report id)/i);
     }
   });
+
+  it('offers member name lookup via filter instead of claiming no name search exists', async () => {
+    const text = await renderWithMirror(false, { topic: 'AI regulation' });
+    expect(text).not.toMatch(/no member name search/i);
+    expect(text).toMatch(/congressgov_member_lookup[^.]*operation='list'[^.]*filter/i);
+    expect(text).toMatch(/a member — name or bioguideId/i);
+  });
 });

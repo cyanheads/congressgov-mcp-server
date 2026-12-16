@@ -4,27 +4,39 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
 
 import { formatMembers } from '@/mcp-server/tools/format-helpers.js';
 import {
+  addNotice,
   buildEffectiveQuery,
   clampPageLimit,
   congressErrorContracts,
   identityErrorContracts,
+  invalidFilterErrorContract,
   listEnrichment,
   listOrDetail,
+  missingIdentityErrorContract,
+  missingScopeErrorContract,
+  normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
   pageLimitInput,
 } from '@/mcp-server/tools/tool-helpers.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
+import { queryMemberRoster } from '@/services/congress-api/member-roster.js';
+import { tokenizeWords } from '@/utils/text-normalization.js';
 
 export const memberLookupTool = tool('congressgov_member_lookup', {
   title: 'Congress.gov Member Lookup',
-  description: `Discover congressional members and their legislative activity. No name search. For 'list', filter by stateCode (optionally with district), by congress, or by both together (e.g., 118th Congress + CA, or CA district 12 in the 118th). Add currentMember=true to restrict to currently serving members. Once you have a bioguideId, use 'get' for full profile or 'sponsored'/'cosponsored' for their legislative portfolio. A 'sponsored'/'cosponsored' row that is an amendment carries amendmentNumber, with its amendment type in the row's url (/amendment/{congress}/{type}/{number}); pass congress, amendmentType, and amendmentNumber to congressgov_amendment_lookup for its sponsor, actions, and text.`,
+  description: `Discover congressional members and their legislative activity. For 'list', filter by name with 'filter' (whole-word, case- and accent-insensitive, any word order; falls back to surname matches with a notice when no full name matches), by stateCode (optionally with district), by congress, or by currentMember (true for currently serving, false for former, omit for both). Combining district with congress returns members who represented that district in that Congress; combining district with currentMember=true returns the current holder; passing district without either returns everyone who ever held that district number, with a notice. Once you have a bioguideId, use 'get' for full profile or 'sponsored'/'cosponsored' for their legislative portfolio. A 'sponsored'/'cosponsored' row that is an amendment carries amendmentNumber, with its amendment type in the row's url (/amendment/{congress}/{type}/{number}); pass congress, amendmentType, and amendmentNumber to congressgov_amendment_lookup for its sponsor, actions, and text.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  errors: [...congressErrorContracts, ...identityErrorContracts],
+  errors: [
+    ...congressErrorContracts,
+    ...identityErrorContracts,
+    invalidFilterErrorContract,
+    missingIdentityErrorContract,
+    missingScopeErrorContract,
+  ],
   input: z.object({
     operation: z
       .enum(['list', 'get', 'sponsored', 'cosponsored'])
@@ -55,13 +67,19 @@ export const memberLookupTool = tool('congressgov_member_lookup', {
       .min(0)
       .optional()
       .describe(
-        "Congressional district number, for 'list' only. Requires stateCode. Use 0 for at-large.",
+        "Congressional district number, for 'list' only. Requires stateCode. Use 0 for at-large. Combine with congress for that Congress's representative(s) or with currentMember=true for the current holder; without either, results cover everyone who ever held that district number, with a notice.",
       ),
     currentMember: z
       .boolean()
       .optional()
       .describe(
-        "Filter to currently serving members, for 'list' only. Omit to include both current and former members.",
+        "Filter by current service status, for 'list' only: true for currently serving members, false for former members only. Omit to include both.",
+      ),
+    filter: z
+      .string()
+      .optional()
+      .describe(
+        "Filter member-list results by name (e.g., 'Murkowski', 'ben ray lujan', 'ocasio-cortez'), for 'list' only. Whole-word, case- and accent-insensitive in any order; apostrophes are ignored and dashes or punctuation split words. Falls back to surname matches with a notice when no full name matches. Blank values are treated as unset; non-blank values without a letter or digit are rejected on 'list'.",
       ),
     limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
@@ -75,6 +93,7 @@ export const memberLookupTool = tool('congressgov_member_lookup', {
 
   async handler(input, ctx) {
     const api = getCongressApi();
+    const filter = normalizeOptionalString(input.filter);
 
     if (input.operation === 'list') {
       if (input.bioguideId !== undefined) {
@@ -85,42 +104,92 @@ export const memberLookupTool = tool('congressgov_member_lookup', {
         );
       }
       if (input.district !== undefined && !input.stateCode) {
-        throw validationError(
+        throw ctx.fail(
+          'missing_scope',
           "The 'district' parameter requires 'stateCode'. Provide both to look up a specific House representative.",
           { field: 'stateCode', district: input.district },
         );
       }
-      const result = await api.listMembers(
-        {
-          congress: input.congress,
-          stateCode: input.stateCode,
-          district: input.district,
-          currentMember: input.currentMember,
-          limit: clampPageLimit(ctx, input.limit),
-          offset: input.offset,
-        },
-        ctx,
-      );
-      ctx.log.info('Members listed', { count: result.data.length });
+      if (filter !== undefined && tokenizeWords(filter).length === 0) {
+        throw ctx.fail(
+          'invalid_filter',
+          `Filter '${filter}' contains no letter or digit to match against.`,
+          { field: 'filter', value: filter },
+        );
+      }
+
+      const limit = clampPageLimit(ctx, input.limit);
+      const historicalDistrict =
+        input.district !== undefined &&
+        input.congress === undefined &&
+        input.currentMember !== true;
+      const needsRoster =
+        input.currentMember === false ||
+        filter !== undefined ||
+        (input.district !== undefined && !historicalDistrict);
+
+      const listParams = {
+        congress: input.congress,
+        stateCode: input.stateCode,
+        district: input.district,
+        currentMember: input.currentMember,
+        limit,
+        offset: input.offset,
+      };
+      let result: Awaited<ReturnType<typeof api.listMembers>>;
+      let surnameFallback = false;
+
+      if (needsRoster) {
+        const roster = await queryMemberRoster({ ...listParams, filter }, ctx);
+        result = { data: roster.data, pagination: roster.pagination };
+        surnameFallback = roster.surnameFallback;
+      } else {
+        result = await api.listMembers(listParams, ctx);
+      }
+
+      if (historicalDistrict) {
+        addNotice(
+          ctx,
+          input.currentMember === false
+            ? 'Without congress or currentMember=true, district results cover everyone who ever held that district number, minus currently serving members; pass congress for a single Congress or currentMember=true for the current seat-holder.'
+            : 'Without congress or currentMember=true, district results cover everyone who ever held that district number; pass congress for a single Congress or currentMember=true for the current seat-holder.',
+        );
+      }
+      if (surnameFallback && filter !== undefined) {
+        addNotice(
+          ctx,
+          `No members matched every word of '${filter}'; showing surname matches instead.`,
+        );
+      }
+
+      ctx.log.info('Members listed', {
+        count: result.data.length,
+        total: result.pagination.count,
+        ...(filter === undefined ? {} : { filter }),
+      });
       ctx.enrich.echo(
         buildEffectiveQuery('members', {
           congress: input.congress,
           stateCode: input.stateCode,
           district: input.district,
           currentMember: input.currentMember,
+          filter,
         }),
       );
       ctx.enrich.total(result.pagination.count);
       notifyIfNoMatches(
         ctx,
         result,
-        'No members matched the filters. Try removing stateCode or district, or check the congress number.',
+        filter === undefined
+          ? 'No members matched the filters. Try removing stateCode or district, or check the congress number.'
+          : `No members matched the filters for '${filter}'. Try removing filter, stateCode, district, or currentMember, or check the congress number.`,
       );
       return result;
     }
 
     if (!input.bioguideId) {
-      throw validationError(
+      throw ctx.fail(
+        'missing_identity',
         `The '${input.operation}' operation requires bioguideId. Use 'list' with stateCode or congress to discover members.`,
         { field: 'bioguideId', operation: input.operation },
       );
@@ -134,6 +203,7 @@ export const memberLookupTool = tool('congressgov_member_lookup', {
         stateCode: input.stateCode,
         district: input.district,
         currentMember: input.currentMember,
+        filter,
       },
       input.operation !== 'get' && input.congress !== undefined
         ? 'Results span every congress.'
