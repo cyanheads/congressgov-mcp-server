@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.1](changelog/0.11.x/0.11.1.md) — 2026-12-16
+
+Enrich printed hearings with GovInfo titles, filtering, and Markdown rows; add Senate bioguideId, DW-NOMINATE scores, parsed vote IDs, and 109th-Congress House vote coverage; and add member filtering, daily-record dates, folded search, plain-date bounds, and typed refusal reasons.
+
 ## [0.11.0](changelog/0.11.x/0.11.0.md) — 2026-12-10
 
 Browse printed hearings and search published transcripts. Committee lookup handles historical names, and enacted-law lookup accepts prefixed citations.
