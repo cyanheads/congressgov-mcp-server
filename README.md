@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.11.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/congressgov-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/congressgov-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/congressgov-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.11.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/congressgov-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/congressgov-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/congressgov-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -38,10 +38,10 @@ US congressional data from Congress.gov and the Senate's official vote feed: bil
 | `congressgov_bill_lookup` | Browse and retrieve bills: actions, sponsors, summaries, text, related bills |
 | `congressgov_amendment_lookup` | Browse and retrieve House and Senate amendments: sponsor, amended bill, actions, cosponsors, text |
 | `congressgov_enacted_laws` | Browse enacted public and private laws by congress |
-| `congressgov_member_lookup` | Find members by state, district, or congress, and retrieve their legislative portfolios |
+| `congressgov_member_lookup` | Find members by name (`filter`), state, district, congress, or `currentMember`, and retrieve their legislative portfolios |
 | `congressgov_committee_lookup` | Browse committees and their legislation, reports, and nominations |
 | `congressgov_roll_votes` | Retrieve House and Senate roll call votes and each member's position |
-| `congressgov_hearings` | Browse printed hearings, read publication metadata, and search transcripts |
+| `congressgov_hearings` | Browse printed hearings (with GovInfo titles and `filter`), read publication metadata, and search transcripts |
 | `congressgov_senate_nominations` | Browse presidential nominations and track Senate confirmation |
 | `congressgov_bill_summaries` | Browse recently updated CRS bill summaries |
 | `congressgov_crs_reports` | Browse and retrieve nonpartisan CRS policy reports |
@@ -77,18 +77,18 @@ Bill, member, and committee data is also reachable through `congressgov_bill_loo
 
 ### `congressgov_bill_lookup` <sub>tool</sub>
 
-- `list` browses one `congress`, narrowed by `billType` and a `fromDateTime`/`toDateTime` range on the record's update date, newest first unless `order: 'oldest'`; `get`, `actions`, `amendments`, `cosponsors`, `committees`, `subjects`, `summaries`, `text`, `titles`, `related`, and `content` need `congress` + `billType` + `billNumber`
+- `list` browses one `congress`, narrowed by `billType` and a `fromDateTime`/`toDateTime` range on the record's update date (plain `YYYY-MM-DD` expands to `T00:00:00Z` / `T23:59:59Z`), newest first unless `order: 'oldest'`; `get`, `actions`, `amendments`, `cosponsors`, `committees`, `subjects`, `summaries`, `text`, `titles`, `related`, and `content` need `congress` + `billType` + `billNumber`
 - `type` and `number` from a bill row are accepted as `billType` and `billNumber`; bill type codes are case-insensitive. Send one name per field, since canonical and alias keys together are rejected
 - `content` reads the text version at `textVersionIndex`, the version's 0-based position in the rows `text` returns (each `text` row carries it as `textVersionIndex`; dated versions run newest first, an enrolled bill's undated Enrolled Bill version is 0, and an enacted bill's Public Law version is last), and returns one character window in `content.text` with `totalCharacters`, `truncated`, and `nextOffset`
-- `summaries` takes an optional `versionCode` (`00` introduced, `49` public law) and pages like `congressgov_bill_summaries`, using `characterOffset`/`characterLimit`
+- `summaries` takes an optional `versionCode` (`00` introduced, `49` public law) and pages like `congressgov_bill_summaries`, using `characterOffset`/`characterLimit`. On `congressgov_bill_lookup`, `characterLimit` carries no schema default: it defaults to 25,000 characters on `content`, 25,000 per row on `summaries` when `versionCode` is supplied (non-blank), and 5,000 per row on `summaries` when `versionCode` is omitted or blank (the other five `content` tools keep a 25,000 schema default). Continuation calls include a caller-supplied (clamped, ≤ 100,000) `characterLimit` and omit it otherwise
 - `fromDateTime`/`toDateTime` apply to `list` only; other operations are served with a notice naming them as ignored
-- An `actions` row that records exactly one roll call vote carries `rollVote`, the `congressgov_roll_votes` arguments for it (House votes from the 115th Congress, Senate from the 101st)
+- An `actions` row that records exactly one roll call vote carries `rollVote`, the `congressgov_roll_votes` arguments for it (House votes from the 109th Congress, Senate from the 101st)
 
 ---
 
 ### `congressgov_amendment_lookup` <sub>tool</sub>
 
-- An amendment is `congress` + `amendmentType` (`hamdt`, `samdt`, or `suamdt`, in any letter case; `suamdt`, Senate unprinted amendments, exists only in the 97th and 98th Congresses) + `amendmentNumber` (a number or a digit string). Those identifiers come from `congressgov_bill_lookup` `amendments` rows, House `congressgov_roll_votes` rows (`amendmentType`/`amendmentNumber`), and `congressgov_member_lookup` `sponsored`/`cosponsored` rows, which carry the number and the type only in the row's `url`
+- An amendment is `congress` + `amendmentType` (`hamdt`, `samdt`, or `suamdt`, in any letter case; `suamdt`, Senate unprinted amendments, exists only in the 97th and 98th Congresses) + `amendmentNumber` (a number or a digit string). Those identifiers come from `congressgov_bill_lookup` `amendments` rows, House votes and Senate LIS `congressgov_roll_votes` rows (`amendmentType`/`amendmentNumber`; Senate Voteview fallback omits them), and `congressgov_member_lookup` `sponsored`/`cosponsored` rows, which carry the number and the type only in the row's `url`
 - `list` browses one `congress`, optionally one `amendmentType`, newest update first unless `order: 'oldest'`, with `fromDateTime`/`toDateTime` on the record's update date; it refuses `amendmentNumber` (`incompatible_identity`). Other operations are served with a notice naming a date bound as ignored
 - `get` returns the sponsor, purpose, description, the bill or amendment amended, and the latest action; `actions`, `cosponsors`, `amendments` (amendments to this amendment), and `text` page the sub-resources
 - An `actions` row that records exactly one roll call vote carries `rollVote`, the `congressgov_roll_votes` arguments for it
@@ -105,7 +105,7 @@ Bill, member, and committee data is also reachable through `congressgov_bill_loo
 
 ### `congressgov_member_lookup` <sub>tool</sub>
 
-- No name search: `list` filters by `stateCode` (plus `district`, `0` for at-large, which requires `stateCode`), `congress`, and `currentMember`
+- `list` filters by name with `filter` (whole-word, case- and accent-insensitive in any order, applied before paging; falls back to surname matches with a notice on zero primary matches; blank is unset, non-blank values with no letter or digit fail `invalid_filter`), `stateCode`, `district` (`0` for at-large; requires `stateCode`), `congress`, and `currentMember` (`true` for currently serving, `false` for former members only, omit for both). Combining `district` with `congress` returns members who represented that district in that Congress; combining `district` with `currentMember: true` returns the current seat-holder; passing `district` without either returns everyone who ever held that district number, with a notice (noting subtraction of current members when `currentMember: false`). Complete roster scopes and extracted House-term details used by these filters are cached in memory for 5 minutes
 - `get` returns the profile for a `bioguideId` (e.g. `P000197`); `sponsored` and `cosponsored` return that member's legislation
 
 ---
@@ -122,20 +122,20 @@ Bill, member, and committee data is also reachable through `congressgov_bill_loo
 ### `congressgov_roll_votes` <sub>tool</sub>
 
 - `chamber` is `house` (default, Congress.gov API) or `senate` (the Senate's LIS feed), in any letter case; every call needs `congress` + `session` (1 or 2), and `get`/`members` add `voteNumber`, which resets each session and is specific to one chamber
-- `members` filters by `bioguideId` (House only), `stateCode`, and `party`, all applied before paging: `pagination.count` counts the matches and `memberFilter.rosterCount` is the roster size. A Senate call with `bioguideId` fails `unsupported_filter`, whichever source answers, since the Senate feed identifies senators by its own IDs; filter senators by `stateCode`
+- `members` filters by `bioguideId` (both chambers, case-insensitive), `stateCode`, and `party`, all applied before paging: `pagination.count` counts the matches and `memberFilter.rosterCount` is the roster size. On Senate `members`, rows are enriched with `bioguideId` and optional DW-NOMINATE scores (`nominateDim1`, `nominateDim2`) from Voteview's per-congress members file (`S{congress}_members.csv`), with `scoreSource` (`name`, `url`, `citation`) emitted whenever at least one returned row carries a score. `nominateDim1` runs liberal (negative) to conservative (positive); both dimensions are career-wide estimates per party tenure (not single-Congress scores) and shift as votes are added. Without `bioguideId` (including blank or `stateCode`/`party`-only calls), an LIS-served call waits up to 5 seconds for Voteview's members file and degrades with one combined notice if unavailable; filtering a Senate call by `bioguideId` waits within the full 50-second budget and fails closed (`rate_limited`, `upstream_timeout`, or `upstream_error`, hinting `stateCode`), and a zero-match notice names any unmatched roster positions when present
 - `list` and `get` serve the call and name any of those filters as ignored
 - A congress's first year is session 1 and its second year session 2, but a second session can run into January 1–3 of the following year (the 116th Congress's second session voted on 2021-01-01)
-- `list` runs by roll call number in both chambers, latest first unless `order: 'oldest'` (roll call 1 first); `get` returns the question, result, tallies, and party breakdown, and `members` returns each member's position
-- House votes are covered from the 115th Congress (2017) and Senate votes from the 101st (1989), and Senate rows pair the feed's year-less `voteDate` with a derived `voteDateIso` (rows Voteview serves carry `voteDateIso` alone)
-- A House `get` or `members` call below the 115th Congress fails `not_found` before any request, naming that coverage and pointing at the Clerk's vote XML in a bill action's `recordedVotes`
-- When the Senate LIS feed can't answer a `list`, `get`, or `members` call (senate.gov refusing automated clients with HTTP 403 or its firewall page, another 4xx, a 5xx or timeout after retries, an empty body), [Voteview](https://voteview.com/)'s per-congress files answer instead, and the response carries `source` (name, url, `latestVote`, and Voteview's requested citation). Voteview's President's positions are dropped, and a vote after `source.latestVote` is `not_found` naming that vote. The feed's own not-found page, a cancelled call, a spent call budget, and congresses before the 101st never fall back. When the feed answers, the output is unchanged and Voteview is not contacted. Voteview's files are cached for 1 hour. House votes are unaffected
+- `list` runs by roll call number in both chambers, latest first unless `order: 'oldest'` (roll call 1 first); `get` returns the question, result, tallies, and party breakdown, and `members` returns each member's position. Senate `list` rows, `get.vote`, and `members.vote` also carry optional parsed lowercase `billType` and positive integer `billNumber` (LIS and Voteview), plus `amendmentType`, `amendmentNumber`, and `nominationNumber` (LIS only; Voteview omits them, and treaties, motions, and en bloc votes omit all five; raw fields remain unchanged)
+- House votes are covered from the 109th Congress (2005) and Senate votes from the 101st (1989), and Senate rows pair the feed's year-less `voteDate` with a derived `voteDateIso` (rows Voteview serves carry `voteDateIso` alone)
+- Every House `get` or `members` call queries Congress.gov regardless of congress; if a call below the 109th Congress returns `NotFound`, it is rewritten to `not_found` naming the 109th Congress (2005) coverage and pointing at the Clerk's vote XML in a bill action's `recordedVotes` (without suggesting `list`), while 200 responses and non-`NotFound` errors pass through
+- When the Senate LIS feed can't answer a `list`, `get`, or `members` call (senate.gov refusing automated clients with HTTP 403 or its firewall page, another 4xx, a 5xx or timeout after retries, an empty body), [Voteview](https://voteview.com/)'s per-congress files answer instead, and the response carries `source` (name, url, `latestVote`, and Voteview's requested citation). Voteview's President's positions are dropped, and a vote after `source.latestVote` is `not_found` naming that vote. The feed's own not-found page, a cancelled call, a spent call budget, and congresses before the 101st never fall back. When the LIS feed answers, `source` is omitted (even on `members` when `scoreSource` is present), `list` and `get` do not contact Voteview, and `members` fetches only the standalone `S{congress}_members.csv` file, cached for 1 hour in the same cache shared with the fallback. House votes are unaffected
 
 ---
 
 ### `congressgov_hearings` <sub>tool</sub>
 
-- `list` browses printed hearings for one `congress`. Copy `chamber` and `jacketNumber` from a result into `get` for its dates, committees, citation and available formats. Joint publications can carry `NoChamber`.
-- For a confirmation hearing, use the jacket number from the nomination’s `hearings` operation. `content` reads the published Formatted Text transcript. A hearing can take place before its transcript is published.
+- `list` browses printed hearings for one `congress` (optionally `chamber`) and enriches rows with optional `title` and `dateIssued` from GovInfo (`api.govinfo.gov`, cached in memory for 1 hour) when available (`dateIssued` is the publication issue date, not always a hearing date, and GovInfo titles may differ in casing from Congress.gov `get`; unfiltered calls degrade with a notice if GovInfo is unavailable or does not answer within 10 seconds, and skip GovInfo on an empty page). Optional `filter` matches `title` words (whole-word, case- and accent-insensitive in any order; blank is unset, non-blank values with no letter or digit fail `invalid_filter`), walks the full scoped Congress.gov list (complete scopes cached in memory for 1 hour) and GovInfo concurrently within the 50-second budget, emits a notice counting any untitled rows that could not be checked, and fails closed on GovInfo errors. Copy `chamber` and `jacketNumber` from a result into `get` for its dates, committees, citation, and available formats. Joint publications can carry `NoChamber`.
+- For a confirmation hearing, use the jacket number from the nomination’s `hearings` operation. `list` and `get` render as labeled Markdown rather than raw JSON, and `filter` on `get` or `content` is served with an ignored-input notice. `content` reads the published Formatted Text transcript. A hearing can take place before its transcript is published.
 
 ---
 
@@ -151,7 +151,7 @@ Bill, member, and committee data is also reachable through `congressgov_bill_loo
 
 - Optional `congress` and `billType` (in any letter case; requires `congress`); `fromDateTime`/`toDateTime` filter on the summary's update time, not the bill's action date, and cover the last 7 days when both are omitted
 - A page returns `limit` rows, and `pagination.nextOffset` resumes; a summary over 25,000 characters arrives windowed with `textTotalCharacters`, `textTruncated`, and `textNextOffset`
-- For one bill's summaries, or to read a windowed summary to the end, use `congressgov_bill_lookup` `summaries`
+- For one bill's summaries, or to read a windowed summary to the end, use `congressgov_bill_lookup` `summaries` (continuation calls pass `"characterLimit": 25000` only when the row's `versionCode` is absent or blank)
 
 ---
 
@@ -174,18 +174,18 @@ Bill, member, and committee data is also reachable through `congressgov_bill_loo
 
 ### `congressgov_daily_record` <sub>tool</sub>
 
-- Navigation runs `list` (volumes) → `issues` (by `volumeNumber`) → `articles` (by `volumeNumber` + `issueNumber`)
-- `content` reads the article at `articleIndex` (0-based across the issue) as one character window; Record articles publish Formatted Text and PDF only, so `format: 'xml'` fails as `format_unavailable`
+- `list` returns recent issues directly (each carrying `volumeNumber` and `issueNumber`); `issues` takes `volumeNumber` or `date` (`YYYY-MM-DD`, returning all issues published on transition days); `articles` takes `volumeNumber` + `issueNumber` or `date` (failing `ambiguous_date` on transition days with multiple issues) and stamps each row with its 0-based `articleIndex` across the issue
+- `content` accepts `volumeNumber` + `issueNumber` or `date` (`ambiguous_date` on transition days; `document_unavailable` when no issue was published that day) and reads the article at `articleIndex` (0-based across the issue) as one character window; Record articles publish Formatted Text and PDF only, so `format: 'xml'` fails as `format_unavailable`. Combining `date` with `volumeNumber` or `issueNumber` fails `conflicting_identity`, and passing `date` to `list` fails `incompatible_identity`
 
 ---
 
 ### `congressgov_search_bills` <sub>tool</sub>
 
-- `query` searches bill titles and CRS summaries: words AND together, `"two words"` is an exact phrase, `word*` a prefix, `-word` or `NOT word` excludes, `A OR B` takes either, and `( )` groups terms; only uppercase `AND`/`OR`/`NOT` are operators. Groups that hold `OR` or an exclusion, or are excluded, nest up to 10 levels deep; a group around a single term or group never counts. An unmatched `(`, `)`, or `"` is ignored with a notice; a query left with no term to search for, with an operator missing a term, or nested past that limit fails `invalid_query`
+- `query` searches bill titles and CRS summaries: words AND together, `"two words"` is an exact phrase, `word*` a prefix, `-word` or `NOT word` excludes, `A OR B` takes either, and `( )` groups terms; only uppercase `AND`/`OR`/`NOT` are operators. Typographic and fullwidth double quotes behave like `"`, and leading Unicode dashes or minus signs behave like `-` (unmatched and exclusion notices still report canonical `"` and `-`). Groups that hold `OR` or an exclusion, or are excluded, nest up to 10 levels deep; a group around a single term or group never counts. An unmatched `(`, `)`, or `"` is ignored with a notice; a query left with no term to search for, with an operator missing a term, or nested past that limit fails `invalid_query`
 - A search that excluded anything says so in a notice, whatever it found: `NOT` was read as an exclusion (quote it, `"NOT"`, to search for the word), or a `-` at the start of a word was (join it to the word before, `covid-19`, to search for a hyphenated term)
 - Results are narrowed by `congress`, `billType`, and `originChamber` (`House` or `Senate`), the last two in any letter case; `limit` 1–100, `offset` pagination
 - BM25-ranked rows carry `billId` plus `congress`/`billType`/`billNumber` for `congressgov_bill_lookup`, and a `summaryPreview`; policy area and full bill text are not indexed
-- Every response names the searchable congresses in `mirroredCongresses`; a `congress` outside them returns an empty result with a notice pointing at `congressgov_bill_lookup`
+- Every response names the searchable congresses in `mirroredCongresses`, and includes optional `mirrorSyncedAt` (ISO 8601 UTC timestamp of the last completed sync, preserved across running or failed refreshes and omitted while not ready); each row's `latestActionDate` and `latestActionText` are as of `mirrorSyncedAt`, a notice flags any `mirroredCongresses` entry not covered by the last completed sync's checkpoint, and a `congress` outside `mirroredCongresses` returns an empty result with a notice pointing at `congressgov_bill_lookup`
 - Listed only when `CONGRESS_MIRROR_ENABLED=true`; until `bun run mirror:init` builds the index, it returns an empty result with a notice
 
 ---
@@ -235,7 +235,7 @@ Bill, member, and committee data is also reachable through `congressgov_bill_loo
 ### `congressgov_legislative_research` <sub>prompt</sub>
 
 - Arguments: `topic` required; `congress` optional, defaulting to the current congress
-- With `CONGRESS_MIRROR_ENABLED`, the plan opens with `congressgov_search_bills`; without it, the prompt asks for a seed bill, member, committee, or CRS report ID, since no other tool takes a topic
+- With `CONGRESS_MIRROR_ENABLED`, the plan opens with `congressgov_search_bills`; without it, the prompt asks for a seed bill, member (name via `filter` or `bioguideId`), committee (name or system code), or CRS report ID, since no other tool takes a topic
 
 ## Features
 
@@ -243,22 +243,22 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 Congress.gov-specific:
 
-- Type-safe client for the Congress.gov REST API v3, plus a client for the Senate's LIS XML feed that backs Senate roll votes, with Voteview's published vote files as the fallback when that feed can't be read
-- The Congress.gov API has no keyword search, so tools browse by congress, type, date range, chamber, state, and district; list operations page with `limit` 1–250 (default 20) and `offset`
-- `content` on bill text, amendment text, committee reports, printed hearings, Record articles, and CRS reports reads a document in a `characterOffset`/`characterLimit` window (1–100,000 characters, default 25,000), fetched only from `www.congress.gov` under a 25 MB ceiling; bill text, committee reports, and Record articles take `format` `text` (default) or `xml`, a CRS report is always read as its HTML version, and an amendment is read as the HTML of its Congressional Record page. A document longer than one window (up to 16 MB) is downloaded once and its later windows are served from a 10-minute in-memory cache
-- Each tool call or resource read gets 50 seconds for all of its upstream requests, retries and backoff included, whether it makes one request or chains several (a `content` call's metadata lookup and document fetch, a committee name resolved against the committee roster, one chamber's when `chamber` is set). A stalled upstream ends the call before the 60-second default timeout of MCP clients: `upstream_timeout` from Congress.gov, the retryable `upstream_error` from the Senate LIS feed and the Voteview fallback
-- Optional API key from [api.data.gov](https://api.data.gov/signup/): `DEMO_KEY` allows 30 requests/hour and 50/day per IP, registered keys 5,000/hour
+- Type-safe client for the Congress.gov REST API v3, an isolated GovInfo (`api.govinfo.gov`) client for printed hearing titles and issue dates, and a client for the Senate's LIS XML feed that backs Senate roll votes, with Voteview's published vote files as the fallback when that feed can't be read (and Voteview's members file supplying Senate `bioguideId` and DW-NOMINATE scores)
+- The Congress.gov API has no keyword search, so tools browse by congress, type, date range, chamber, state, and district (with client-side `filter` on member names, committee names, and printed hearing titles); `fromDateTime`/`toDateTime` on the seven date tools accept plain `YYYY-MM-DD` (expanded to `T00:00:00Z` / `T23:59:59Z`) or UTC date-time; list operations page with `limit` 1–250 (default 20) and `offset`
+- `content` on bill text, amendment text, committee reports, printed hearings, Record articles, and CRS reports reads a document in a `characterOffset`/`characterLimit` window (1–100,000 characters, default 25,000; `congressgov_bill_lookup` omits a schema default because `summaries` uses 5,000 without `versionCode`), fetched only from `www.congress.gov` under a 25 MB ceiling; bill text, committee reports, and Record articles take `format` `text` (default) or `xml`, a CRS report is always read as its HTML version, and an amendment is read as the HTML of its Congressional Record page. A document longer than one window (up to 16 MB) is downloaded once and its later windows are served from a 10-minute in-memory cache
+- Each tool call or resource read gets 50 seconds for all of its upstream requests across Congress.gov, Senate LIS/Voteview, `www.congress.gov`, and GovInfo, retries and backoff included, whether it makes one request or chains several (a `content` call's metadata lookup and document fetch, a committee name resolved against the committee roster, or a filtered `congressgov_hearings` `list` walking Congress.gov and GovInfo concurrently). A stalled upstream ends the call before the 60-second default timeout of MCP clients: `upstream_timeout` when a Congress.gov, document, or GovInfo request times out or the 50-second budget expires, and `upstream_error` when an upstream returns an error or a Senate vote or `bioguideId`-filtered roster cannot be read from Senate LIS or Voteview (HTTP 429 from Congress.gov, Voteview, or GovInfo on a filtered hearings `list` returns `rate_limited`)
+- Optional API key from [api.data.gov](https://api.data.gov/signup/): sent to Congress.gov (fallbacks: `DEMO_KEY` 30 requests/hour and 50/day per IP; registered keys 5,000/hour; upstream hourly quota headers take precedence) and to GovInfo (`api.govinfo.gov`) for printed hearing titles under a separate quota (`DEMO_KEY` 10/hour; response headers govern registered keys, documented up to 36,000/hour for GovInfo keys)
 - Opt-in local SQLite FTS5 mirror (`CONGRESS_MIRROR_ENABLED`) adds keyword search over bill titles and CRS summaries
 
 Agent-friendly output:
 
-- On document `content`, `find` searches the extracted text for a case-insensitive literal from `characterOffset`. A match returns its absolute offset and a window. A miss returns `found: false` and the document length. Omit `find` to continue reading the text from `nextOffset`.
+- On document `content`, `find` runs a case- and accent-insensitive folded search of the extracted text from `characterOffset`: whitespace runs (including line breaks) collapse to one space, line-break whitespace beside a dash is dropped before collapsing dash runs to one dash, and quote, apostrophe, and backtick runs collapse to one quote mark. Returned text and offsets stay in original UTF-16 code units. Inline `[[Page ...]]` markers stay intact (phrases crossing one do not match), and a `find` value that folds to empty (such as combining marks alone) is rejected with `InvalidParams` before any upstream call. A match returns its absolute offset and a window. A miss returns `found: false` and the document length. Omit `find` to continue reading the text from `nextOffset`.
 - Positive requests above a page or character limit use the supported maximum. The response notice gives the applied limit when the operation consumes it.
 - Every list response carries `effectiveQuery` and `totalCount`, with a `notice` when nothing matched
-- `list` refuses an identity field (member `bioguideId`, law `lawNumber`, committee `committeeCode` with a committee name pointed at `filter`, nomination `nominationNumber`, committee report `part`, and `billNumber`, `voteNumber`, `reportNumber`, `volumeNumber`) with an `incompatible_identity` error that names the operation to use instead
+- `list` refuses an identity field (member `bioguideId`, law `lawNumber`, committee `committeeCode` with a committee name pointed at `filter`, nomination `nominationNumber`, committee report `part`, hearing `jacketNumber`, Record `date`, and `billNumber`, `amendmentNumber`, `voteNumber`, `reportNumber`, `volumeNumber`) with an `incompatible_identity` error that names the operation to use instead
 - Inputs an operation doesn't use are served with a notice naming them as ignored; a member's sponsored and cosponsored legislation and a committee's bills, reports, and nominations span every congress
 - `content` returns `offset`, `truncated`, and `nextOffset`, so walking a multi-megabyte bill never skips or repeats a character
-- Typed failures (`document_unavailable`, `format_unavailable`, `document_fetch_failed`, `document_too_large`, `offset_past_end`, `unsupported_filter`, `not_found`, `rate_limited`, `invalid_request`, `api_key_rejected`, `upstream_error`, `upstream_timeout`), each with a recovery hint
+- Typed failures (`document_unavailable`, `format_unavailable`, `document_fetch_failed`, `document_too_large`, `offset_past_end`, `incompatible_identity`, `missing_identity`, `missing_scope`, `invalid_date_range`, `conflicting_identity`, `incompatible_chamber`, `invalid_filter`, `ambiguous_date`, `invalid_query`, `not_found`, `rate_limited`, `invalid_request`, `api_key_rejected`, `upstream_error`, `upstream_timeout`), each with a recovery hint
 
 ## Getting started
 
@@ -287,13 +287,13 @@ For other clients, add this to the MCP config file:
 }
 ```
 
-Optional: set `CONGRESS_API_KEY` to a free [api.data.gov key](https://api.data.gov/signup/) for 5,000 requests/hour instead of the demo key's 30/hour and 50/day per IP. For Docker or a source build, see [Running the server](#running-the-server).
+Optional: set `CONGRESS_API_KEY` to a free [api.data.gov key](https://api.data.gov/signup/) — sent to Congress.gov (5,000 requests/hour instead of the demo key's 30/hour and 50/day per IP) and to GovInfo (`api.govinfo.gov`) for printed hearing titles under a separate quota (`DEMO_KEY` 10/hour; response headers govern registered keys, documented up to 36,000/hour for GovInfo keys). For Docker or a source build, see [Running the server](#running-the-server).
 
 ## Configuration
 
 | Variable | Description | Default |
 |:---|:---|:---|
-| `CONGRESS_API_KEY` | API key from [api.data.gov](https://api.data.gov/signup/). | `DEMO_KEY` |
+| `CONGRESS_API_KEY` | Optional API key from [api.data.gov](https://api.data.gov/signup/). Sent to Congress.gov (fallbacks: DEMO_KEY 30/hour and 50/day per IP; registered key 5,000/hour; upstream hourly quota headers take precedence) and to GovInfo (api.govinfo.gov) for printed hearing titles under a separate quota (DEMO_KEY 10/hour; response headers govern registered keys, documented up to 36,000/hour for GovInfo keys). | `DEMO_KEY` |
 | `CONGRESS_API_BASE_URL` | Congress.gov API base URL. | `https://api.congress.gov/v3` |
 | `CONGRESS_MIRROR_ENABLED` | Enable the local bill search mirror and the `congressgov_search_bills` tool. | `false` |
 | `CONGRESS_MIRROR_PATH` | Filesystem path to the SQLite mirror index. | `.mirror/bills.sqlite3` |
@@ -384,12 +384,13 @@ The image defaults to HTTP transport, stateless session mode, and logs to `/var/
 | `src/mcp-server/tools/` | Tool definitions (`definitions/*.tool.ts`) plus shared input, formatting, and summary-window helpers. |
 | `src/mcp-server/resources/definitions/` | Resource definitions (`*.resource.ts`). |
 | `src/mcp-server/prompts/definitions/` | Prompt definitions (`*.prompt.ts`). |
-| `src/services/call-budget.ts` | The 50-second budget every tool call's upstream requests share. |
-| `src/services/congress-api/` | Congress.gov API client: auth, pagination, rate limiting. |
-| `src/services/congress-documents/` | Bounded document-text fetch: host allowlist, byte ceiling, character window, and a 10-minute cache of document bodies. |
+| `src/services/call-budget.ts` | The 50-second budget every tool call's upstream requests share across the four HTTP services. |
+| `src/services/congress-api/` | Congress.gov API client (auth, pagination, rate limiting) and cached committee, member, and hearing rosters. |
+| `src/services/congress-documents/` | Bounded document-text fetch: host allowlist, byte ceiling, character window, folded streaming search, and a 10-minute cache of document bodies. |
 | `src/services/congress-mirror/` | Local SQLite FTS5 bill-search mirror: ingest, normalize, schema. |
-| `src/services/senate-lis/` | Senate LIS XML client for Senate roll call votes, with a Voteview CSV fallback. |
-| `src/utils/` | HTML/XML character-reference decoding and congress-number arithmetic. |
+| `src/services/govinfo/` | Isolated GovInfo `CHRG` client for printed hearing titles and issue dates. |
+| `src/services/senate-lis/` | Senate LIS XML client for Senate roll call votes, with a Voteview CSV fallback and members-file enrichment. |
+| `src/utils/` | HTML/XML character-reference decoding, congress-number arithmetic, and shared Unicode text normalization. |
 | `src/cli/` | The `mirror:init` / `mirror:refresh` / `mirror:verify` CLI, compiled to `dist/cli/`. |
 | `scripts/` | Build, devcheck, and release tooling. |
 | `tests/` | Unit and integration tests, mirroring the `src/` structure. |

@@ -1,6 +1,6 @@
 # congressgov-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 14:30:00
+Generated on: 2026-12-16 20:21:34
 
 ```text
 congressgov-mcp-server/
@@ -193,6 +193,8 @@ congressgov-mcp-server/
 │   │   ├── congress-api/
 │   │   │   ├── committee-roster.ts
 │   │   │   ├── congress-api-service.ts
+│   │   │   ├── hearing-roster.ts
+│   │   │   ├── member-roster.ts
 │   │   │   └── types.ts
 │   │   ├── congress-documents/
 │   │   │   ├── congress-documents-service.ts
@@ -208,6 +210,8 @@ congressgov-mcp-server/
 │   │   │   ├── normalize.ts
 │   │   │   ├── schema.ts
 │   │   │   └── types.ts
+│   │   ├── govinfo/
+│   │   │   └── govinfo-service.ts
 │   │   ├── senate-lis/
 │   │   │   ├── csv.ts
 │   │   │   ├── parse.ts
@@ -218,7 +222,8 @@ congressgov-mcp-server/
 │   │   └── call-budget.ts
 │   ├── utils/
 │   │   ├── character-references.ts
-│   │   └── congress-calendar.ts
+│   │   ├── congress-calendar.ts
+│   │   └── text-normalization.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
@@ -278,11 +283,14 @@ congressgov-mcp-server/
 │   │   ├── congress-api/
 │   │   │   ├── committee-roster.test.ts
 │   │   │   ├── congress-api-service.test.ts
+│   │   │   ├── hearing-roster.test.ts
+│   │   │   ├── member-roster.test.ts
 │   │   │   └── normalizers.test.ts
 │   │   ├── congress-documents/
 │   │   │   ├── congress-documents-service.test.ts
 │   │   │   ├── document-body-cache.test.ts
 │   │   │   ├── document-formats.test.ts
+│   │   │   ├── document-search.test.ts
 │   │   │   ├── extract-text-stream.test.ts
 │   │   │   └── extract-text.test.ts
 │   │   ├── congress-mirror/
@@ -290,6 +298,8 @@ congressgov-mcp-server/
 │   │   │   ├── fake-bill-list.ts
 │   │   │   ├── mirror-cli.test.ts
 │   │   │   └── normalize.test.ts
+│   │   ├── govinfo/
+│   │   │   └── govinfo-service.test.ts
 │   │   ├── senate-lis/
 │   │   │   ├── fixtures/
 │   │   │   │   ├── voteview-2026-11-04/
@@ -318,7 +328,8 @@ congressgov-mcp-server/
 │   │   └── call-budget.test.ts
 │   ├── utils/
 │   │   ├── character-references.test.ts
-│   │   └── congress-calendar.test.ts
+│   │   ├── congress-calendar.test.ts
+│   │   └── text-normalization.test.ts
 │   └── index.test.ts
 ├── .dockerignore
 ├── .env.example
@@ -343,6 +354,7 @@ congressgov-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

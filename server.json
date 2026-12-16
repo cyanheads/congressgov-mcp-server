@@ -23,7 +23,7 @@
       "environmentVariables": [
         {
           "name": "CONGRESS_API_KEY",
-          "description": "Optional API key from api.data.gov. Fallbacks: DEMO_KEY 30/hour and 50/day per IP; registered key 5000/hour. Upstream hourly quota headers take precedence.",
+          "description": "Optional API key from api.data.gov. Sent to Congress.gov (fallbacks: DEMO_KEY 30/hour and 50/day per IP; registered key 5,000/hour; upstream hourly quota headers take precedence) and to GovInfo (api.govinfo.gov) for printed hearing titles under a separate quota (DEMO_KEY 10/hour; response headers govern registered keys, documented up to 36,000/hour for GovInfo keys).",
           "format": "string",
           "isRequired": false
         },
@@ -54,7 +54,7 @@
         },
         {
           "name": "CONGRESS_API_KEY",
-          "description": "Optional API key from api.data.gov. Fallbacks: DEMO_KEY 30/hour and 50/day per IP; registered key 5000/hour. Upstream hourly quota headers take precedence.",
+          "description": "Optional API key from api.data.gov. Sent to Congress.gov (fallbacks: DEMO_KEY 30/hour and 50/day per IP; registered key 5,000/hour; upstream hourly quota headers take precedence) and to GovInfo (api.govinfo.gov) for printed hearing titles under a separate quota (DEMO_KEY 10/hour; response headers govern registered keys, documented up to 36,000/hour for GovInfo keys).",
           "format": "string",
           "isRequired": false
         },
