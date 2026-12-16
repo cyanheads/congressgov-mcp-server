@@ -27,6 +27,7 @@ import { billLookupTool } from '@/mcp-server/tools/definitions/bill-lookup.tool.
 import { committeeReportsTool } from '@/mcp-server/tools/definitions/committee-reports.tool.js';
 import { crsReportsTool } from '@/mcp-server/tools/definitions/crs-reports.tool.js';
 import { dailyRecordTool } from '@/mcp-server/tools/definitions/daily-record.tool.js';
+import { hearingsTool } from '@/mcp-server/tools/definitions/hearings.tool.js';
 import { congressErrorContracts } from '@/mcp-server/tools/tool-helpers.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 import {
@@ -410,6 +411,91 @@ describe('CongressDocumentsService', () => {
         error: { code: JsonRpcErrorCode.InvalidParams },
       });
       expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ...cases,
+      {
+        name: 'hearing',
+        run: (find: string, characterOffset: number) =>
+          runToolContract(hearingsTool, {
+            operation: 'content',
+            congress: 118,
+            chamber: 'house',
+            jacketNumber: '55999',
+            find,
+            characterOffset,
+            characterLimit: 5,
+          }),
+      },
+    ])('rejects empty-folded find on $name before any upstream call', async ({ run }) => {
+      const unmocked = vi.fn(() => Promise.reject(new Error('unmocked fetch')));
+      mockFetch.mockImplementation(unmocked);
+      const apiSpy = vi.fn(() => Promise.reject(new Error('unmocked api')));
+      vi.mocked(getCongressApi).mockReturnValue({
+        getBillSubResource: apiSpy,
+        getAmendmentSubResource: apiSpy,
+        getCommitteeReportText: apiSpy,
+        getDailyArticles: apiSpy,
+        getCrsReport: apiSpy,
+        getHearing: apiSpy,
+      } as never);
+      const marks = String.fromCodePoint(0x0301, 0x0302);
+      const result = await run(marks, 0);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { reason: 'invalid_arguments' },
+        },
+      });
+      const text = result.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('\n');
+      expect(text).toContain('invalid_arguments');
+      expect(apiSpy).not.toHaveBeenCalled();
+      expect(unmocked).not.toHaveBeenCalled();
+    });
+
+    it('matches folded phrases and single-token folds across both surfaces', async () => {
+      const apiSpy = vi.fn(async () => ({ data: [{ formats: textFormats }], pagination: page }));
+      vi.mocked(getCongressApi).mockReturnValue({ getBillSubResource: apiSpy } as never);
+      initCongressDocuments();
+      const body = "<pre>in safety-\n  critical `qualified tips' end</pre>";
+      mockFetch.mockImplementation(async (input: string | URL | Request) => {
+        const href = input instanceof Request ? input.url : String(input);
+        if (href === URL_BILL) return streamedResponse(body, 'text/html', 1);
+        throw new Error(`unmocked fetch: ${href}`);
+      });
+
+      const phrase = await runToolContract(billLookupTool, {
+        operation: 'content',
+        congress: 119,
+        billType: 'hr',
+        billNumber: 1,
+        find: '"qualified tips"',
+        characterLimit: 16,
+      });
+      expect(phrase.structuredContent).toMatchObject({
+        content: { found: true, offset: 22, text: "`qualified tips'", nextOffset: 38 },
+      });
+      expect(phrase.content[0]).toMatchObject({
+        text: expect.stringContaining("`qualified tips'"),
+      });
+
+      const singleToken = await runToolContract(billLookupTool, {
+        operation: 'content',
+        congress: 119,
+        billType: 'hr',
+        billNumber: 1,
+        find: '--',
+        characterLimit: 1,
+      });
+      expect(singleToken.structuredContent).toMatchObject({
+        content: { found: true, offset: 9, text: '-' },
+      });
+      expect(apiSpy).toHaveBeenCalledTimes(2);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
     });
 
     it('keeps the bill summary window and reports the ignored search on both surfaces', async () => {

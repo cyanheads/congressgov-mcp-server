@@ -46,7 +46,7 @@ export interface FetchDocumentParams {
   characterLimit: number;
   /** First character of the document to return, 0-based. */
   characterOffset: number;
-  /** Optional literal whose first match selects the start of the returned window. */
+  /** Optional search phrase whose first folded match selects the start of the returned window. */
   find?: string | undefined;
   /** The reading the body gets — named by the caller that resolved the URL. */
   reading: DocumentReading;

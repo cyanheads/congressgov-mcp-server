@@ -157,6 +157,57 @@ describe('createStreamingExtractor', () => {
     }
   });
 
+  it('folds wrapped lines, quotes, dashes, and accents through GPO and HTML rewinds and leaves page markers intact', () => {
+    const gpo =
+      "discard safety-critical<pre>in safety-\n  critical work, `qualified tips'<!-- safety-critical --><x>!</x> [[Page H1]] end</pre>tail safety-critical";
+    const expectedText = extractDocumentText(gpo);
+    for (const size of [1, 2, 5, 19]) {
+      const extractor = createStreamingExtractor({
+        reading: 'gpo',
+        characterOffset: 0,
+        characterLimit: 20,
+        find: 'safety-critical',
+      });
+      for (let i = 0; i < gpo.length; i += size) extractor.push(gpo.slice(i, i + size));
+      expect(extractor.finish(), `size=${size}`).toEqual({
+        text: 'safety-\n  critical w',
+        totalCharacters: expectedText.length,
+        matchOffset: 3,
+      });
+    }
+
+    const acrossPage = createStreamingExtractor({
+      reading: 'gpo',
+      characterOffset: 0,
+      characterLimit: 40,
+      find: 'foo bar',
+    });
+    acrossPage.push('<pre>foo [[Page H1]] bar</pre>');
+    expect(acrossPage.finish()).toEqual({ text: '', totalCharacters: 19 });
+
+    const pageMarker = createStreamingExtractor({
+      reading: 'gpo',
+      characterOffset: 0,
+      characterLimit: 20,
+      find: '[[Page H1]]',
+    });
+    pageMarker.push('<pre>foo [[Page H1]] bar</pre>');
+    expect(pageMarker.finish()).toEqual({
+      text: '[[Page H1]] bar',
+      totalCharacters: 19,
+      matchOffset: 4,
+    });
+
+    const html = createStreamingExtractor({
+      reading: 'html',
+      characterOffset: 0,
+      characterLimit: 30,
+      find: `In general.${String.fromCodePoint(0x2014)}`,
+    });
+    html.push('<p>In&nbsp;General.--Next</p>');
+    expect(html.finish().matchOffset).toBe(0);
+  });
+
   describe('matches the whole-string extractor', () => {
     for (const [name, body] of Object.entries(CORPUS)) {
       it(name, () => {

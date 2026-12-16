@@ -57,7 +57,7 @@ export interface TextWindowRequest {
   characterLimit: number;
   /** First character of the extracted text to keep, 0-based. */
   characterOffset: number;
-  /** A literal search whose first match becomes the window start. */
+  /** A folded search whose first match becomes the window start. */
   find?: string | undefined;
   /** The reading the body gets — named by the caller, never sniffed from the body. */
   reading: DocumentReading;
