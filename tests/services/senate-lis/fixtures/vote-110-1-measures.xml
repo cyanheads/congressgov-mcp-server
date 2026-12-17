@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?><roll_call_vote> 
+<congress>110</congress>
+<session>1</session>
+<congress_year>2007</congress_year>
+<vote_number>262</vote_number>
+<vote_date>July 19, 2007,  09:45 PM</vote_date>
+<vote_question_text>On the Motion (Motion to Waive CBA Stabenow Amdt. No 2358)</vote_question_text>
+<vote_document_text>Relative to illegal aliens qualifying for Social Security benefits; and Relative to I. Lewis "Scooter" Libby.</vote_document_text>
+<vote_result_text>Motion Rejected (53-44, 3/5 majority required)</vote_result_text>
+<question>On the Motion</question>
+<vote_title>Motion to Waive CBA Stabenow Amdt. No 2358</vote_title>
+<majority_requirement>3/5</majority_requirement>
+<vote_result>Motion Rejected</vote_result>
+<document>
+<document_type/>
+<document_number/>
+<document_name/>
+<document_title/><document_short_title/>
+</document>
+<amendment>
+<amendment_number>S.Amdt. 2356</amendment_number>
+<amendment_to_amendment_number>S.Amdt. 2327</amendment_to_amendment_number>
+<amendment_to_document_number>H.R. 2669</amendment_to_document_number>
+<amendment_to_document_short_title>College Cost Reduction Act of 2007</amendment_to_document_short_title>
+<amendment_purpose>Relative to I. Lewis "Scooter" Libby.</amendment_purpose>
+</amendment>
+<document>
+<document_type/>
+<document_number/>
+<document_name/>
+<document_title/><document_short_title/>
+</document>
+<amendment>
+<amendment_number>S.Amdt. 2358</amendment_number>
+<amendment_to_amendment_number>S.Amdt. 2355</amendment_to_amendment_number>
+<amendment_to_amendment_to_amendment_number>S.Amdt. 2327</amendment_to_amendment_to_amendment_number>
+<amendment_to_document_number>H.R. 2669</amendment_to_document_number>
+<amendment_to_document_short_title/>
+<amendment_purpose>Relative to illegal aliens qualifying for Social Security benefits.</amendment_purpose>
+</amendment>
+<count>
+<yeas>1</yeas>
+<nays>3</nays>
+<present/>
+<absent/>
+</count>
+<tie_breaker>
+<by_whom/>
+<tie_breaker_vote/>
+</tie_breaker>
+<members>
+<member>
+<member_full>Akaka (D-HI)</member_full>
+<last_name>Akaka</last_name>
+<first_name>Daniel</first_name>
+<party>D</party>
+<state>HI</state>
+<vote_cast>Yea</vote_cast>
+<lis_member_id>S213</lis_member_id>
+</member>
+<member>
+<member_full>Alexander (R-TN)</member_full>
+<last_name>Alexander</last_name>
+<first_name>Lamar</first_name>
+<party>R</party>
+<state>TN</state>
+<vote_cast>Nay</vote_cast>
+<lis_member_id>S289</lis_member_id>
+</member>
+<member>
+<member_full>Allard (R-CO)</member_full>
+<last_name>Allard</last_name>
+<first_name>A.</first_name>
+<party>R</party>
+<state>CO</state>
+<vote_cast>Nay</vote_cast>
+<lis_member_id>S250</lis_member_id>
+</member>
+<member>
+<member_full>Barrasso (R-WY)</member_full>
+<last_name>Barrasso</last_name>
+<first_name>John</first_name>
+<party>R</party>
+<state>WY</state>
+<vote_cast>Nay</vote_cast>
+<lis_member_id>S317</lis_member_id>
+</member>
+  </members>
+</roll_call_vote>

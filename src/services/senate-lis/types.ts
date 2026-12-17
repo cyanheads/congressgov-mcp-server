@@ -19,7 +19,9 @@ import type { AmendmentType, BillType } from '@/services/congress-api/types.js';
 /**
  * Parsed, tool-ready legislative identifiers derived from a Senate vote's raw
  * measure fields. Absent when the vote does not name a single bill, amendment,
- * or nomination (treaties, motions, blank rows, and en bloc votes). Voteview
+ * or nomination (treaties, motions, blank rows, and votes on several matters at
+ * once — en bloc votes and motions on several amendments); an LIS-served vote on
+ * several matters carries them on each entry of its `matters` instead. Voteview
  * responses populate only `billType` and `billNumber`.
  */
 export type SenateVoteIdentifiers = {
@@ -33,6 +35,22 @@ export type SenateVoteIdentifiers = {
   amendmentNumber?: number;
   /** Uppercase nomination citation accepted by `congressgov_senate_nominations`, e.g. "PN12-24" or "PN373" (LIS only). */
   nominationNumber?: string;
+};
+
+/**
+ * One matter of a menu row that decides several at once: a `<matter>` of an en bloc
+ * row, or one of the `<measure>`s a row's question nests. Its identifiers are the ones
+ * a single-matter row built from it would carry.
+ */
+export type SenateVoteMenuMatter = SenateVoteIdentifiers & {
+  /** The matter's measure label, e.g. "PN25-28", "S.J.Res. 27" (en bloc matters). */
+  issue?: string;
+  /** The matter's vote question (en bloc matters). */
+  question?: string;
+  /** Amendment reference, e.g. "S.Amdt. 3864" (one of several nested `<measure>`s). */
+  measure?: string;
+  /** The matter's outcome (en bloc matters). */
+  result?: string;
 };
 
 /** A single row from the Senate vote menu (`vote_menu_{congress}_{session}.xml`). */
@@ -53,7 +71,10 @@ export type SenateVoteSummary = SenateVoteIdentifiers & {
   issue?: string;
   /** Vote question, e.g. "On Passage of the Bill", "On the Amendment". */
   question?: string;
-  /** Amendment reference parsed from the menu question's nested `<measure>`, when present. */
+  /**
+   * Amendment reference parsed from the menu question's nested `<measure>` (an HTML
+   * anchor in the 105th Congress's first-session menu), when present.
+   */
   measure?: string;
   /** Outcome, e.g. "Passed", "Agreed to", "Rejected". */
   result?: string;
@@ -61,6 +82,13 @@ export type SenateVoteSummary = SenateVoteIdentifiers & {
   nays: number;
   /** Full title / description of the matter voted on. */
   title?: string;
+  /**
+   * Each matter of a row that decides several at once, in menu order (LIS only): the
+   * matters of an en bloc row, or the `<measure>`s its question nests. An en bloc row
+   * with no `question`/`result` of its own carries the value all its matters share.
+   * Voteview publishes one measure per roll call, so a Voteview row never carries it.
+   */
+  matters?: SenateVoteMenuMatter[];
 };
 
 /** Associated legislative document attached to a Senate vote (bill, nomination, amendment). */
@@ -77,9 +105,31 @@ export type SenateVoteDocument = {
 /** Amendment metadata, populated only on amendment votes. */
 export type SenateVoteAmendment = {
   number?: string;
+  /** The amendment this one amends, e.g. "S.Amdt. 4674" (a second-degree amendment). */
+  toAmendmentNumber?: string;
+  /** The amendment that `toAmendmentNumber` amends in turn, e.g. "S.Amdt. 2327". */
+  toAmendmentToAmendmentNumber?: string;
+  /** The measure at the end of the amendment chain, e.g. "H.R. 3081". */
   toDocumentNumber?: string;
   toDocumentShortTitle?: string;
   purpose?: string;
+};
+
+/**
+ * One matter of a vote record that repeats `<document>`/`<amendment>`: the i-th of each,
+ * paired. Its identifiers are the ones a single-matter record built from the pair would carry.
+ */
+export type SenateVoteDetailMatter = SenateVoteIdentifiers & {
+  document?: SenateVoteDocument;
+  amendment?: SenateVoteAmendment;
+};
+
+/** The vote that broke a tie, when the record names one (LIS `<tie_breaker>`). */
+export type SenateVoteTieBreaker = {
+  /** Who cast it, e.g. "Vice President". */
+  byWhom?: string;
+  /** How they voted, e.g. "Yea". */
+  vote?: string;
 };
 
 /** Official tally block from the vote record. */
@@ -139,8 +189,17 @@ export type SenateVoteDetail = SenateVoteIdentifiers & {
   /** Threshold required to prevail, e.g. "1/2", "3/5", "2/3". */
   majorityRequirement?: string;
   count: SenateVoteCount;
+  /** The vote that broke a tie in `count` (LIS only; Voteview records never carry it). */
+  tieBreaker?: SenateVoteTieBreaker;
   document?: SenateVoteDocument;
   amendment?: SenateVoteAmendment;
+  /**
+   * Each matter of a vote on several at once, in the record's own order (LIS only),
+   * which on en bloc votes has run opposite to the menu's. Present when the record
+   * repeats `<document>`/`<amendment>`, which then stay off the top level.
+   * Voteview publishes one measure per roll call, so a Voteview record never carries it.
+   */
+  matters?: SenateVoteDetailMatter[];
   /** Party breakdown derived from the roster (present on `get`, omitted on `members`). */
   partyTotals?: SenatePartyTotal[];
 };

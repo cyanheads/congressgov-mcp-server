@@ -1613,7 +1613,7 @@ describe('rollVotesTool — Senate votes while the LIS feed answers (issue #90)'
       /\*\*Congress:\*\* 118 \| \*\*Session:\*\* 2 \| \*\*Date:\*\* January 8, 2024,\s+05:27 PM \| \*\*Majority Required:\*\* 1\/2\n/,
     );
     expect(content).not.toContain('**Issue:**');
-    expect(content).toContain('**Document:** PN — PN1020');
+    expect(content).toContain('**Document:** PN1020 — ');
   });
 });
 
@@ -2042,6 +2042,208 @@ describe('rollVotesTool — parsed Senate identifiers on both surfaces (issue #1
   });
 });
 
+describe('rollVotesTool — matters of Senate votes on several at once (issue #149)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** Trimmed captures: 116/1 vote 179 (20 joint resolutions en bloc) and 106/2 vote 199 (two amendments). */
+  const LIS_FILES = new Map([
+    ['vote_menu_116_1.xml', 'menu-116-1-en-bloc.xml'],
+    ['vote_116_1_00179.xml', 'vote-116-1-en-bloc.xml'],
+    ['vote_menu_106_2.xml', 'menu-106-2-measures.xml'],
+    ['vote_106_2_00199.xml', 'vote-106-2-measures.xml'],
+  ]);
+  const lisServing = (url: URL) =>
+    new Response(
+      readFileSync(
+        new URL(
+          `../../../services/senate-lis/fixtures/${LIS_FILES.get(url.pathname.split('/').at(-1)!)}`,
+          import.meta.url,
+        ),
+        'utf8',
+      ),
+      { status: 200, headers: { 'content-type': 'text/xml' } },
+    );
+  const SJRES = [27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48];
+  const IDENTIFIER_KEYS = [
+    'billType',
+    'billNumber',
+    'amendmentType',
+    'amendmentNumber',
+    'nominationNumber',
+  ];
+  const senate = (args: {
+    operation: 'list' | 'get' | 'members';
+    congress: number;
+    session: number;
+    voteNumber?: number;
+    limit?: number;
+  }) => runToolContract(rollVotesTool, { chamber: 'senate', ...args });
+  type RecordMatter = {
+    document?: { name: string; title: string };
+    amendment?: { number: string };
+    billNumber?: number;
+  };
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', senateSourcesFetch(lisServing).fetch);
+    vi.mocked(getSenateVoteService).mockReturnValue(new SenateVoteService());
+  });
+
+  it('lists the twenty matters of 116/1 vote 179 on both surfaces of list, get, and members', async () => {
+    const listed = await senate({ operation: 'list', congress: 116, session: 1 });
+    const row = outputOf(listed).data!.find((r) => r.voteNumber === 179)!;
+    expect(row).toMatchObject({ question: 'On the Joint Resolution', result: 'Passed' });
+    const rowMatters = row.matters as Array<Record<string, unknown>>;
+    expect(rowMatters.map((m) => [m.issue, m.billType, m.billNumber])).toEqual(
+      SJRES.map((n) => [`S.J.Res. ${n}`, 'sjres', n]),
+    );
+    for (const key of IDENTIFIER_KEYS) expect(row).not.toHaveProperty(key);
+    for (const other of outputOf(listed).data!.filter((r) => r.voteNumber !== 179)) {
+      expect(other).not.toHaveProperty('matters');
+    }
+    const listText = contentOf(listed);
+    expect(listText).toContain('### 2. Vote 179 — Passed\n**Question:** On the Joint Resolution\n');
+    for (const n of SJRES) {
+      expect(listText).toContain(`\n- S.J.Res. ${n} — billType: sjres, billNumber: ${n}\n`);
+    }
+
+    const detail = await senate({ operation: 'get', congress: 116, session: 1, voteNumber: 179 });
+    const vote = outputOf(detail).vote!;
+    const voteMatters = vote.matters as RecordMatter[];
+    expect(voteMatters.map((m) => m.billNumber)).toEqual(SJRES.toReversed());
+    for (const key of [...IDENTIFIER_KEYS, 'document', 'amendment']) {
+      expect(vote).not.toHaveProperty(key);
+    }
+    const detailText = contentOf(detail);
+    expect(detailText).toContain('\n**Matters** (20):\n');
+    for (const matter of voteMatters) {
+      expect(detailText).toContain(
+        `\n- ${matter.document?.name} — ${matter.document?.title} — billType: sjres, billNumber: ${matter.billNumber}`,
+      );
+    }
+
+    const members = await senate({
+      operation: 'members',
+      congress: 116,
+      session: 1,
+      voteNumber: 179,
+      limit: 2,
+    });
+    expect(outputOf(members).vote!.matters).toEqual(voteMatters);
+    const membersText = contentOf(members);
+    expect(membersText.match(/\*\*Matters\*\* \(20\):/g)).toHaveLength(1);
+    expect(membersText).not.toContain('**matters**');
+  });
+
+  it('lists the measures of 106/2 vote 199 on list and its amendments and bill on get', async () => {
+    const listed = await senate({ operation: 'list', congress: 106, session: 2 });
+    const row = outputOf(listed).data!.find((r) => r.voteNumber === 199)!;
+    expect(row).toMatchObject({
+      issue: 'H.R. 4810',
+      question: 'On the Motion',
+      result: 'Rejected',
+    });
+    expect(row.matters).toEqual([
+      {
+        measure: 'S.Amdt. 3864',
+        billType: 'hr',
+        billNumber: 4810,
+        amendmentType: 'samdt',
+        amendmentNumber: 3864,
+      },
+      {
+        measure: 'S.Amdt. 3865',
+        billType: 'hr',
+        billNumber: 4810,
+        amendmentType: 'samdt',
+        amendmentNumber: 3865,
+      },
+    ]);
+    expect(contentOf(listed)).toContain(
+      '- S.Amdt. 3865 — billType: hr, billNumber: 4810, amendmentType: samdt, amendmentNumber: 3865',
+    );
+
+    const detail = await senate({ operation: 'get', congress: 106, session: 2, voteNumber: 199 });
+    const matters = outputOf(detail).vote!.matters as RecordMatter[];
+    expect(matters.map((m) => m.amendment?.number ?? m.document?.name)).toEqual([
+      'S.Amdt. 3864',
+      'S.Amdt. 3865',
+      'H.R. 4810',
+    ]);
+    const detailText = contentOf(detail);
+    expect(detailText).toContain('**Matters** (3):');
+    expect(detailText).toContain('purpose: To strike sunset provision.');
+    expect(detailText).toContain('- H.R. 4810 — A bill to provide for reconciliation');
+  });
+
+  it('carries no matters on votes Voteview serves', async () => {
+    vi.stubGlobal('fetch', senateSourcesFetch().fetch);
+    const results = [
+      await senate({ operation: 'list', congress: 119, session: 2 }),
+      await senate({ operation: 'get', congress: 118, session: 2, voteNumber: 336 }),
+      await senate({ operation: 'members', congress: 118, session: 2, voteNumber: 336, limit: 1 }),
+    ];
+    for (const result of results) {
+      const output = outputOf(result);
+      expect(output.source).toMatchObject({ name: 'Voteview' });
+      for (const record of [...(output.data ?? []), ...(output.vote ? [output.vote] : [])]) {
+        expect(record).not.toHaveProperty('matters');
+      }
+      expect(contentOf(result)).not.toContain('**Matters**');
+    }
+  });
+
+  it('names matters and what their absence on Voteview-served votes means in the description', () => {
+    expect(rollVotesTool.description).toContain(
+      "lists each in 'matters' with that matter's own identifiers",
+    );
+    expect(rollVotesTool.description).toContain(
+      "a Voteview-served vote never carries 'matters' (its absence there does not mean the vote decided one matter)",
+    );
+    expect(rollVotesTool.description).not.toContain('en bloc votes omit all five');
+  });
+});
+
+describe('rollVotesTool — the vote that broke a Senate tie', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  beforeEach(() => {
+    /** 115/2 vote 274, a tie the Vice President broke (trimmed capture). */
+    const lisServing = () =>
+      new Response(
+        readFileSync(
+          new URL(
+            '../../../services/senate-lis/fixtures/vote-115-2-tie-breaker.xml',
+            import.meta.url,
+          ),
+          'utf8',
+        ),
+        { status: 200, headers: { 'content-type': 'text/xml' } },
+      );
+    vi.stubGlobal('fetch', senateSourcesFetch(lisServing).fetch);
+    vi.mocked(getSenateVoteService).mockReturnValue(new SenateVoteService());
+  });
+
+  it('names who broke the tie on both surfaces of get and members', async () => {
+    const vote = { chamber: 'senate', congress: 115, session: 2, voteNumber: 274 } as const;
+    const detail = await runToolContract(rollVotesTool, { operation: 'get', ...vote });
+    expect(outputOf(detail).vote!.tieBreaker).toEqual({ byWhom: 'Vice President', vote: 'Yea' });
+    expect(contentOf(detail)).toContain('**Tie Breaker:** Vice President → Yea');
+
+    const members = await runToolContract(rollVotesTool, {
+      operation: 'members',
+      ...vote,
+      limit: 1,
+    });
+    expect(outputOf(members).vote!.tieBreaker).toEqual({ byWhom: 'Vice President', vote: 'Yea' });
+    expect(contentOf(members).match(/Vice President → Yea/g)).toHaveLength(1);
+  });
+});
+
 describe('rollVotesTool — description', () => {
   it('names the Voteview fallback and the hand-off to congressgov_amendment_lookup', () => {
     expect(rollVotesTool.description).toContain("answered from Voteview's published vote files");
@@ -2069,6 +2271,14 @@ describe('rollVotesTool — description', () => {
     expect((rollVotesTool.errors ?? []).map((entry) => entry.reason)).not.toContain(
       'unsupported_filter',
     );
+  });
+
+  it('says which Senate votes carry none of the parsed identifiers', () => {
+    /** A motion on a measure ("On the Motion to Table" on S.Res. 66) carries its identifiers. */
+    expect(rollVotesTool.description).toContain(
+      'treaties and votes that name no measure (such as a motion to adjourn) omit all five',
+    );
+    expect(rollVotesTool.description).not.toContain('treaties and motions omit all five');
   });
 });
 
@@ -2363,5 +2573,52 @@ describe('rollVotesTool — Senate bioguideId enrichment, filtering, and scoreSo
     });
     expect(outputOf(pastEnd).data).toEqual([]);
     expect(outputOf(pastEnd)).not.toHaveProperty('scoreSource');
+  });
+
+  it('finds Carol Moseley-Braun by bioguideId on an LIS-served roster, though Voteview spells her surname without the hyphen (issue #156)', async () => {
+    /** Her row and Paul Simon's, trimmed from live senate.gov vote_103_1_00020.xml and Voteview's S103_members.csv (2026-12-17). */
+    const xml = VOTE_XML(
+      MEMBER_XML('Carol', 'Moseley-Braun', 'D', 'IL', 'Yea', 'S226') +
+        MEMBER_XML('Paul', 'Simon', 'D', 'IL', 'Yea', 'S175'),
+      103,
+      1,
+      20,
+    );
+    const csv = [
+      'congress,chamber,icpsr,state_icpsr,district_code,state_abbrev,party_code,occupancy,last_means,bioname,bioguide_id,born,died,nominate_dim1,nominate_dim2,nominate_log_likelihood,nominate_geo_mean_probability,nominate_number_of_votes,nominate_number_of_errors,conditional,nokken_poole_dim1,nokken_poole_dim2',
+      '103,Senate,14275,21,0.0,IL,100,0,0,"SIMON, Paul Martin",S000423,1928,2003.0,-0.397,-0.224,-146.21394,0.795,638,62,,-0.436,-0.573',
+      '103,Senate,49303,21,0.0,IL,100,0,0,"MOSELEY BRAUN, Carol",M001025,1947,,-0.335,-0.504,-124.41004,0.823,637,48,,-0.382,-0.392',
+    ].join('\n');
+    const { hosts } = setup(xml, csv);
+
+    const result = await runToolContract(rollVotesTool, {
+      operation: 'members',
+      chamber: 'senate',
+      congress: 103,
+      session: 1,
+      voteNumber: 20,
+      bioguideId: 'M001025',
+    });
+    const output = outputOf(result);
+    expect(output.pagination).toEqual({ count: 1, nextOffset: null });
+    expect(output.data).toEqual([
+      expect.objectContaining({
+        lastName: 'Moseley-Braun',
+        lisMemberId: 'S226',
+        voteCast: 'Yea',
+        bioguideId: 'M001025',
+        nominateDim1: -0.335,
+        nominateDim2: -0.504,
+      }),
+    ]);
+    expect(output.notice).toBeUndefined();
+    expect(output.scoreSource).toEqual(SCORE_SOURCE);
+    expect(output).not.toHaveProperty('source');
+    const content = contentOf(result);
+    expect(content).toContain(
+      '- Moseley-Braun (D-IL) → Yea — firstName: Carol, lisMemberId: S226, bioguideId: M001025, nominateDim1: -0.335, nominateDim2: -0.504',
+    );
+    expect(content).toContain('**Score source:** DW-NOMINATE scores from Voteview');
+    expect(hosts).toEqual({ 'www.senate.gov': 1, 'voteview.com': 1 });
   });
 });

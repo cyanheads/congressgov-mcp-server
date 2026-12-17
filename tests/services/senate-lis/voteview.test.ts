@@ -1314,6 +1314,16 @@ describe('parseVoteviewMembers, matchVoteviewSenator, and enrichSenateMembers (i
   const HEADER =
     'congress,chamber,icpsr,state_abbrev,party_code,bioname,bioguide_id,nominate_dim1,nominate_dim2';
 
+  /** Live-captured 103rd rows (`S103_members.csv`, 2026-12-17) trimmed to the columns read by `parseVoteviewMembers`. */
+  const CAPTURED_103 = [
+    HEADER,
+    '103,Senate,14502,AZ,100,"DeCONCINI, Dennis Webster",D000185,-0.216,0.564',
+    '103,Senate,15039,AZ,200,"McCAIN, John Sidney, III",M000303,0.381,-0.626',
+    '103,Senate,14275,IL,100,"SIMON, Paul Martin",S000423,-0.397,-0.224',
+    '103,Senate,49303,IL,100,"MOSELEY BRAUN, Carol",M001025,-0.335,-0.504',
+    `103,Senate,14900,NY,200,"D'AMATO, Alfonse Marcello",D000018,0.182,-0.337`,
+  ].join('\n');
+
   /** Live-captured 107th/111th/118th rows trimmed to the columns read by `parseVoteviewMembers`. */
   const CAPTURED_107 = [
     HEADER,
@@ -1421,6 +1431,165 @@ describe('parseVoteviewMembers, matchVoteviewSenator, and enrichSenateMembers (i
     expect(barkley?.bioguideId).toBe('B001237');
     expect(barkley).not.toHaveProperty('nominateDim1');
     expect(barkley).not.toHaveProperty('nominateDim2');
+  });
+
+  it('keeps the surname joins that already held, and never matches on part of a surname (#156)', () => {
+    const members103 = parseVoteviewMembers(CAPTURED_103);
+    const members119 = parseVoteviewMembers(capturedFile('S119_members.csv'));
+    const matched: Array<[VoteviewMembers, string, string, string, string]> = [
+      [members103, 'Paul', 'Simon', 'IL', 'S000423'],
+      [members103, 'John', 'McCain', 'AZ', 'M000303'],
+      [members103, 'Dennis', 'DeConcini', 'AZ', 'D000185'],
+      [members103, 'Alfonse', "D'Amato", 'NY', 'D000018'],
+      /** Fullwidth apostrophe: NFKD already folded it to `'`. */
+      [members103, 'Alfonse', `D${String.fromCodePoint(0xff07)}Amato`, 'NY', 'D000018'],
+      [members103, 'Carol', 'Moseley Braun', 'IL', 'M001025'],
+      [members103, 'Carol', ` MOSELEY${String.fromCodePoint(0x00a0)}braun `, 'IL', 'M001025'],
+      [members119, 'Cindy', 'Hyde-Smith', 'MS', 'H001079'],
+    ];
+    for (const [index, firstName, lastName, state, expectedId] of matched) {
+      expect(
+        matchVoteviewSenator({ firstName, lastName, state }, index)?.bioguideId,
+        lastName,
+      ).toBe(expectedId);
+    }
+
+    /** One word of a two-word surname, the words run together, or the wrong state. */
+    const unmatched: Array<[string, string]> = [
+      ['Moseley', 'IL'],
+      ['Braun', 'IL'],
+      ['MoseleyBraun', 'IL'],
+      ['Moseley-Braun', 'NY'],
+    ];
+    for (const [lastName, state] of unmatched) {
+      expect(
+        matchVoteviewSenator({ firstName: 'Carol', lastName, state }, members103),
+        `${lastName} ${state}`,
+      ).toBeUndefined();
+    }
+    expect(
+      matchVoteviewSenator({ firstName: 'Cindy', lastName: 'Smith', state: 'MS' }, members119),
+    ).toBeUndefined();
+
+    /** Punctuation-only surnames that differ share no bucket. */
+    const punctuationOnly = parseVoteviewMembers(
+      [HEADER, '120,Senate,1,GA,200,"--, Pat",X000001,0.1,0.1'].join('\n'),
+    );
+    for (const lastName of ["'", '-']) {
+      expect(
+        matchVoteviewSenator({ firstName: 'Pat', lastName, state: 'GA' }, punctuationOnly),
+        lastName,
+      ).toBeUndefined();
+    }
+  });
+
+  it('joins surnames whose words any dash, space, or apostrophe form separates on either side (#156)', () => {
+    const members103 = parseVoteviewMembers(CAPTURED_103);
+    const members119 = parseVoteviewMembers(capturedFile('S119_members.csv'));
+
+    /** The LIS row for 103/1 vote 20 as `parseRollCallVote` reads it; Voteview publishes `MOSELEY BRAUN`. */
+    const lisRow: SenateMemberVote = {
+      chamber: 'senate',
+      memberFull: 'Moseley-Braun (D-IL)',
+      firstName: 'Carol',
+      lastName: 'Moseley-Braun',
+      party: 'D',
+      state: 'IL',
+      voteCast: 'Yea',
+      lisMemberId: 'S226',
+    };
+    expect(enrichSenateMembers([lisRow], members103)).toEqual([
+      { ...lisRow, bioguideId: 'M001025', nominateDim1: -0.335, nominateDim2: -0.504 },
+    ]);
+
+    /** Hyphen-minus, hyphen, non-breaking hyphen, figure/en/em dash, horizontal bar, minus sign, small and fullwidth hyphen-minus, spaced and doubled dashes. */
+    const separators = [
+      '-',
+      '\u2010',
+      '\u2011',
+      '\u2012',
+      '\u2013',
+      '\u2014',
+      '\u2015',
+      '\u2212',
+      '\ufe63',
+      '\uff0d',
+      ' - ',
+      '--',
+    ];
+    for (const separator of separators) {
+      const lastName = `Moseley${separator}Braun`;
+      expect(
+        matchVoteviewSenator({ firstName: 'Carol', lastName, state: 'IL' }, members103)?.bioguideId,
+        JSON.stringify(lastName),
+      ).toBe('M001025');
+    }
+
+    /** Voteview's hyphen against an LIS space or en dash. */
+    for (const lastName of ['Hyde Smith', 'Hyde\u2013Smith']) {
+      expect(
+        matchVoteviewSenator({ firstName: 'Cindy', lastName, state: 'MS' }, members119)?.bioguideId,
+        lastName,
+      ).toBe('H001079');
+    }
+
+    /** Typographic and modifier apostrophes against Voteview's straight one, and the reverse. */
+    for (const apostrophe of ['\u2019', '\u2018', '\u02bc']) {
+      const lastName = `D${apostrophe}Amato`;
+      expect(
+        matchVoteviewSenator({ firstName: 'Alfonse', lastName, state: 'NY' }, members103)
+          ?.bioguideId,
+        lastName,
+      ).toBe('D000018');
+    }
+    const apostrophes = parseVoteviewMembers(
+      [
+        HEADER,
+        `120,Senate,1,MA,100,"O'BRIEN, Pat",O000001,-0.1,0.1`,
+        '120,Senate,2,RI,200,"O\u2019NEIL, Sam",O000002,0.1,0.1',
+      ].join('\n'),
+    );
+    expect(
+      matchVoteviewSenator({ firstName: 'Pat', lastName: 'O\u2019Brien', state: 'MA' }, apostrophes)
+        ?.bioguideId,
+    ).toBe('O000001');
+    expect(
+      matchVoteviewSenator({ firstName: 'Sam', lastName: "O'Neil", state: 'RI' }, apostrophes)
+        ?.bioguideId,
+    ).toBe('O000002');
+
+    /**
+     * Spellings that differ only in separators share one bucket, so the
+     * first-name tie-break decides between them, and without a first name the
+     * match is refused.
+     */
+    const shared = parseVoteviewMembers(
+      [
+        HEADER,
+        '120,Senate,1,TX,200,"SMITH-JONES, John",S000001,0.1,0.1',
+        '120,Senate,2,TX,100,"SMITH JONES, Jane (Jo)",S000002,-0.2,0.2',
+      ].join('\n'),
+    );
+    const sharedCases: Array<[string, string, string]> = [
+      ['John', 'Smith Jones', 'S000001'],
+      ['Jane', 'Smith-Jones', 'S000002'],
+      ['Jo', 'Smith\u2013Jones', 'S000002'],
+    ];
+    for (const [firstName, lastName, expectedId] of sharedCases) {
+      expect(
+        matchVoteviewSenator({ firstName, lastName, state: 'TX' }, shared)?.bioguideId,
+        `${firstName} ${lastName}`,
+      ).toBe(expectedId);
+    }
+    expect(matchVoteviewSenator({ lastName: 'Smith-Jones', state: 'TX' }, shared)).toBeUndefined();
+
+    /** A surname with no letter or digit is no name: it matches nothing, not even itself. */
+    const punctuationOnly = parseVoteviewMembers(
+      [HEADER, '120,Senate,1,GA,200,"--, Pat",X000001,0.1,0.1'].join('\n'),
+    );
+    expect(
+      matchVoteviewSenator({ firstName: 'Pat', lastName: '--', state: 'GA' }, punctuationOnly),
+    ).toBeUndefined();
   });
 
   it('prefers leading token and parenthetical nickname over middle names, and refuses unresolved or blank-ID ties', () => {
@@ -1676,6 +1845,40 @@ describe('parseVoteviewMembers, matchVoteviewSenator, and enrichSenateMembers (i
         (n) => {
           const csv = `${HEADER}\n120,Senate,1,AL,200,"A${MARK.repeat(n)}, B",D000001,,`;
           return () => parseVoteviewMembers(csv);
+        },
+      ],
+      [
+        'surname dash run',
+        (n) => {
+          const csv = `${HEADER}\n120,Senate,1,AL,200,"A${'-'.repeat(n)}B, C",D000001,,`;
+          return () => parseVoteviewMembers(csv);
+        },
+      ],
+      [
+        'surname long line ending in break',
+        (n) => {
+          const csv = `${HEADER}\n120,Senate,1,AL,200,"${'§1 x'.repeat(n / 4)}\ny, C",D000001,,`;
+          return () => parseVoteviewMembers(csv);
+        },
+      ],
+      [
+        'LIS surname apostrophe run',
+        (n) => {
+          const index = parseVoteviewMembers(
+            `${HEADER}\n120,Senate,1,AL,200,"OBRIEN, Jane",O000001,,`,
+          );
+          const lastName = `O${'\u2019'.repeat(n)}Brien`;
+          return () => matchVoteviewSenator({ firstName: 'Jane', lastName, state: 'AL' }, index);
+        },
+      ],
+      [
+        'LIS surname line breaks throughout',
+        (n) => {
+          const index = parseVoteviewMembers(
+            `${HEADER}\n120,Senate,1,AL,200,"SMITH, Jane",S000001,,`,
+          );
+          const lastName = `Smith${'  \r\n'.repeat(n / 4)}`;
+          return () => matchVoteviewSenator({ firstName: 'Jane', lastName, state: 'AL' }, index);
         },
       ],
       [

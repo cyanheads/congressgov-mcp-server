@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="UTF-8"?><vote_summary>
+  <congress>116</congress>
+  <session>1</session>
+  <congress_year>2019</congress_year>
+  <votes>
+    <vote>
+      <vote_number>00180</vote_number>
+      <vote_date>20-Jun</vote_date>
+      <issue>PN73</issue>
+      <question>On the Nomination
+         </question>
+      <result>Confirmed</result>
+      <vote_tally>
+        <yeas>86</yeas>
+        <nays>5</nays>
+      </vote_tally>
+      <title>Confirmation Rita Baranwal, of Pennsylvania, to be an Assistant Secretary of Energy</title>
+    </vote>
+    <vote>
+      <vote_number>00179</vote_number>
+      <vote_date>20-Jun</vote_date>
+      <en_bloc>
+        <matter>
+          <issue>S.J.Res. 27</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 28</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 29</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 30</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 31</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 32</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 33</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 34</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 35</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 37</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 39</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 40</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 41</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 42</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 43</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 44</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 45</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 46</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 47</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+        <matter>
+          <issue>S.J.Res. 48</issue>
+          <question>On the Joint Resolution</question>
+          <result>Passed</result>
+        </matter>
+      </en_bloc>
+      <vote_tally>
+        <yeas>51</yeas>
+        <nays>45</nays>
+      </vote_tally>
+      <title>En Bloc: S.J.Res. 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, and 48; A joint resolution providing for congressional disapproval of the proposed transfer to the United Arab Emirates certain defense articles and services.</title>
+    </vote>
+    <vote>
+      <vote_number>00178</vote_number>
+      <vote_date>20-Jun</vote_date>
+      <issue>S.J.Res. 38</issue>
+      <question>On the Joint Resolution
+         </question>
+      <result>Passed</result>
+      <vote_tally>
+        <yeas>53</yeas>
+        <nays>45</nays>
+      </vote_tally>
+      <title>S.J.Res. 38; A joint resolution providing for congressional disapproval of the proposed export to the Kingdom of Saudi Arabia and the United Kingdom of Great Britain and Northern Ireland of certain defense articles and services.</title>
+    </vote>
+  </votes>
+</vote_summary>

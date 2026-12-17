@@ -1474,8 +1474,117 @@ function renderSenateVoteItem(item: Record<string, unknown>, i: number): string 
 
   const title = s(item, 'title');
   if (title) lines.push(title);
+  lines.push(...senateMattersBlock(item.matters, (matter) => senateMenuMatterLine(matter, item)));
   return withRowRest(item, lines, SENATE_VOTE_ROW_KEYS);
 }
+
+/**
+ * The `**Matters** (N):` block of a Senate vote on several matters at once, one line
+ * per matter in the order the payload carries them, or nothing when there are none.
+ * Each line renders its matter whole, so `matters` is a named key wherever this runs.
+ */
+function senateMattersBlock(
+  matters: unknown,
+  line: (matter: Record<string, unknown>) => string,
+): string[] {
+  if (!Array.isArray(matters)) return [];
+  const records = matters.filter(
+    (matter): matter is Record<string, unknown> => typeof matter === 'object' && matter !== null,
+  );
+  if (records.length === 0) return [];
+  return ['', `**Matters** (${records.length}):`, ...records.map(line)];
+}
+
+/**
+ * One matter of a menu row: its citation, then every other field — a `question` or
+ * `result` equal to the row's own is the one the row's heading already states.
+ */
+function senateMenuMatterLine(
+  matter: Record<string, unknown>,
+  row: Record<string, unknown>,
+): string {
+  const named = new Set<string>();
+  const citation = pick(matter, named, 'issue', 'measure');
+  for (const key of ['question', 'result']) {
+    if (matter[key] !== undefined && matter[key] === row[key]) named.add(key);
+  }
+  return `- ${withUnnamedFieldsTrimmed(matter, citation ?? '', named)}`;
+}
+
+/** `withUnnamedFields` for a head that may be empty: its fields then stand alone, with no leading separator. */
+function withUnnamedFieldsTrimmed(
+  row: Record<string, unknown>,
+  head: string,
+  named: Set<string>,
+): string {
+  return withUnnamedFields(row, head, named).replace(/^ — /, '');
+}
+
+/**
+ * One matter of a vote record: its document, its amendment (purpose included), then the
+ * matter's parsed identifiers.
+ */
+function senateRecordMatterLine(matter: Record<string, unknown>, congress: unknown): string {
+  const parts: string[] = [];
+  const doc = matter.document as Record<string, unknown> | undefined;
+  if (doc) parts.push(senateDocumentText(doc, congress));
+  const amd = matter.amendment as Record<string, unknown> | undefined;
+  if (amd) parts.push(senateAmendmentText(amd, SENATE_AMENDMENT_HEAD_KEYS));
+  const curated = parts.join(' · ');
+  return `- ${withUnnamedFieldsTrimmed(matter, curated, SENATE_MATTER_RECORD_KEYS)}`;
+}
+
+const SENATE_MATTER_RECORD_KEYS = new Set(['document', 'amendment']);
+
+/**
+ * A Senate vote's document whole: its citation and title, then every other field. A name
+ * the feed composed from the type and number stands for them, a short title equal to the
+ * title is that title, and a `congress` equal to the vote's is the one its header states.
+ */
+function senateDocumentText(doc: Record<string, unknown>, congress: unknown): string {
+  const named = new Set<string>();
+  const name = pick(doc, named, 'name');
+  const typed = join([s(doc, 'type'), s(doc, 'number')], ' ');
+  if (!name || name.replace(/\s/g, '') === typed.replace(/\s/g, '')) {
+    named.add('type').add('number');
+  }
+  if (doc.congress !== undefined && doc.congress === congress) named.add('congress');
+  const title = pick(doc, named, 'title');
+  if (title !== undefined && doc.shortTitle === doc.title) named.add('shortTitle');
+  return withUnnamedFieldsTrimmed(doc, join([name ?? typed, title], ' — '), named);
+}
+
+/**
+ * A Senate vote's amendment whole: its number, each amendment it amends in turn, the
+ * measure at the end of that chain ("S.Amdt. 2358 to S.Amdt. 2355 to S.Amdt. 2327 to
+ * H.R. 2669", the Senate's own phrasing), that measure's short title, then every field
+ * outside `named`.
+ */
+function senateAmendmentText(amd: Record<string, unknown>, named: readonly string[]): string {
+  const chain = join(
+    [
+      s(amd, 'number'),
+      ...SENATE_AMENDMENT_TARGET_KEYS.map((key) => {
+        const target = s(amd, key);
+        return target && `to ${target}`;
+      }),
+    ],
+    ' ',
+  );
+  const head = join([chain, s(amd, 'toDocumentShortTitle')], ' — ');
+  return withUnnamedFieldsTrimmed(amd, head, new Set(named));
+}
+
+const SENATE_AMENDMENT_TARGET_KEYS = [
+  'toAmendmentNumber',
+  'toAmendmentToAmendmentNumber',
+  'toDocumentNumber',
+];
+const SENATE_AMENDMENT_HEAD_KEYS = [
+  'number',
+  ...SENATE_AMENDMENT_TARGET_KEYS,
+  'toDocumentShortTitle',
+];
 
 /**
  * The resolved calendar date leads, with the menu's own year-less short form
@@ -1502,6 +1611,7 @@ const SENATE_VOTE_ROW_KEYS = new Set([
   'yeas',
   'nays',
   'title',
+  'matters',
 ]);
 
 /** One Senate member's position — uses the feed's pre-formatted "Baldwin (D-WI)" label. */
@@ -1537,6 +1647,14 @@ function renderSenateMemberRow(r: Record<string, unknown>): string {
 }
 
 const SENATE_MEMBER_ROW_KEYS = ['chamber', 'voteCast'];
+
+/** `**Tie Breaker:** Vice President → Yea`, or `undefined` when the record names no tie-breaker. */
+function senateTieBreakerLine(vote: Record<string, unknown>): string | undefined {
+  const tieBreaker = vote.tieBreaker;
+  const cast = s(tieBreaker, 'vote');
+  const text = join([s(tieBreaker, 'byWhom'), cast && `→ ${cast}`], ' ');
+  return text ? `**Tie Breaker:** ${text}` : undefined;
+}
 
 /** Senate vote detail — question, result, tally, derived party totals, document/amendment. */
 function renderSenateVoteDetail(item: Record<string, unknown>): string {
@@ -1575,6 +1693,8 @@ function renderSenateVoteDetail(item: Record<string, unknown>): string {
       )}`,
     );
   }
+  const tieBreakerLine = senateTieBreakerLine(item);
+  if (tieBreakerLine) lines.push(tieBreakerLine);
 
   const totals = item.partyTotals;
   if (Array.isArray(totals) && totals.length > 0) {
@@ -1588,30 +1708,24 @@ function renderSenateVoteDetail(item: Record<string, unknown>): string {
   }
 
   const doc = item.document as Record<string, unknown> | undefined;
-  const docTitle = doc ? (s(doc, 'title') ?? s(doc, 'shortTitle')) : undefined;
-  if (doc) {
-    const parts = [s(doc, 'type'), s(doc, 'name') ?? s(doc, 'number'), docTitle].filter(Boolean);
-    if (parts.length) lines.push(`\n**Document:** ${parts.join(' — ')}`);
-  }
+  const docLine = doc && senateDocumentText(doc, item.congress);
+  if (docLine) lines.push(`\n**Document:** ${docLine}`);
 
   const amd = item.amendment as Record<string, unknown> | undefined;
-  let amendmentPurpose: string | undefined;
-  if (amd) {
-    const amdNum = s(amd, 'number');
-    const to = s(amd, 'toDocumentNumber');
-    const toTitle = s(amd, 'toDocumentShortTitle');
-    amendmentPurpose = s(amd, 'purpose');
-    const head = [amdNum, to ? `to ${to}` : undefined, toTitle ? `— ${toTitle}` : undefined]
-      .filter(Boolean)
-      .join(' ');
-    if (head) lines.push(`\n**Amendment:** ${head}`);
-    if (amendmentPurpose) lines.push(`**Purpose:** ${amendmentPurpose}`);
-  }
+  const amendmentPurpose = s(amd, 'purpose');
+  const amdLine = amd && senateAmendmentText(amd, [...SENATE_AMENDMENT_HEAD_KEYS, 'purpose']);
+  if (amdLine) lines.push(`\n**Amendment:** ${amdLine}`);
+  if (amendmentPurpose) lines.push(`**Purpose:** ${amendmentPurpose}`);
 
-  /** Surface the matter narrative only when it adds something the document title and
-   * amendment purpose haven't already shown. */
+  lines.push(
+    ...senateMattersBlock(item.matters, (matter) => senateRecordMatterLine(matter, item.congress)),
+  );
+
+  /** Surface the matter narrative only when it adds something the document's titles and
+   * the amendment's purpose haven't already shown. */
   const docText = s(item, 'voteDocumentText');
-  if (docText && docText !== amendmentPurpose && docText !== docTitle) lines.push(`\n${docText}`);
+  const shown = [amendmentPurpose, s(doc, 'title'), s(doc, 'shortTitle')];
+  if (docText && !shown.includes(docText)) lines.push(`\n${docText}`);
 
   const rest = renderDetailRest(item, HEADER_SENATE_VOTE_KEYS);
   if (rest) lines.push('', rest);
@@ -1639,9 +1753,11 @@ const HEADER_SENATE_VOTE_KEYS = new Set([
   'issue',
   'majorityRequirement',
   'count',
+  'tieBreaker',
   'partyTotals',
   'document',
   'amendment',
+  'matters',
   'voteDocumentText',
 ]);
 
@@ -1670,9 +1786,14 @@ function renderSenateVoteMembers(result: Record<string, unknown>): string {
     ' — ',
   );
   if (context) lines.push(context);
+  const tieBreakerLine = senateTieBreakerLine(vote);
+  if (tieBreakerLine) lines.push(tieBreakerLine);
 
   const voteRest = renderDetailRest(vote, SENATE_VOTE_CONTEXT_KEYS);
   if (voteRest) lines.push('', voteRest);
+  lines.push(
+    ...senateMattersBlock(vote.matters, (matter) => senateRecordMatterLine(matter, vote.congress)),
+  );
 
   const filterLine = rosterFilterLine(result, total);
   if (filterLine) lines.push('', filterLine);
@@ -1706,6 +1827,8 @@ const SENATE_VOTE_CONTEXT_KEYS = new Set([
   'question',
   'voteResultText',
   'voteResult',
+  'tieBreaker',
+  'matters',
 ]);
 
 /** Senate payloads carry a `chamber: 'senate'` marker on the envelope, vote, and items. */

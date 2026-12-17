@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?><roll_call_vote> 
+<congress>106</congress>
+<session>2</session>
+<congress_year>2000</congress_year>
+<vote_number>199</vote_number>
+<vote_date>July 17, 2000,  07:05 PM</vote_date>
+<vote_question_text>On the Motion (Roth Motion To Waive Byrd Rule On Sunset Strikes (S. Amdt. 3864 and S. Amdt. 3865) In H.R. 4810)</vote_question_text>
+<vote_document_text>To strike sunset provision; and To amend the Internal Revenue Code of 1986 to provide marriage tax relief by adjusting the standard deduction, 15-percent and 28-percent rate brackets, and earned income credit, and for other purposes; and A bill to provide for reconciliation pursuant to section 103(a)(1) of the concurrent resolution on the budget for fiscal year 2001.</vote_document_text>
+<vote_result_text>Motion Rejected (48-47, 3/5 majority required)</vote_result_text>
+<question>On the Motion</question>
+<vote_title>Roth Motion To Waive Byrd Rule On Sunset Strikes (S. Amdt. 3864 and S. Amdt. 3865) In H.R. 4810</vote_title>
+<majority_requirement>3/5</majority_requirement>
+<vote_result>Motion Rejected</vote_result>
+<document>
+<document_type/>
+<document_number/>
+<document_name/>
+<document_title/><document_short_title/>
+</document>
+<amendment>
+<amendment_number>S.Amdt. 3864</amendment_number>
+<amendment_to_amendment_number/>
+<amendment_to_document_number>H.R. 4810</amendment_to_document_number>
+<amendment_to_document_short_title>A bill to provide for reconciliation pursuant to section 103(a)(1) of the concurrent resolution on the budget for fiscal year 2001.
+
+Marriage Tax Penalty Relief Reconciliation Act of 2000</amendment_to_document_short_title>
+<amendment_purpose>To amend the Internal Revenue Code of 1986 to provide marriage tax relief by adjusting the standard deduction, 15-percent and 28-percent rate brackets, and earned income credit, and for other purposes.</amendment_purpose>
+</amendment>
+<document>
+<document_type/>
+<document_number/>
+<document_name/>
+<document_title/><document_short_title/>
+</document>
+<amendment>
+<amendment_number>S.Amdt. 3865</amendment_number>
+<amendment_to_amendment_number>S.Amdt. 3863</amendment_to_amendment_number>
+<amendment_to_document_number>H.R. 4810</amendment_to_document_number>
+<amendment_to_document_short_title>A bill to provide for reconciliation pursuant to section 103(a)(1) of the concurrent resolution on the budget for fiscal year 2001.
+
+Marriage Tax Penalty Relief Reconciliation Act of 2000</amendment_to_document_short_title>
+<amendment_purpose>To strike sunset provision.</amendment_purpose>
+</amendment>
+<document>
+<document_type>H.R.</document_type>
+<document_number>4810</document_number>
+<document_name>H.R. 4810</document_name>
+<document_title>A bill to provide for reconciliation pursuant to section 103(a)(1) of the concurrent resolution on the budget for fiscal year 2001.</document_title><document_short_title>A bill to provide for reconciliation pursuant to section 103(a)(1) of the concurrent resolution on the budget for fiscal year 2001.
+
+Marriage Tax Penalty Relief Reconciliation Act of 2000</document_short_title>
+</document>
+<amendment>
+<amendment_number/>
+<amendment_to_amendment_number/>
+<amendment_to_document_number/>
+<amendment_to_document_short_title/>
+<amendment_purpose>No Statement of Purpose on File.</amendment_purpose>
+</amendment>
+<count>
+<yeas>3</yeas>
+<nays>1</nays>
+<present/>
+<absent/>
+</count>
+<tie_breaker>
+<by_whom/>
+<tie_breaker_vote/>
+</tie_breaker>
+<members>
+<member>
+<member_full>Abraham (R-MI)</member_full>
+<last_name>Abraham</last_name>
+<first_name>Spencer</first_name>
+<party>R</party>
+<state>MI</state>
+<vote_cast>Yea</vote_cast>
+<lis_member_id>S238</lis_member_id>
+</member>
+<member>
+<member_full>Akaka (D-HI)</member_full>
+<last_name>Akaka</last_name>
+<first_name>Daniel</first_name>
+<party>D</party>
+<state>HI</state>
+<vote_cast>Nay</vote_cast>
+<lis_member_id>S213</lis_member_id>
+</member>
+<member>
+<member_full>Allard (R-CO)</member_full>
+<last_name>Allard</last_name>
+<first_name>Wayne</first_name>
+<party>R</party>
+<state>CO</state>
+<vote_cast>Yea</vote_cast>
+<lis_member_id>S250</lis_member_id>
+</member>
+<member>
+<member_full>Ashcroft (R-MO)</member_full>
+<last_name>Ashcroft</last_name>
+<first_name>John</first_name>
+<party>R</party>
+<state>MO</state>
+<vote_cast>Yea</vote_cast>
+<lis_member_id>S239</lis_member_id>
+</member>
+  </members>
+</roll_call_vote>

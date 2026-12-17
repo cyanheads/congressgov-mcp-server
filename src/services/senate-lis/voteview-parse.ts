@@ -17,6 +17,7 @@
  * @module services/senate-lis/voteview-parse
  */
 
+import { tokenizeWords } from '@/utils/text-normalization.js';
 import { readCsv } from './csv.js';
 import { defined, parseBillIdentifier } from './parse.js';
 import type {
@@ -170,6 +171,17 @@ function foldName(value: string): string {
     .replace(WHITESPACE_RUN_RE, ' ');
 }
 
+/**
+ * The surname half of the LIS↔Voteview join key, the same on both sides: the
+ * surname's lowercase, accent-folded letter/digit words (`tokenizeWords`) joined
+ * by one space. LIS writes `Moseley-Braun` where Voteview writes `MOSELEY BRAUN`,
+ * so every dash, space, or other punctuation run separates words and apostrophes
+ * of any form drop. Empty when the surname has no letter or digit.
+ */
+function surnameKey(surname: string): string {
+  return tokenizeWords(surname).join(' ');
+}
+
 function opt(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   return trimmed ? trimmed : undefined;
@@ -215,7 +227,7 @@ function required(fields: string[], index: number, file: string, name: string): 
 
 /**
  * Parse one congress's `S{congress}_members.csv` file into sorted, frozen Senate
- * rows indexed by ICPSR and by `(state, folded surname)` for LIS enrichment.
+ * rows indexed by ICPSR and by `(state, surnameKey)` for LIS enrichment.
  *
  * Rows with blank `bioguide_id` remain in the surname bucket so they still flag ties.
  *
@@ -273,7 +285,7 @@ export function parseVoteviewMembers(text: string): VoteviewMembers {
     const rawName = row.senator.name;
     if (!state || !rawName) continue;
     const comma = rawName.indexOf(',');
-    const surname = foldName(comma === -1 ? rawName : rawName.slice(0, comma));
+    const surname = surnameKey(comma === -1 ? rawName : rawName.slice(0, comma));
     if (!surname) continue;
     let bySurname = byStateSurname.get(state);
     if (!bySurname) {
@@ -344,17 +356,18 @@ function uniqueBioguideId(candidates: readonly Readonly<VoteviewSenator>[]): str
 /**
  * Match an LIS senator row against a parsed Voteview members file.
  *
- * Keys by `(state, folded surname)`, deduplicates `bioguideId` before applying
- * the `firstName` tie-breaker (preferring leading given-name token or
- * parenthetical nickname before other tokens), and returns cloned candidate rows
- * only when every narrowed candidate shares one non-empty `bioguideId`.
+ * Keys by `(state, surnameKey)`, deduplicates `bioguideId` before applying
+ * the `firstName` tie-breaker (folded with `foldName`, preferring leading
+ * given-name token or parenthetical nickname before other tokens), and returns
+ * cloned candidate rows only when every narrowed candidate shares one non-empty
+ * `bioguideId`.
  */
 export function matchVoteviewSenator(
   member: Pick<SenateMemberVote, 'firstName' | 'lastName' | 'state'>,
   members: VoteviewMembers,
 ): VoteviewSenatorMatch | undefined {
   const state = member.state?.trim().toUpperCase();
-  const surname = member.lastName ? foldName(member.lastName) : '';
+  const surname = member.lastName ? surnameKey(member.lastName) : '';
   if (!state || !surname) return;
   const bucket = indexOf(members).byStateSurname.get(state)?.get(surname);
   if (!bucket || bucket.length === 0) return;

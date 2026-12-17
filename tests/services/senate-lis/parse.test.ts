@@ -33,6 +33,33 @@ const AMENDMENT = fixture('vote-amendment.xml');
 const ROLLOVER_116 = fixture('menu-116-2-rollover.xml');
 const ROLLOVER_112 = fixture('menu-112-2-rollover.xml');
 const DECEMBER_118 = fixture('menu-118-1-december.xml');
+/**
+ * Votes on several matters at once, trimmed from live senate.gov captures (2026-12-17):
+ * en bloc rows (`<en_bloc><matter>`) beside an ordinary neighbour, motions whose
+ * `<question>` nests several `<measure>`s, and the vote records of two of them, each
+ * repeating `<document>`/`<amendment>` once per matter (rosters cut to four members).
+ */
+const EN_BLOC_MENU_119 = fixture('menu-119-1-en-bloc.xml');
+const EN_BLOC_MENU_116 = fixture('menu-116-1-en-bloc.xml');
+const EN_BLOC_VOTE_116 = fixture('vote-116-1-en-bloc.xml');
+const MEASURES_MENU_106 = fixture('menu-106-2-measures.xml');
+const MEASURES_VOTE_106 = fixture('vote-106-2-measures.xml');
+const MEASURES_MENU_110 = fixture('menu-110-1-measures.xml');
+const MEASURES_VOTE_110 = fixture('vote-110-1-measures.xml');
+/**
+ * Three rows of the 105th Congress's first-session menu, the one LIS menu (of the 38
+ * published, captured 2026-12-17) that wraps its citations in an HTML anchor: 274 has
+ * an anchored `<issue>` and an anchored measure in its `<question>`, 273 an anchored
+ * `<issue>` alone, and 279 neither.
+ */
+const ANCHORS_MENU_105 = fixture('menu-105-1-anchors.xml');
+/**
+ * 115/2 vote 274 (captured 2026-12-17), a 47-47 tie the Vice President broke: roster cut
+ * to four members and the tally to 2-2, `<tie_breaker>` as published.
+ */
+const TIE_BREAKER_VOTE_115 = fixture('vote-115-2-tie-breaker.xml');
+/** 116/1 vote 179 decided these twenty joint resolutions, in menu order. */
+const SJRES_179 = [27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48];
 
 /** `voteNumber` → `voteDateIso` for a whole menu. */
 const resolvedDates = (xml: string) =>
@@ -95,6 +122,92 @@ describe('parseVoteMenu', () => {
 
   it('throws when the root element is missing', () => {
     expect(() => parseVoteMenu('<not_a_vote_menu/>')).toThrow(/vote_summary/);
+  });
+});
+
+describe('parseVoteMenu — citations the 105th Congress menu wraps in an anchor', () => {
+  const rows = parseVoteMenu(ANCHORS_MENU_105);
+  const row = (voteNumber: number) => rows.find((r) => r.voteNumber === voteNumber);
+  /** A one-row 105/1 menu of this row body, serialized with its key order. */
+  const parsedRow = (body: string) => JSON.stringify(parseVoteMenu(menuXml(body, 105, 1)));
+
+  it('reads the issue and the question’s measure from their anchors on 105/1 vote 274', () => {
+    expect(row(274)).toEqual({
+      chamber: 'senate',
+      voteNumber: 274,
+      yeas: 51,
+      nays: 48,
+      voteDate: '09-Oct',
+      voteDateIso: '1997-10-09',
+      issue: 'S. 25',
+      question: 'On the Cloture Motion',
+      measure: 'S.Amdt. 1258',
+      result: 'Rejected',
+      title:
+        'cloture motion re: amdt no. 1258 to s.25; To guarantee that contributions to Federal political campaigns are voluntary.',
+      billType: 's',
+      billNumber: 25,
+      amendmentType: 'samdt',
+      amendmentNumber: 1258,
+    });
+  });
+
+  it('reads an anchored issue beside a plain question on 105/1 vote 273', () => {
+    expect(row(273)).toMatchObject({
+      issue: 'S. 25',
+      question: 'On the Cloture Motion',
+      billType: 's',
+      billNumber: 25,
+    });
+    expect(row(273)).not.toHaveProperty('measure');
+    expect(row(273)).not.toHaveProperty('amendmentType');
+  });
+
+  it('parses an unanchored row of the same menu as before (105/1 vote 279)', () => {
+    expect(row(279)).toMatchObject({ issue: 'PN511', nominationNumber: 'PN511' });
+    expect(row(279)).not.toHaveProperty('measure');
+  });
+
+  it('parses an anchored row exactly as the same row written with <issue> text and <measure>', () => {
+    const tail = '<result>Rejected</result>';
+    expect(
+      parsedRow(
+        `<issue><A HREF="http://thomas.loc.gov/cgi-bin/bdquery/z?d105:SN00025:">S. 25</A></issue><question>On the Cloture Motion <A HREF="http://thomas.loc.gov/cgi-bin/bdquery/z?d105:SP01258:">S.Amdt. 1258</A></question>${tail}`,
+      ),
+    ).toBe(
+      parsedRow(
+        `<issue>S. 25</issue><question>On the Cloture Motion <measure>S.Amdt. 1258</measure></question>${tail}`,
+      ),
+    );
+  });
+
+  it('reads anchors inside an en bloc matter, and lists several anchored measures as matters', () => {
+    const [enBloc] = parseVoteMenu(
+      menuXml(
+        '<en_bloc><matter><issue><A HREF="x">S. 1</A></issue><question>On the Amendment <A HREF="y">S.Amdt. 7</A></question><result>Agreed to</result></matter></en_bloc>',
+      ),
+    );
+    expect(enBloc!.matters).toEqual([
+      {
+        issue: 'S. 1',
+        question: 'On the Amendment',
+        measure: 'S.Amdt. 7',
+        result: 'Agreed to',
+        billType: 's',
+        billNumber: 1,
+        amendmentType: 'samdt',
+        amendmentNumber: 7,
+      },
+    ]);
+
+    const [several] = parseVoteMenu(
+      menuXml(
+        '<issue><A HREF="x">H.R. 4810</A></issue><question>On the Motion <A HREF="y">S.Amdt. 3864</A><A HREF="z">S.Amdt. 3865</A></question>',
+      ),
+    );
+    expect(several!.matters!.map((m) => m.measure)).toEqual(['S.Amdt. 3864', 'S.Amdt. 3865']);
+    expect(several).toMatchObject({ issue: 'H.R. 4810', question: 'On the Motion' });
+    expectNoIdentifiers(several);
   });
 });
 
@@ -316,6 +429,87 @@ describe('parseRollCallVote — amendment vote (populated amendment, partial doc
 
   it('keeps a partial document block (type present, identifiers empty)', () => {
     expect(vote.document).toEqual({ congress: 118, type: 'S.Amdt.' });
+  });
+});
+
+describe('parseRollCallVote — the amendment an amendment amends', () => {
+  /** Trimmed from live senate.gov vote_111_2_00246.xml (2026-12-17). */
+  const AMDT_4677 =
+    '<document><document_congress>111</document_congress><document_type/><document_number/><document_name/><document_title/><document_short_title/></document><amendment><amendment_number>S.Amdt. 4677</amendment_number><amendment_to_amendment_number>S.Amdt. 4674</amendment_to_amendment_number><amendment_to_document_number>H.R. 3081</amendment_to_document_number><amendment_to_document_short_title>Department of State, Foreign Operations, and Related Programs Appropriations Act, 2010</amendment_to_document_short_title><amendment_purpose>To extend funding at the level provided until February 4, 2011.</amendment_purpose></amendment>';
+
+  it('names the amendment S.Amdt. 4677 amends on 111/2 vote 246, in the feed’s order', () => {
+    const { vote } = parseRollCallVote(detailXml(AMDT_4677, 111, 2, 246));
+    expect(vote.amendment).toEqual({
+      number: 'S.Amdt. 4677',
+      toAmendmentNumber: 'S.Amdt. 4674',
+      toDocumentNumber: 'H.R. 3081',
+      toDocumentShortTitle:
+        'Department of State, Foreign Operations, and Related Programs Appropriations Act, 2010',
+      purpose: 'To extend funding at the level provided until February 4, 2011.',
+    });
+    expect(Object.keys(vote.amendment!)).toEqual([
+      'number',
+      'toAmendmentNumber',
+      'toDocumentNumber',
+      'toDocumentShortTitle',
+      'purpose',
+    ]);
+    /** The parsed identifiers stay the voted amendment's (issue #133). */
+    expect(vote).toMatchObject({
+      amendmentType: 'samdt',
+      amendmentNumber: 4677,
+      billType: 'hr',
+      billNumber: 3081,
+    });
+  });
+
+  it('names a third-degree chain, and leaves an empty link out', () => {
+    const { vote } = parseRollCallVote(
+      detailXml(
+        '<amendment><amendment_number>S.Amdt. 2358</amendment_number><amendment_to_amendment_number>S.Amdt. 2355</amendment_to_amendment_number><amendment_to_amendment_to_amendment_number>S.Amdt. 2327</amendment_to_amendment_to_amendment_number><amendment_to_document_number>H.R. 2669</amendment_to_document_number></amendment>',
+      ),
+    );
+    expect(vote.amendment).toEqual({
+      number: 'S.Amdt. 2358',
+      toAmendmentNumber: 'S.Amdt. 2355',
+      toAmendmentToAmendmentNumber: 'S.Amdt. 2327',
+      toDocumentNumber: 'H.R. 2669',
+    });
+    expect(vote.amendmentNumber).toBe(2358);
+    /** Vote 336's record publishes both links empty. */
+    expect(parseRollCallVote(AMENDMENT).vote.amendment).not.toHaveProperty('toAmendmentNumber');
+    expect(parseRollCallVote(AMENDMENT).vote.amendment).not.toHaveProperty(
+      'toAmendmentToAmendmentNumber',
+    );
+  });
+});
+
+describe('parseRollCallVote — the vote that broke a tie', () => {
+  it('names who broke the 115/2 vote 274 tie and how they voted', () => {
+    const { vote, members } = parseRollCallVote(TIE_BREAKER_VOTE_115);
+    expect(vote.tieBreaker).toEqual({ byWhom: 'Vice President', vote: 'Yea' });
+    expect(vote.count).toEqual({ yeas: 2, nays: 2, present: 0, absent: 0 });
+    /** The tie-breaking vote is no senator's: the roster stays the four members. */
+    expect(members).toHaveLength(4);
+  });
+
+  it('leaves it out when the record publishes the block empty', () => {
+    for (const xml of [
+      CLOTURE,
+      AMENDMENT,
+      MEASURES_VOTE_106,
+      MEASURES_VOTE_110,
+      EN_BLOC_VOTE_116,
+    ]) {
+      expect(parseRollCallVote(xml).vote).not.toHaveProperty('tieBreaker');
+    }
+  });
+
+  it('keeps whichever half the record publishes', () => {
+    const { vote } = parseRollCallVote(
+      detailXml('<tie_breaker><by_whom>Vice President</by_whom><tie_breaker_vote/></tie_breaker>'),
+    );
+    expect(vote.tieBreaker).toEqual({ byWhom: 'Vice President' });
   });
 });
 
@@ -672,6 +866,404 @@ describe('parseVoteMenu and parseRollCallVote — parsed identifiers (issue #133
     expect(parseBillIdentifier('S.Amdt. 1')).toBeUndefined();
     expect(parseBillIdentifier('PN117')).toBeUndefined();
     expect(parseBillIdentifier('S. 1.5')).toBeUndefined();
+  });
+});
+
+describe('parseVoteMenu and parseRollCallVote — single-matter votes carry no matters (issue #149)', () => {
+  it('leaves every row of the single-matter menus without a matters key', () => {
+    for (const xml of [MENU, ROLLOVER_116, ROLLOVER_112, DECEMBER_118]) {
+      for (const row of parseVoteMenu(xml)) expect(row).not.toHaveProperty('matters');
+    }
+  });
+
+  it('keeps the menu row and vote record field order of a single-matter amendment vote', () => {
+    expect(Object.keys(parseVoteMenu(MENU)[2]!)).toEqual([
+      'chamber',
+      'voteNumber',
+      'yeas',
+      'nays',
+      'voteDate',
+      'voteDateIso',
+      'issue',
+      'question',
+      'measure',
+      'result',
+      'title',
+      'billType',
+      'billNumber',
+      'amendmentType',
+      'amendmentNumber',
+    ]);
+    expect(Object.keys(parseRollCallVote(AMENDMENT).vote)).toEqual([
+      'chamber',
+      'congress',
+      'session',
+      'voteNumber',
+      'count',
+      'voteDate',
+      'modifyDate',
+      'question',
+      'voteQuestionText',
+      'voteTitle',
+      'voteResult',
+      'voteResultText',
+      'voteDocumentText',
+      'majorityRequirement',
+      'document',
+      'amendment',
+      'billType',
+      'billNumber',
+      'amendmentType',
+      'amendmentNumber',
+    ]);
+  });
+
+  it('leaves the cloture vote record (one <document>, one empty <amendment>) without matters', () => {
+    const { vote } = parseRollCallVote(CLOTURE);
+    expect(vote).not.toHaveProperty('matters');
+    expect(vote.document).toMatchObject({ name: 'PN1020' });
+  });
+});
+
+/** A one-row menu whose row holds an `<en_bloc>` of these `<matter>` bodies. */
+const enBlocMenu = (matters: string[], rowBody = '') =>
+  menuXml(`${rowBody}<en_bloc>${matters.map((m) => `<matter>${m}</matter>`).join('')}</en_bloc>`);
+const pnMatter = (n: number, question = 'On the Nomination', result = 'Confirmed') =>
+  `<issue>PN${n}</issue><question>${question}</question><result>${result}</result>`;
+
+describe('parseVoteMenu — matters of en bloc and multi-amendment rows (issue #149)', () => {
+  it('lists each en bloc matter of 119/1 vote 522 in menu order and hoists the shared question and result', () => {
+    const [row, neighbour] = parseVoteMenu(EN_BLOC_MENU_119);
+    expect(row).toMatchObject({
+      voteNumber: 522,
+      question: 'On the Cloture Motion',
+      result: 'Rejected',
+      yeas: 51,
+      nays: 48,
+    });
+    expect(row!.matters).toHaveLength(48);
+    expect(row!.matters!.slice(0, 2)).toEqual([
+      {
+        issue: 'PN25-28',
+        question: 'On the Cloture Motion',
+        result: 'Rejected',
+        nominationNumber: 'PN25-28',
+      },
+      {
+        issue: 'PN12-19',
+        question: 'On the Cloture Motion',
+        result: 'Rejected',
+        nominationNumber: 'PN12-19',
+      },
+    ]);
+    expect(row!.matters!.at(-1)).toMatchObject({ issue: 'PN55-25', nominationNumber: 'PN55-25' });
+    for (const matter of row!.matters!) {
+      expect(matter).toMatchObject({ question: 'On the Cloture Motion', result: 'Rejected' });
+      expect(matter.nominationNumber).toBe(matter.issue);
+    }
+    for (const key of ['issue', 'measure', 'document', 'amendment']) {
+      expect(row).not.toHaveProperty(key);
+    }
+    expectNoIdentifiers(row);
+    expect(neighbour).toMatchObject({ voteNumber: 521 });
+    expect(neighbour).not.toHaveProperty('matters');
+  });
+
+  it('carries billType sjres and each joint resolution number on the twenty matters of 116/1 vote 179', () => {
+    const rows = parseVoteMenu(EN_BLOC_MENU_116);
+    const row = rows.find((r) => r.voteNumber === 179)!;
+    expect(row).toMatchObject({ question: 'On the Joint Resolution', result: 'Passed' });
+    expect(row.matters!.map((m) => [m.issue, m.billType, m.billNumber])).toEqual(
+      SJRES_179.map((n) => [`S.J.Res. ${n}`, 'sjres', n]),
+    );
+    expectNoIdentifiers(row);
+    for (const neighbour of rows.filter((r) => r.voteNumber !== 179)) {
+      expect(neighbour).not.toHaveProperty('matters');
+    }
+  });
+
+  it('lists each nested <measure> of 106/2 vote 199 with its amendment and the row’s bill', () => {
+    const rows = parseVoteMenu(MEASURES_MENU_106);
+    const row = rows.find((r) => r.voteNumber === 199)!;
+    expect(row).toMatchObject({
+      issue: 'H.R. 4810',
+      question: 'On the Motion',
+      result: 'Rejected',
+    });
+    expect(row.matters).toEqual([
+      {
+        measure: 'S.Amdt. 3864',
+        billType: 'hr',
+        billNumber: 4810,
+        amendmentType: 'samdt',
+        amendmentNumber: 3864,
+      },
+      {
+        measure: 'S.Amdt. 3865',
+        billType: 'hr',
+        billNumber: 4810,
+        amendmentType: 'samdt',
+        amendmentNumber: 3865,
+      },
+    ]);
+    expect(row).not.toHaveProperty('measure');
+    expectNoIdentifiers(row);
+    for (const neighbour of rows.filter((r) => r.voteNumber !== 199)) {
+      expect(neighbour).not.toHaveProperty('matters');
+    }
+  });
+
+  it('lists two and three measures on 110/1 votes 262 and 335', () => {
+    const rows = parseVoteMenu(MEASURES_MENU_110);
+    const measuresOf = (voteNumber: number) =>
+      rows
+        .find((r) => r.voteNumber === voteNumber)!
+        .matters!.map((m) => [m.measure, m.amendmentNumber, m.billType, m.billNumber]);
+    expect(measuresOf(262)).toEqual([
+      ['S.Amdt. 2356', 2356, 'hr', 2669],
+      ['S.Amdt. 2358', 2358, 'hr', 2669],
+    ]);
+    expect(measuresOf(335)).toEqual([
+      ['S.Amdt. 2812', 2812, 'hr', 3074],
+      ['S.Amdt. 2813', 2813, 'hr', 3074],
+      ['S.Amdt. 2814', 2814, 'hr', 3074],
+    ]);
+    expect(rows.find((r) => r.voteNumber === 263)).not.toHaveProperty('matters');
+    for (const voteNumber of [262, 335]) {
+      expect(rows.find((r) => r.voteNumber === voteNumber)).toMatchObject({
+        issue: voteNumber === 262 ? 'H.R. 2669' : 'H.R. 3074',
+      });
+    }
+  });
+
+  it('keeps a row’s own question and result over the matters’ shared ones', () => {
+    const [row] = parseVoteMenu(
+      enBlocMenu(
+        [pnMatter(1), pnMatter(2)],
+        '<question>On the Motion</question><result>Agreed to</result>',
+      ),
+    );
+    expect(row).toMatchObject({ question: 'On the Motion', result: 'Agreed to' });
+    expect(row!.matters!.map((m) => m.result)).toEqual(['Confirmed', 'Confirmed']);
+  });
+
+  it('hoists only the value every matter shares', () => {
+    const [differentResults] = parseVoteMenu(
+      enBlocMenu([pnMatter(1), pnMatter(2, 'On the Nomination', 'Rejected')]),
+    );
+    expect(differentResults).toMatchObject({ question: 'On the Nomination' });
+    expect(differentResults).not.toHaveProperty('result');
+
+    const [differentQuestions] = parseVoteMenu(
+      enBlocMenu([pnMatter(1), pnMatter(2, 'On the Cloture Motion')]),
+    );
+    expect(differentQuestions).toMatchObject({ result: 'Confirmed' });
+    expect(differentQuestions).not.toHaveProperty('question');
+
+    /** A matter with no question or result of its own leaves the row's values unknown. */
+    const [partial] = parseVoteMenu(enBlocMenu([pnMatter(1), '<issue>PN2</issue>']));
+    expect(partial).not.toHaveProperty('question');
+    expect(partial).not.toHaveProperty('result');
+    expect(partial!.matters![1]).toEqual({ issue: 'PN2', nominationNumber: 'PN2' });
+  });
+
+  it('lists a lone <matter> as a one-entry matters array', () => {
+    const [row] = parseVoteMenu(enBlocMenu([pnMatter(416)]));
+    expect(row!.matters).toEqual([
+      {
+        issue: 'PN416',
+        question: 'On the Nomination',
+        result: 'Confirmed',
+        nominationNumber: 'PN416',
+      },
+    ]);
+    expectNoIdentifiers(row);
+  });
+
+  it('keeps a row-level issue beside its en bloc matters without parsing identifiers from it', () => {
+    const [row] = parseVoteMenu(
+      menuXml('<issue>H.R. 1</issue><en_bloc><matter><issue>PN416-9</issue></matter></en_bloc>'),
+    );
+    expect(row).toMatchObject({ issue: 'H.R. 1' });
+    expect(row!.matters).toEqual([{ issue: 'PN416-9', nominationNumber: 'PN416-9' }]);
+    expectNoIdentifiers(row);
+  });
+
+  it('lists every matter of an en bloc row past the largest the feed has published (107)', () => {
+    const numbers = Array.from({ length: 150 }, (_, i) => i + 1);
+    const [row] = parseVoteMenu(enBlocMenu(numbers.map((n) => pnMatter(n))));
+    expect(row!.matters!.map((m) => m.nominationNumber)).toEqual(numbers.map((n) => `PN${n}`));
+    expect(row).toMatchObject({ question: 'On the Nomination', result: 'Confirmed' });
+  });
+});
+
+describe('parseRollCallVote — matters of multi-matter vote records (issue #149)', () => {
+  it('pairs each <document> of 116/1 vote 179 with its empty <amendment>, in the record’s order', () => {
+    const { vote, members } = parseRollCallVote(EN_BLOC_VOTE_116);
+    expect(vote.matters).toHaveLength(20);
+    /** The record lists the matters in reverse menu order; the parser keeps the feed's order. */
+    expect(vote.matters!.map((m) => [m.document?.name, m.billType, m.billNumber])).toEqual(
+      SJRES_179.toReversed().map((n) => [`S.J.Res. ${n}`, 'sjres', n]),
+    );
+    expect(vote.matters![0]).toEqual({
+      document: {
+        congress: 116,
+        type: 'S.J.Res.',
+        number: '48',
+        name: 'S.J.Res. 48',
+        title:
+          'A joint resolution providing for congressional disapproval of the proposed transfer to the United Arab Emirates certain defense articles and services.',
+      },
+      billType: 'sjres',
+      billNumber: 48,
+    });
+    for (const matter of vote.matters!) expect(matter).not.toHaveProperty('amendment');
+    expect(vote.document).toBeUndefined();
+    expect(vote.amendment).toBeUndefined();
+    expectNoIdentifiers(vote);
+    expect(members).toHaveLength(4);
+  });
+
+  it('names the same matters on the record as on the 116/1 vote 179 menu row', () => {
+    const row = parseVoteMenu(EN_BLOC_MENU_116).find((r) => r.voteNumber === 179)!;
+    const { vote } = parseRollCallVote(EN_BLOC_VOTE_116);
+    expect(new Set(vote.matters!.map((m) => m.document?.name))).toEqual(
+      new Set(row.matters!.map((m) => m.issue)),
+    );
+  });
+
+  it('lists the two amendments and then the bill of 106/2 vote 199', () => {
+    const { vote } = parseRollCallVote(MEASURES_VOTE_106);
+    const toBill =
+      'A bill to provide for reconciliation pursuant to section 103(a)(1) of the concurrent resolution on the budget for fiscal year 2001. Marriage Tax Penalty Relief Reconciliation Act of 2000';
+    expect(vote.matters).toEqual([
+      {
+        amendment: {
+          number: 'S.Amdt. 3864',
+          toDocumentNumber: 'H.R. 4810',
+          toDocumentShortTitle: toBill,
+          purpose:
+            'To amend the Internal Revenue Code of 1986 to provide marriage tax relief by adjusting the standard deduction, 15-percent and 28-percent rate brackets, and earned income credit, and for other purposes.',
+        },
+        billType: 'hr',
+        billNumber: 4810,
+        amendmentType: 'samdt',
+        amendmentNumber: 3864,
+      },
+      {
+        amendment: {
+          number: 'S.Amdt. 3865',
+          toAmendmentNumber: 'S.Amdt. 3863',
+          toDocumentNumber: 'H.R. 4810',
+          toDocumentShortTitle: toBill,
+          purpose: 'To strike sunset provision.',
+        },
+        billType: 'hr',
+        billNumber: 4810,
+        amendmentType: 'samdt',
+        amendmentNumber: 3865,
+      },
+      {
+        document: {
+          type: 'H.R.',
+          number: '4810',
+          name: 'H.R. 4810',
+          title:
+            'A bill to provide for reconciliation pursuant to section 103(a)(1) of the concurrent resolution on the budget for fiscal year 2001.',
+          shortTitle: toBill,
+        },
+        billType: 'hr',
+        billNumber: 4810,
+      },
+    ]);
+    expect(vote).toMatchObject({ question: 'On the Motion', voteResult: 'Motion Rejected' });
+    expectNoIdentifiers(vote);
+  });
+
+  it('lists both amendments of 110/1 vote 262', () => {
+    const { vote } = parseRollCallVote(MEASURES_VOTE_110);
+    expect(
+      vote.matters!.map((m) => [m.amendment?.number, m.amendment?.purpose, m.billNumber]),
+    ).toEqual([
+      ['S.Amdt. 2356', 'Relative to I. Lewis "Scooter" Libby.', 2669],
+      ['S.Amdt. 2358', 'Relative to illegal aliens qualifying for Social Security benefits.', 2669],
+    ]);
+    /** 2358 amends 2355, which amends 2327; 2356 amends 2327 directly. */
+    expect(
+      vote.matters!.map((m) => [
+        m.amendment?.toAmendmentNumber,
+        m.amendment?.toAmendmentToAmendmentNumber,
+        m.amendmentNumber,
+      ]),
+    ).toEqual([
+      ['S.Amdt. 2327', undefined, 2356],
+      ['S.Amdt. 2355', 'S.Amdt. 2327', 2358],
+    ]);
+    expect(vote.matters![0]!.amendment).not.toHaveProperty('toAmendmentToAmendmentNumber');
+  });
+
+  it('pairs one <document> with the first of two <amendment>s, giving two matters', () => {
+    const { vote } = parseRollCallVote(
+      detailXml(
+        '<document><document_type>S.</document_type><document_number>1</document_number><document_name>S. 1</document_name></document><amendment><amendment_number>S.Amdt. 1</amendment_number></amendment><amendment><amendment_number>S.Amdt. 2</amendment_number></amendment>',
+      ),
+    );
+    expect(vote.matters).toEqual([
+      {
+        document: { type: 'S.', number: '1', name: 'S. 1' },
+        amendment: { number: 'S.Amdt. 1' },
+        billType: 's',
+        billNumber: 1,
+        amendmentType: 'samdt',
+        amendmentNumber: 1,
+      },
+      { amendment: { number: 'S.Amdt. 2' }, amendmentType: 'samdt', amendmentNumber: 2 },
+    ]);
+    expectNoIdentifiers(vote);
+  });
+
+  it('reads the nominations of an en bloc record (trimmed from 119/1 vote 655)', () => {
+    const { vote } = parseRollCallVote(
+      detailXml(
+        '<document><document_type>PN</document_type><document_number>25-29</document_number><document_name>PN25-29</document_name></document><amendment><amendment_number/></amendment><document><document_type>PN</document_type><document_number>26-37</document_number><document_name>PN26-37</document_name></document><amendment><amendment_number/></amendment>',
+        119,
+        1,
+        655,
+      ),
+    );
+    expect(vote.matters!.map((m) => m.nominationNumber)).toEqual(['PN25-29', 'PN26-37']);
+  });
+
+  it('drops a pair empty on both sides, and omits matters when every pair is empty', () => {
+    const emptyPair =
+      '<document><document_type/><document_number/><document_name/></document><amendment><amendment_number/><amendment_purpose>No Statement of Purpose on File.</amendment_purpose></amendment>';
+    const { vote } = parseRollCallVote(
+      detailXml(
+        `<document><document_type>PN</document_type><document_number>7</document_number><document_name>PN7</document_name></document><amendment><amendment_number/></amendment>${emptyPair}`,
+      ),
+    );
+    expect(vote.matters).toEqual([
+      { document: { type: 'PN', number: '7', name: 'PN7' }, nominationNumber: 'PN7' },
+    ]);
+
+    const allEmpty = parseRollCallVote(detailXml(`${emptyPair}${emptyPair}`)).vote;
+    expect(allEmpty).not.toHaveProperty('matters');
+    expectNoIdentifiers(allEmpty);
+  });
+
+  it('pairs every <document>/<amendment> of a record past the largest the feed has published (107)', () => {
+    const numbers = Array.from({ length: 150 }, (_, i) => i + 1);
+    const { vote } = parseRollCallVote(
+      detailXml(
+        numbers
+          .map(
+            (n) =>
+              `<document><document_type>PN</document_type><document_number>${n}</document_number><document_name>PN${n}</document_name></document><amendment><amendment_number/></amendment>`,
+          )
+          .join(''),
+      ),
+    );
+    expect(vote.matters!.map((m) => m.nominationNumber)).toEqual(numbers.map((n) => `PN${n}`));
   });
 });
 

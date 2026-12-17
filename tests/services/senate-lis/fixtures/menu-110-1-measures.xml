@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?><vote_summary xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+
+  <congress>110</congress>
+  <session>1</session>
+  <congress_year>2007</congress_year>
+  <votes>
+    <vote>
+      <vote_number>00335</vote_number>
+      <vote_date>12-Sep</vote_date>
+      <issue>H.R. 3074</issue>
+      <question>On the Motion to Table
+        <measure>S.Amdt. 2812</measure>
+        <measure>S.Amdt. 2813</measure>
+        <measure>S.Amdt. 2814</measure>
+      </question>
+      <result>Agreed to</result>
+      <vote_tally>
+        <yeas>63</yeas>
+        <nays>32</nays>
+      </vote_tally>
+      <title>Motion to Table Coburn Amdt. No.2812,  Amdt. No.2813, and  Amdt. No.2814; To remove an unnecessary earmark for the International Peace Garden in Dunseith, North Dakota.</title>
+    </vote>
+    <vote>
+      <vote_number>00263</vote_number>
+      <vote_date>19-Jul</vote_date>
+      <issue>H.R. 2669</issue>
+      <question>On the Motion
+        <measure>S.Amdt. 2355</measure>
+      </question>
+      <result>Rejected</result>
+      <vote_tally>
+        <yeas>57</yeas>
+        <nays>40</nays>
+      </vote_tally>
+      <title>Motion to Waive CBA Ensign Amdt. No. 2355; To reduce document fraud, prevent identity theft, and preserve the integrity of the Social Security system, by ensuring that individuals are not able to receive Social Security benefits as a result of unlawful activity.</title>
+    </vote>
+    <vote>
+      <vote_number>00262</vote_number>
+      <vote_date>19-Jul</vote_date>
+      <issue>H.R. 2669</issue>
+      <question>On the Motion
+        <measure>S.Amdt. 2356</measure>
+        <measure>S.Amdt. 2358</measure>
+      </question>
+      <result>Rejected</result>
+      <vote_tally>
+        <yeas>53</yeas>
+        <nays>44</nays>
+      </vote_tally>
+      <title>Motion to Waive CBA Stabenow Amdt. No 2358; Relative to I. Lewis "Scooter" Libby.</title>
+    </vote>
+  </votes>
+</vote_summary>

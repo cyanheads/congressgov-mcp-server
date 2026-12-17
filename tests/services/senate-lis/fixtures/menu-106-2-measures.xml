@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?><vote_summary xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <congress>106</congress>
+  <session>2</session>
+  <congress_year>2000</congress_year>
+  <votes>
+    <vote>
+      <vote_number>00200</vote_number>
+      <vote_date>17-Jul</vote_date>
+      <issue>H.R. 4810</issue>
+      <question>On the Amendment
+        <measure>S.Amdt. 3863</measure>
+      </question>
+      <result>Rejected</result>
+      <vote_tally>
+        <yeas>46</yeas>
+        <nays>50</nays>
+      </vote_tally>
+      <title>Moynihan Amendment No. 3863; To provide a complete substitute.</title>
+    </vote>
+    <vote>
+      <vote_number>00199</vote_number>
+      <vote_date>17-Jul</vote_date>
+      <issue>H.R. 4810</issue>
+      <question>On the Motion
+        <measure>S.Amdt. 3864</measure>
+        <measure>S.Amdt. 3865</measure>
+      </question>
+      <result>Rejected</result>
+      <vote_tally>
+        <yeas>48</yeas>
+        <nays>47</nays>
+      </vote_tally>
+      <title>Roth Motion To Waive Byrd Rule On Sunset Strikes (S. Amdt. 3864 and S. Amdt. 3865) In H.R. 4810; A bill to provide for reconciliation pursuant to section 103(a)(1) of the concurrent resolution on the budget for fiscal year 2001.</title>
+    </vote>
+    <vote>
+      <vote_number>00198</vote_number>
+      <vote_date>17-Jul</vote_date>
+      <issue>H.R. 4810</issue>
+      <question>On the Motion
+         </question>
+      <result>Rejected</result>
+      <vote_tally>
+        <yeas>45</yeas>
+        <nays>49</nays>
+      </vote_tally>
+      <title>Feingold Motion to Commit H.R. 4810 to the Committee on Finance; A bill to provide for reconciliation pursuant to section 103(a)(1) of the concurrent resolution on the budget for fiscal year 2001.</title>
+    </vote>
+  </votes>
+</vote_summary>

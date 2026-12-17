@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?><vote_summary>
+<congress>105</congress>
+<session>1</session>
+<congress_year>1997</congress_year>
+<votes>
+<vote>
+<vote_number>00279</vote_number>
+<vote_date>27-Oct</vote_date>
+<issue>PN511</issue>
+<question>On the Nomination</question>
+<result>Confirmed</result>
+<vote_tally>
+<yeas>91</yeas>
+<nays>0</nays>
+</vote_tally>
+<title>nomination - algenon L. Marbley to be u.s. district judge</title>
+</vote>
+<vote>
+<vote_number>00274</vote_number>
+<vote_date>09-Oct</vote_date>
+<issue><A HREF="http://thomas.loc.gov/cgi-bin/bdquery/z?d105:SN00025:">S. 25</A></issue>
+<question>On the Cloture Motion <A HREF="http://thomas.loc.gov/cgi-bin/bdquery/z?d105:SP01258:">S.Amdt. 1258</A></question>
+<result>Rejected</result>
+<vote_tally>
+<yeas>51</yeas>
+<nays>48</nays>
+</vote_tally>
+<title>cloture motion re: amdt no. 1258 to s.25; To guarantee that contributions to Federal political campaigns are voluntary.</title>
+</vote>
+<vote>
+<vote_number>00273</vote_number>
+<vote_date>09-Oct</vote_date>
+<issue><A HREF="http://thomas.loc.gov/cgi-bin/bdquery/z?d105:SN00025:">S. 25</A></issue>
+<question>On the Cloture Motion</question>
+<result>Rejected</result>
+<vote_tally>
+<yeas>52</yeas>
+<nays>47</nays>
+</vote_tally>
+<title>cloture motion, s.25 as modified; A bill to reform the financing of Federal elections.</title>
+</vote>
+</votes>
+</vote_summary>

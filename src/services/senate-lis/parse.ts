@@ -7,16 +7,16 @@
  *
  * These functions are deliberately free of I/O so they can be exercised directly
  * against real feed fixtures — the feed has quirks (mixed-content `<question>` with
- * a nested `<measure>`, empty self-closing elements, single-element collapse) that
- * are easy to get wrong and worth pinning with tests.
+ * a nested `<measure>`, citations one menu wraps in an HTML anchor, empty self-closing
+ * elements, single-element collapse) that are easy to get wrong and worth pinning with tests.
  *
  * The feed's calendar facts live here too: the congress it starts at
  * (`SENATE_VOTE_FIRST_CONGRESS`) and the session a dated vote falls in
  * (`senateSessionForDate`), shared by the service and by tools that point at it.
  *
  * Parser config notes:
- * - `isArray` forces `<vote>` and `<member>` to arrays so a session/vote with a
- *   single entry doesn't collapse to an object.
+ * - `isArray` forces `<vote>`, `<member>`, and `<matter>` to arrays so a session, vote,
+ *   or en bloc row with a single entry doesn't collapse to an object.
  * - `parseTagValue: false` keeps every leaf a string; numbers are coerced
  *   explicitly so zero-padded roll numbers and empty `<present/>` tallies behave.
  *
@@ -37,9 +37,12 @@ import type {
   SenatePartyTotal,
   SenateVoteAmendment,
   SenateVoteDetail,
+  SenateVoteDetailMatter,
   SenateVoteDocument,
   SenateVoteIdentifiers,
+  SenateVoteMenuMatter,
   SenateVoteSummary,
+  SenateVoteTieBreaker,
 } from './types.js';
 
 const parser = new XMLParser({
@@ -47,7 +50,7 @@ const parser = new XMLParser({
   trimValues: true,
   parseTagValue: false,
   processEntities: true,
-  isArray: (name) => name === 'vote' || name === 'member',
+  isArray: (name) => name === 'vote' || name === 'member' || name === 'matter',
 });
 
 type XmlRecord = Record<string, unknown>;
@@ -79,6 +82,13 @@ function num(value: unknown): number {
 function toArray<T>(value: T | T[] | undefined | null): T[] {
   if (value == null) return [];
   return Array.isArray(value) ? value : [value];
+}
+
+/** An element with children, or `undefined` for a leaf, an empty element, or a repeated one. */
+function record(value: unknown): XmlRecord | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as XmlRecord)
+    : undefined;
 }
 
 /**
@@ -146,16 +156,11 @@ function parseNominationIdentifier(value: string | undefined): string | undefine
   return match ? `PN${match[1]}` : undefined;
 }
 
+/** The identifiers of a menu row, or one of its matters, that names one measure. */
 function menuIdentifiers(
-  vote: XmlRecord,
   issue: string | undefined,
   measure: string | undefined,
 ): SenateVoteIdentifiers {
-  const hasMultipleMeasures =
-    typeof vote.question === 'object' &&
-    vote.question !== null &&
-    Array.isArray((vote.question as XmlRecord).measure);
-  if (vote.en_bloc !== undefined || Array.isArray(vote.issue) || hasMultipleMeasures) return {};
   const amendment = parseAmendmentIdentifier(measure) ?? parseAmendmentIdentifier(issue);
   const bill = parseBillIdentifier(issue);
   if (amendment || bill) return { ...bill, ...amendment };
@@ -299,6 +304,22 @@ function resolveSessionDates(
 }
 
 /**
+ * The 105th Congress's first-session menu wraps its citations in an HTML anchor: the
+ * whole `<issue>` (`<issue><A HREF="…">S. 25</A></issue>`), and in a question the
+ * amendment other menus nest as `<measure>` ("On the Cloture Motion <A HREF="…">S.Amdt.
+ * 1258</A>"). Attributes are dropped, so the anchor surfaces as an `A` child holding the
+ * citation, read exactly where the plain element would be.
+ */
+function issueText(issue: unknown): string | undefined {
+  return opt(record(issue)?.A ?? issue);
+}
+
+/** A question's nested `<measure>`, or the anchor standing in for it (see `issueText`). */
+function nestedMeasures(question: XmlRecord | undefined): unknown {
+  return question?.measure ?? question?.A;
+}
+
+/**
  * Menu `<question>` is mixed content: plain text for most votes, but amendment
  * votes nest a `<measure>` ("On the Amendment <measure>S.Amdt. 3331</measure>").
  * fast-xml-parser surfaces the latter as `{ '#text', measure }`.
@@ -308,7 +329,7 @@ function questionParts(question: unknown): { question?: string; measure?: string
   if (typeof question === 'string') return defined({ question: opt(question) });
   if (typeof question === 'object') {
     const obj = question as XmlRecord;
-    return defined({ question: opt(obj['#text']), measure: opt(obj.measure) });
+    return defined({ question: opt(obj['#text']), measure: opt(nestedMeasures(obj)) });
   }
   return {};
 }
@@ -331,7 +352,17 @@ export function parseVoteMenu(xml: string): SenateVoteSummary[] {
 
   return votes.map((vote, index): SenateVoteSummary => {
     const { question, measure } = questionParts(vote.question);
-    const issue = opt(vote.issue);
+    const issue = issueText(vote.issue);
+    const measures = nestedMeasures(record(vote.question));
+    const matters =
+      vote.en_bloc !== undefined
+        ? enBlocMatters(vote.en_bloc)
+        : Array.isArray(measures)
+          ? measureMatters(measures, issue)
+          : undefined;
+    /** A row deciding several matters names no single one (#133); its matters carry them. */
+    const singleMatter =
+      vote.en_bloc === undefined && !Array.isArray(vote.issue) && !Array.isArray(measures);
     const tally = (vote.vote_tally ?? {}) as XmlRecord;
     return {
       chamber: 'senate',
@@ -342,14 +373,58 @@ export function parseVoteMenu(xml: string): SenateVoteSummary[] {
         voteDate: voteDates[index],
         voteDateIso: resolvedDates[index],
         issue,
-        question,
+        question: question ?? sharedValue(matters, 'question'),
         measure,
-        result: opt(vote.result),
+        result: opt(vote.result) ?? sharedValue(matters, 'result'),
         title: opt(vote.title),
+        matters,
       }),
-      ...menuIdentifiers(vote, issue, measure),
+      ...(singleMatter ? menuIdentifiers(issue, measure) : {}),
     };
   });
+}
+
+/** One matter per `<measure>` a row's question nests, each read against the row's issue. */
+function measureMatters(
+  measures: unknown[],
+  issue: string | undefined,
+): SenateVoteMenuMatter[] | undefined {
+  const matters = measures.flatMap((node) => {
+    const measure = opt(node);
+    return measure ? [{ measure, ...menuIdentifiers(issue, measure) }] : [];
+  });
+  return matters.length > 0 ? matters : undefined;
+}
+
+/** The `<matter>`s of an en bloc row in menu order, each with the identifiers its issue names. */
+function enBlocMatters(enBloc: unknown): SenateVoteMenuMatter[] | undefined {
+  const matters = toArray(record(enBloc)?.matter).flatMap((node) => {
+    const matter = record(node);
+    if (!matter) return [];
+    const issue = issueText(matter.issue);
+    const { question, measure } = questionParts(matter.question);
+    return [
+      {
+        ...defined({ issue, question, measure, result: opt(matter.result) }),
+        ...menuIdentifiers(issue, measure),
+      },
+    ];
+  });
+  return matters.length > 0 ? matters : undefined;
+}
+
+/**
+ * The `question` or `result` every matter of a row carries, when they all carry the
+ * same one; `undefined` when any matter lacks it or two differ.
+ */
+function sharedValue(
+  matters: SenateVoteMenuMatter[] | undefined,
+  key: 'question' | 'result',
+): string | undefined {
+  const first = matters?.[0]?.[key];
+  return first !== undefined && matters?.every((matter) => matter[key] === first)
+    ? first
+    : undefined;
 }
 
 function buildDocument(doc: XmlRecord): SenateVoteDocument | undefined {
@@ -376,11 +451,22 @@ function buildAmendment(amendment: XmlRecord): SenateVoteAmendment | undefined {
   return {
     number,
     ...defined({
+      toAmendmentNumber: opt(amendment.amendment_to_amendment_number),
+      toAmendmentToAmendmentNumber: opt(amendment.amendment_to_amendment_to_amendment_number),
       toDocumentNumber: opt(amendment.amendment_to_document_number),
       toDocumentShortTitle: opt(amendment.amendment_to_document_short_title),
       purpose: opt(amendment.amendment_purpose),
     }),
   };
+}
+
+/** The record's `<tie_breaker>`, or `undefined` when it publishes the block empty. */
+function buildTieBreaker(tieBreaker: XmlRecord): SenateVoteTieBreaker | undefined {
+  const built: SenateVoteTieBreaker = defined({
+    byWhom: opt(tieBreaker.by_whom),
+    vote: opt(tieBreaker.tie_breaker_vote),
+  });
+  return built.byWhom || built.vote ? built : undefined;
 }
 
 function buildMember(member: XmlRecord): SenateMemberVote {
@@ -409,14 +495,11 @@ export function parseRollCallVote(xml: string): ParsedRollCallVote {
   /** En bloc votes repeat `<document>`/`<amendment>`; never pick a single identifier from them. */
   const hasMultipleMatters =
     Array.isArray(root.document) || Array.isArray(root.amendment) || root.en_bloc !== undefined;
-  const document =
-    typeof root.document === 'object' && root.document !== null && !Array.isArray(root.document)
-      ? buildDocument(root.document as XmlRecord)
-      : undefined;
-  const amendment =
-    typeof root.amendment === 'object' && root.amendment !== null && !Array.isArray(root.amendment)
-      ? buildAmendment(root.amendment as XmlRecord)
-      : undefined;
+  const documentNode = record(root.document);
+  const amendmentNode = record(root.amendment);
+  const document = documentNode && buildDocument(documentNode);
+  const amendment = amendmentNode && buildAmendment(amendmentNode);
+  const tieBreakerNode = record(root.tie_breaker);
   const identifiers = hasMultipleMatters ? {} : detailIdentifiers(document, amendment);
   const membersNode = root.members as { member?: unknown } | undefined;
   const members = (toArray(membersNode?.member) as XmlRecord[]).map(buildMember);
@@ -442,13 +525,40 @@ export function parseRollCallVote(xml: string): ParsedRollCallVote {
       voteResultText: opt(root.vote_result_text),
       voteDocumentText: opt(root.vote_document_text),
       majorityRequirement: opt(root.majority_requirement),
+      tieBreaker: tieBreakerNode && buildTieBreaker(tieBreakerNode),
       document,
       amendment,
+      matters: detailMatters(root),
     }),
     ...identifiers,
   };
 
   return { vote, members };
+}
+
+/**
+ * The matters of a vote record that repeats `<document>`/`<amendment>`: the i-th of each
+ * paired, in the record's order, with a pair empty on both sides dropped. Each carries
+ * the identifiers a single-matter record built from its pair would. `undefined` when
+ * neither element repeats.
+ */
+function detailMatters(root: XmlRecord): SenateVoteDetailMatter[] | undefined {
+  if (!Array.isArray(root.document) && !Array.isArray(root.amendment)) return;
+  const documents = toArray(root.document);
+  const amendments = toArray(root.amendment);
+  const matters: SenateVoteDetailMatter[] = [];
+  for (let i = 0; i < Math.max(documents.length, amendments.length); i++) {
+    const documentNode = record(documents[i]);
+    const amendmentNode = record(amendments[i]);
+    const document = documentNode && buildDocument(documentNode);
+    const amendment = amendmentNode && buildAmendment(amendmentNode);
+    if (!document && !amendment) continue;
+    matters.push({
+      ...defined({ document, amendment }),
+      ...detailIdentifiers(document, amendment),
+    });
+  }
+  return matters.length > 0 ? matters : undefined;
 }
 
 /**

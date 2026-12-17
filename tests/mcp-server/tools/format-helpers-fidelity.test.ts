@@ -544,7 +544,7 @@ describe('#50 — Senate vote detail carries every upstream field', () => {
   it('keeps the curated header, tally, and document line', () => {
     expect(text).toContain('# Senate Vote 1 — Cloture Motion Agreed to (73-15)');
     expect(text).toContain('**Tally:** Yea 73 · Nay 15 · Present 0 · Not Voting 12');
-    expect(text).toContain('**Document:** PN — PN1020 — John A. Kazen, of Texas');
+    expect(text).toContain('**Document:** PN1020 — John A. Kazen, of Texas');
   });
 
   it('renders modifyDate, which the curated header never named', () => {
