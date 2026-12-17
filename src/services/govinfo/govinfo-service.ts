@@ -151,8 +151,8 @@ export class GovInfoService {
     ctx?: Context,
     options?: GovInfoTitlesOptions,
   ): Promise<Map<number, GovInfoHearingMeta>> {
-    const callerSignal = isNativeAbortSignal(ctx?.signal) ? ctx.signal : undefined;
-    const extraSignal = isNativeAbortSignal(options?.signal) ? options.signal : undefined;
+    const callerSignal = ctx?.signal;
+    const extraSignal = options?.signal;
     if (callerSignal?.aborted || extraSignal?.aborted) {
       throw requestCancelled('The GovInfo hearing titles lookup was cancelled.');
     }
@@ -642,22 +642,6 @@ function cloneTitleMap(
   const copy = new Map<number, GovInfoHearingMeta>();
   for (const [jacket, meta] of source) copy.set(jacket, { ...meta });
   return copy;
-}
-
-function isNativeAbortSignal(value: unknown): value is AbortSignal {
-  if (
-    typeof AbortSignal !== 'function' ||
-    typeof AbortSignal.prototype.throwIfAborted !== 'function' ||
-    !value
-  ) {
-    return false;
-  }
-  try {
-    AbortSignal.prototype.throwIfAborted.call(value);
-    return true;
-  } catch (error) {
-    return !(error instanceof TypeError);
-  }
 }
 
 let _service: GovInfoService | undefined;

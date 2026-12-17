@@ -16,12 +16,14 @@ import {
   congressErrorContracts,
   identityErrorContracts,
   invalidDateRangeErrorContract,
+  invalidFilterErrorContract,
   listEnrichment,
   listOrDetail,
   missingIdentityErrorContract,
   missingScopeErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
+  noticeOmittedWords,
   notifyIfNoMatches,
   pageLimitInput,
   validateDateTimeRange,
@@ -37,34 +39,83 @@ import {
 } from '@/services/congress-api/committee-roster.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 import type { Chamber } from '@/services/congress-api/types.js';
+import {
+  APOSTROPHE_CODE_POINTS,
+  type BoundedWords,
+  boundWords,
+} from '@/utils/text-normalization.js';
 
 // ── Client-side committee name filter ────────────────────────────────────────
 
-/** Normalize a string for matching: lowercase, strip punctuation/diacritics, collapse whitespace. */
-function normalizeForMatch(str: string): string {
+const COMBINING_MARK_RE = /\p{M}+/gu;
+/**
+ * A run of separators: characters other than letters and digits, plus every apostrophe
+ * form. U+02BC MODIFIER LETTER APOSTROPHE is a letter to Unicode, so without the second
+ * class it would join `childrenʼs` into one word where `children's` splits.
+ */
+const NON_WORD_RUN_RE = new RegExp(
+  `(?:[^\\p{L}\\p{N}]|[${Array.from(APOSTROPHE_CODE_POINTS, (cp) => String.fromCodePoint(cp)).join('')}])+`,
+  'gu',
+);
+
+/**
+ * Normalize a committee name or `filter` for matching: its lowercase letter and
+ * digit words, compatibility forms folded (`Ａrmed` reads `armed`, `ﬁnance` reads
+ * `finance`), every combining mark stripped, joined by single spaces. Any other
+ * character separates words, apostrophes and `_` included, so `Children's` reads
+ * `children s`. A value with no letter or digit reads as `''`.
+ */
+export function normalizeForMatch(str: string): string {
+  /**
+   * Strip combining marks before and after NFKD to keep normalization linear.
+   * Lowercasing follows NFKD, which can yield capitals (`㎒` reads `MHz`), and the
+   * last strip takes the marks NFKD and lowercasing add (`İ` lowercases to `i` + U+0307).
+   */
   return str
+    .replace(COMBINING_MARK_RE, '')
+    .normalize('NFKD')
     .toLowerCase()
-    .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
-    .replace(/[^\w\s]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(COMBINING_MARK_RE, '')
+    .split(NON_WORD_RUN_RE)
+    .filter(Boolean)
+    .join(' ');
 }
 
-/** Extract bigrams from a normalized string. */
-function bigrams(str: string): Set<string> {
-  const result = new Set<string>();
-  for (let i = 0; i < str.length - 1; i++) result.add(str.slice(i, i + 2));
-  return result;
+/**
+ * The most distinct words of a `filter`, or of a committee name given as
+ * `committeeCode`, that take part in matching — well above the words any
+ * committee name holds. Bounds the work one value costs.
+ */
+const MAX_MATCHED_WORDS = 32;
+
+/**
+ * The distinct normalized words of `value` in order of first appearance: the first
+ * `MAX_MATCHED_WORDS` take part in matching, and `omitted` counts the rest.
+ */
+function filterWords(value: string): BoundedWords {
+  return boundWords(normalizeForMatch(value).split(' ').filter(Boolean), MAX_MATCHED_WORDS);
 }
 
-/** Dice coefficient between two bigram sets. */
-function diceCoeff(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 && b.size === 0) return 1;
-  if (a.size === 0 || b.size === 0) return 0;
-  let intersection = 0;
-  for (const bg of a) if (b.has(bg)) intersection++;
-  return (2 * intersection) / (a.size + b.size);
+/** A normalized word and its character bigrams, for fuzzy matching. */
+type Word = { text: string; bigrams: Set<string> };
+
+function toWord(text: string): Word {
+  const bigrams = new Set<string>();
+  for (let i = 0; i < text.length - 1; i++) bigrams.add(text.slice(i, i + 2));
+  return { text, bigrams };
+}
+
+/**
+ * Bigram-Dice similarity of two words. A one-character word has no bigrams, so it is
+ * similar only to itself. Counting walks the smaller set, which bounds each
+ * comparison by the shorter word.
+ */
+function wordSimilarity(a: Word, b: Word): number {
+  if (a.bigrams.size === 0 || b.bigrams.size === 0) return a.text === b.text ? 1 : 0;
+  const [fewer, more] = a.bigrams.size <= b.bigrams.size ? [a, b] : [b, a];
+  let shared = 0;
+  for (const bigram of fewer.bigrams) if (more.bigrams.has(bigram)) shared++;
+  return (2 * shared) / (a.bigrams.size + b.bigrams.size);
 }
 
 const FUZZY_THRESHOLD = 0.5;
@@ -72,21 +123,23 @@ const FUZZY_MAX_RESULTS = 5;
 
 type ApiRecord = Record<string, unknown>;
 
+/** Filter a committee list by name, matching the `filterWords` of `filter`. */
+function filterCommittees<T extends ApiRecord>(items: T[], filter: string): T[] {
+  return matchCommittees(items, filterWords(filter).matched);
+}
+
 /**
- * Filter a committee list by name using a two-pass strategy:
- * 1. Primary: every token in `filter` appears in the normalized committee name.
- * 2. Fuzzy fallback (only when primary is empty): each query token must meet the
- *    bigram-Dice floor against a name token. Rank by mean token similarity, then
+ * Match a committee list against normalized words using a two-pass strategy:
+ * 1. Primary: every word appears in the normalized committee name.
+ * 2. Fuzzy fallback (only when primary is empty): each word must meet the
+ *    bigram-Dice floor against a name word. Rank by mean word similarity, then
  *    normalized name and system code, keeping at most five approximate matches.
  *
  * Never throws — no match returns an empty array.
  */
-function filterCommittees<T extends ApiRecord>(items: T[], filter: string): T[] {
-  const tokens = normalizeForMatch(filter).split(' ').filter(Boolean);
-  if (tokens.length === 0) return items;
-
-  const primary = primaryCommitteeMatches(items, tokens);
-  return primary.length > 0 ? primary : fuzzyCommitteeMatches(items, tokens);
+function matchCommittees<T extends ApiRecord>(items: T[], words: string[]): T[] {
+  const primary = primaryCommitteeMatches(items, words);
+  return primary.length > 0 ? primary : fuzzyCommitteeMatches(items, words);
 }
 
 function normalizedCommitteeName(item: ApiRecord): string {
@@ -102,13 +155,13 @@ function primaryCommitteeMatches<T extends ApiRecord>(items: T[], tokens: string
 }
 
 function fuzzyCommitteeMatches<T extends ApiRecord>(items: T[], tokens: string[]): T[] {
-  const queryBigrams = tokens.map(bigrams);
+  const queryWords = tokens.map(toWord);
   const scored = items
     .map((item) => {
       const name = normalizedCommitteeName(item);
-      const nameBigrams = name.split(' ').filter(Boolean).map(bigrams);
-      const tokenScores = queryBigrams.map((query) =>
-        Math.max(0, ...nameBigrams.map((candidate) => diceCoeff(query, candidate))),
+      const nameWords = name.split(' ').filter(Boolean).map(toWord);
+      const tokenScores = queryWords.map((query) =>
+        Math.max(0, ...nameWords.map((candidate) => wordSimilarity(query, candidate))),
       );
       const qualifies = tokenScores.every((score) => score >= FUZZY_THRESHOLD);
       const score = tokenScores.reduce((sum, value) => sum + value, 0) / tokenScores.length;
@@ -151,10 +204,12 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
     missingIdentityErrorContract,
     missingScopeErrorContract,
     invalidDateRangeErrorContract,
+    invalidFilterErrorContract,
     {
       code: JsonRpcErrorCode.ValidationError,
       reason: 'incompatible_chamber',
       retryable: false,
+      severity: 'notice',
       when: 'The nominations operation was requested for a committee outside the Senate chamber.',
       recovery:
         'Pass chamber set to senate or supply a Senate committee code to retrieve committee nominations.',
@@ -190,7 +245,7 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
       .string()
       .optional()
       .describe(
-        "Filter committee-list results by name (e.g., 'transportation', 'armed services'), for 'list' only; fuzzy-matched rows are labeled approximate.",
+        `Filter committee-list results by name (e.g., 'transportation', 'armed services'), for 'list' only. Case- and accent-insensitive, with compatibility forms such as fullwidth letters and ligatures folded; any character other than a letter or digit separates words, and every word must appear in the name, alone or inside a longer word ('ice' matches 'Justice'). Repeated words count once, and at most ${MAX_MATCHED_WORDS} distinct words are matched. When no name holds every word, up to ${FUZZY_MAX_RESULTS} names whose words closely match every filter word return, and fuzzy-matched rows are labeled approximate; if none comes close, the page is empty. Blank is unset; a value with no letter or digit is rejected.`,
       ),
     fromDateTime: z
       .string()
@@ -240,8 +295,17 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
           { field: 'committeeCode', operation: input.operation },
         );
       }
-      noticeIgnoredInputs(ctx, input.operation, { fromDateTime, toDateTime });
       const filter = normalizeOptionalString(input.filter);
+      const words = filter === undefined ? undefined : filterWords(filter);
+      if (words?.matched.length === 0) {
+        throw ctx.fail(
+          'invalid_filter',
+          `Filter '${filter}' contains no letter or digit to match against.`,
+          { field: 'filter', value: filter },
+        );
+      }
+      noticeIgnoredInputs(ctx, input.operation, { fromDateTime, toDateTime });
+      if (words) noticeOmittedWords(ctx, 'filter', words);
       const limit = clampPageLimit(ctx, input.limit);
       // When filtering, page through the complete scoped committee set before
       // matching client-side — the roster (455 House, 818 all chambers) exceeds
@@ -258,7 +322,9 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
             ctx,
           );
 
-      const matched = filter ? filterCommittees(result.data as ApiRecord[], filter) : result.data;
+      const matched = words
+        ? matchCommittees(result.data as ApiRecord[], words.matched)
+        : result.data;
       // The filtered set is matched against every fetched row, so it is paginated
       // here rather than upstream — `count` stays the full match total while `data`
       // carries only the caller's window. Resolves cyanheads/congressgov-mcp-server#44.
@@ -507,7 +573,9 @@ async function resolveCommittee(
     (row): row is NamedCommittee =>
       row.parent == null && typeof row.systemCode === 'string' && typeof row.name === 'string',
   );
-  const tokens = normalizeForMatch(value).split(' ').filter(Boolean);
+  const words = filterWords(value);
+  noticeOmittedWords(ctx, 'committeeCode', words);
+  const tokens = words.matched;
   const [first, ...remaining] = tokens;
   let matches = primaryCommitteeMatches(parents, tokens);
   let nameChamber = chamber;

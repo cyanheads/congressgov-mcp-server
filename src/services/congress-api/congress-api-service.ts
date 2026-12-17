@@ -241,23 +241,6 @@ function extractSubjectItems(container: ApiRecord): ApiRecord[] {
   return items;
 }
 
-function isNativeAbortSignal(value: unknown): value is AbortSignal {
-  if (
-    typeof AbortSignal !== 'function' ||
-    typeof AbortSignal.prototype.throwIfAborted !== 'function' ||
-    !value
-  ) {
-    return false;
-  }
-
-  try {
-    AbortSignal.prototype.throwIfAborted.call(value);
-    return true;
-  } catch (error) {
-    return !(error instanceof TypeError);
-  }
-}
-
 const MAX_ATTEMPTS = 3;
 const BASE_BACKOFF_MS = 1000;
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
@@ -281,10 +264,12 @@ const COMMITTEE_CODE_HINT =
 
 /**
  * `data.reason` + `data.recovery.hint` payloads matching the `errors[]` contract
- * declared on every tool (`congressErrorContracts` in tool-helpers). Spread into
- * the factory `data` so each failure is machine-readable on the wire.
+ * declared on every tool and every Congress.gov-backed resource
+ * (`congressErrorContracts` in tool-helpers). Spread into the factory `data` so
+ * each failure is machine-readable on the wire. The not-found payload is
+ * exported for the committee roster's own miss.
  */
-const NOT_FOUND_RECOVERY = {
+export const NOT_FOUND_RECOVERY = {
   reason: 'not_found',
   recovery: { hint: 'Use the list or browse operation to find valid identifiers, then retry.' },
 } as const;
@@ -1005,7 +990,6 @@ export class CongressApiService {
     const url = this.buildUrl(path, query);
     const operation = `CongressApiService GET ${path}`;
     const requestContext = this.getRequestContext(ctx, operation);
-    const signal = this.getAbortSignal(ctx);
 
     return withCallBudget(
       async (attempt) => {
@@ -1034,7 +1018,7 @@ export class CongressApiService {
         baseDelayMs: BASE_BACKOFF_MS,
         maxRetries: MAX_ATTEMPTS - 1,
         isTransient: (error: unknown) => this.isRetryableError(error),
-        ...(signal ? { signal } : {}),
+        ...(ctx ? { signal: ctx.signal } : {}),
       },
     );
   }
@@ -1162,11 +1146,6 @@ export class CongressApiService {
       operation,
       ...(ctx ? { parentContext: ctx } : {}),
     });
-  }
-
-  private getAbortSignal(ctx?: Context): AbortSignal | undefined {
-    const signal = ctx?.signal;
-    return isNativeAbortSignal(signal) ? signal : undefined;
   }
 
   private async fetchResponse(

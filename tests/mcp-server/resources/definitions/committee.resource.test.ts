@@ -10,7 +10,8 @@ import { jsonResponse } from '../../../helpers/budget-fixtures.js';
 import { committeeListRoutes, losingRow } from '../../../helpers/committee-lists.js';
 import { resourcesReader } from '../../../helpers/resources-read.js';
 
-vi.mock('@/services/congress-api/congress-api-service.js', () => ({
+vi.mock('@/services/congress-api/congress-api-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/congress-api/congress-api-service.js')>()),
   getCongressApi: vi.fn(),
   initCongressApi: vi.fn(),
 }));
@@ -24,12 +25,14 @@ vi.mock('@/config/server-config.js', () => ({
 
 import { committeeResource } from '@/mcp-server/resources/definitions/committee.resource.js';
 import { committeeLookupTool } from '@/mcp-server/tools/definitions/committee-lookup.tool.js';
-import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
+/** `CongressApiService` is the real client, for the cases where the requests a read spends are under test. */
+import {
+  CongressApiService,
+  getCongressApi,
+} from '@/services/congress-api/congress-api-service.js';
 
-/** The real API client, for the cases where the requests a read spends are under test. */
-const { CongressApiService } = await vi.importActual<
-  typeof import('@/services/congress-api/congress-api-service.js')
->('@/services/congress-api/congress-api-service.js');
+/** A context carrying the resource's declared error contract, as the framework builds one. */
+const committeeCtx = () => createMockContext({ errors: committeeResource.errors });
 
 describe('committeeResource', () => {
   const mockApi = {
@@ -42,7 +45,7 @@ describe('committeeResource', () => {
   });
 
   it('infers house chamber from h-prefix code', async () => {
-    const ctx = createMockContext();
+    const ctx = committeeCtx();
     mockApi.getCommittee.mockResolvedValue({ committee: { name: 'Judiciary' } });
     const params = committeeResource.params!.parse({ committeeCode: 'hsju00' });
     await committeeResource.handler(params, ctx);
@@ -50,7 +53,7 @@ describe('committeeResource', () => {
   });
 
   it('infers senate chamber from s-prefix code', async () => {
-    const ctx = createMockContext();
+    const ctx = committeeCtx();
     mockApi.getCommittee.mockResolvedValue({ committee: { name: 'Finance' } });
     const params = committeeResource.params!.parse({ committeeCode: 'ssfi00' });
     await committeeResource.handler(params, ctx);
@@ -58,7 +61,7 @@ describe('committeeResource', () => {
   });
 
   it('infers joint chamber from j-prefix code', async () => {
-    const ctx = createMockContext();
+    const ctx = committeeCtx();
     mockApi.getCommittee.mockResolvedValue({ committee: { name: 'Joint Economic' } });
     const params = committeeResource.params!.parse({ committeeCode: 'jsec00' });
     await committeeResource.handler(params, ctx);
@@ -66,7 +69,7 @@ describe('committeeResource', () => {
   });
 
   it('returns committee data', async () => {
-    const ctx = createMockContext();
+    const ctx = committeeCtx();
     const committeeData = { name: 'Judiciary', chamber: 'House' };
     mockApi.getCommittee.mockResolvedValue({ committee: committeeData });
     const params = committeeResource.params!.parse({ committeeCode: 'hsju00' });
@@ -103,7 +106,7 @@ describe('committeeResource when the prefix chamber read fails', () => {
       });
       const params = committeeResource.params!.parse({ committeeCode: 'jsat00' });
 
-      await expect(committeeResource.handler(params, createMockContext())).rejects.toBe(failure);
+      await expect(committeeResource.handler(params, committeeCtx())).rejects.toBe(failure);
       expect(mockApi.listCommittees).not.toHaveBeenCalled();
       expect(mockApi.getCommittee).toHaveBeenCalledOnce();
     },
@@ -118,7 +121,7 @@ describe('committeeResource when the prefix chamber read fails', () => {
     });
     const params = committeeResource.params!.parse({ committeeCode: 'hsgo00' });
 
-    await expect(committeeResource.handler(params, createMockContext())).rejects.toBe(notFound);
+    await expect(committeeResource.handler(params, committeeCtx())).rejects.toBe(notFound);
     expect(mockApi.listCommittees).toHaveBeenCalled();
     expect(mockApi.getCommittee.mock.calls.map(([chamber, code]) => [chamber, code])).toEqual([
       ['house', 'hsgo00'],
@@ -223,7 +226,7 @@ describe('committeeResource over the committee roster', () => {
     const upstream = congressGov();
     vi.stubGlobal('fetch', upstream.fetch);
     const params = committeeResource.params!.parse({ committeeCode });
-    const result = committeeResource.handler(params, createMockContext());
+    const result = committeeResource.handler(params, committeeCtx());
     return { result, hits: upstream.hits };
   }
 
@@ -296,7 +299,7 @@ describe('committeeResource over the committee roster', () => {
       expect(result.structuredContent).toMatchObject({ committee: { systemCode: committeeCode } });
     }
     await expect(
-      committeeResource.handler({ committeeCode }, createMockContext()),
+      committeeResource.handler({ committeeCode }, committeeCtx()),
     ).resolves.toMatchObject({ chamber: 'senate', systemCode: committeeCode });
     expect(upstream.hits).toEqual({ ...ROSTER_HITS, '/v3/committee/senate/no94026591': 3 });
   });
@@ -400,5 +403,85 @@ describe('congress://committee/{committeeCode} over resources/read', () => {
     expect(body.error?.code).toBe(JsonRpcErrorCode.ValidationError);
     expect(mockApi.getCommittee).not.toHaveBeenCalled();
     expect(mockApi.listCommittees).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * #150: a failed read carries the `reason`, `retryable`, and recovery hint the
+ * tools' failures carry. The real API client runs over an api.congress.gov
+ * whose three chamber lists are empty and whose other routes answer `status`.
+ */
+describe('congress://committee/{committeeCode} failures over resources/read', () => {
+  const resourcesRead = resourcesReader([committeeResource]);
+  const NOT_FOUND_HINT = 'Use the list or browse operation to find valid identifiers, then retry.';
+
+  function serve(status: number) {
+    vi.stubGlobal('fetch', async (url: string | URL) =>
+      /^\/v3\/committee\/(house|senate|joint)$/.test(new URL(String(url)).pathname)
+        ? jsonResponse({ committees: [], pagination: { count: 0 } })
+        : new Response(JSON.stringify({ error: 'No Committee matches the given query.' }), {
+            status,
+            headers: { 'content-type': 'application/json' },
+          }),
+    );
+  }
+
+  beforeEach(() => {
+    vi.mocked(getCongressApi).mockReturnValue(new CongressApiService());
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('zzzz99, whose prefix names no chamber and which the roster lacks, fails not_found, not retryable, with the list hint', async () => {
+    serve(404);
+    const body = await resourcesRead('congress://committee/zzzz99');
+
+    expect(body.error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message: `Committee zzzz99 is not in the committee roster. Call \`congressgov_committee_lookup\` with \`operation: 'list'\` and an optional \`filter\` to discover valid codes.`,
+      data: {
+        committeeCode: 'zzzz99',
+        reason: 'not_found',
+        retryable: false,
+        recovery: { hint: NOT_FOUND_HINT },
+      },
+    });
+  });
+
+  it("hsxx99, which its prefix's chamber and the roster lack, fails as congressgov_committee_lookup get does", async () => {
+    serve(404);
+    const body = await resourcesRead('congress://committee/hsxx99');
+    const tool = await runToolContract(committeeLookupTool, {
+      operation: 'get',
+      committeeCode: 'hsxx99',
+    });
+    const toolError = (tool.structuredContent as { error: McpError }).error;
+
+    const expected = {
+      code: JsonRpcErrorCode.NotFound,
+      data: {
+        chamber: 'house',
+        committeeCode: 'hsxx99',
+        reason: 'not_found',
+        retryable: false,
+        recovery: { hint: NOT_FOUND_HINT },
+      },
+    };
+    expect(body.error).toMatchObject({
+      ...expected,
+      message: expect.stringContaining('Committee hsxx99 not found in the house chamber.'),
+    });
+    expect(toolError).toMatchObject(expected);
+  });
+
+  it('a rate-limited read carries rate_limited, retryable', async () => {
+    serve(429);
+    const body = await resourcesRead('congress://committee/hsju00');
+
+    expect(body.error).toMatchObject({
+      code: JsonRpcErrorCode.RateLimited,
+      data: { reason: 'rate_limited', retryable: true, recovery: { hint: expect.any(String) } },
+    });
   });
 });

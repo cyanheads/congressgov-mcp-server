@@ -27,7 +27,11 @@ import {
 import { BILL_TYPE_CODES } from '@/services/congress-api/types.js';
 import { getCongressMirror } from '@/services/congress-mirror/congress-mirror-service.js';
 import { parseCheckpoint } from '@/services/congress-mirror/ingest.js';
-import type { ExclusionForm, UnmatchedMark } from '@/services/congress-mirror/normalize.js';
+import {
+  type ExclusionForm,
+  MAX_QUERY_WORDS,
+  type UnmatchedMark,
+} from '@/services/congress-mirror/normalize.js';
 import { ordinal } from '@/utils/congress-calendar.js';
 
 /**
@@ -115,7 +119,7 @@ const searchBillsDef = tool('congressgov_search_bills', {
       .string()
       .regex(/[\p{L}\p{N}]/u, 'Query must contain at least one letter or number.')
       .describe(
-        'Keywords matched against bill titles and summaries (e.g. "semiconductor export controls"). Words are AND-combined; "two words" matches the exact phrase; word* matches a prefix; -word or NOT word excludes bills from its group, and every group needs a term to search for beside any exclusion; A OR B matches either; ( ) groups terms, and groups that hold OR or an exclusion, or are excluded, nest up to 10 levels deep (a group around a single term or group never counts). Typographic and fullwidth double quotes behave like ", and leading Unicode dashes or minus signs behave like -. Only uppercase AND, OR, and NOT are operators: lowercase and, or, and not, and a quoted "OR", are searched as words. An unmatched (, ), or " is ignored with a notice.',
+        `Keywords matched against bill titles and summaries (e.g. "semiconductor export controls"). Words are AND-combined; "two words" matches the exact phrase; word* matches a prefix; -word or NOT word excludes bills from its group, and every group needs a term to search for beside any exclusion; A OR B matches either; ( ) groups terms, and groups that hold OR or an exclusion, or are excluded, nest up to 10 levels deep (a group around a single term or group never counts). Typographic and fullwidth double quotes behave like ", and leading Unicode dashes or minus signs behave like -. Only uppercase AND, OR, and NOT are operators: lowercase and, or, and not, and a quoted "OR", are searched as words. An unmatched (, ), or " is ignored with a notice. At most ${MAX_QUERY_WORDS} words are searched, every repeat counted, as if the query ended there; a notice counts the words left out.`,
       ),
     congress: z
       .number()
@@ -214,6 +218,12 @@ const searchBillsDef = tool('congressgov_search_bills', {
 
     ctx.log.info('Bill search complete', { query: input.query, matches: page.total });
     ctx.enrich.total(page.total);
+    if (page.omittedWords) {
+      addNotice(
+        ctx,
+        `Only the first ${MAX_QUERY_WORDS} words of query were searched; ${page.omittedWords} more ${page.omittedWords === 1 ? 'was' : 'were'} left out.`,
+      );
+    }
     if (page.unmatched.length > 0) addNotice(ctx, unmatchedNotice(page.unmatched));
     if (page.exclusions.length > 0) addNotice(ctx, exclusionNotice(page.exclusions));
 

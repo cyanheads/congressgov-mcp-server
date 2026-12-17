@@ -7,7 +7,7 @@
  * @module tests/services/congress-api/hearing-roster.test
  */
 
-import { JsonRpcErrorCode, rateLimited } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, rateLimited, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetServerConfig } from '@/config/server-config.js';
@@ -16,6 +16,7 @@ import {
   fetchAllHearings,
   HEARING_ROSTER_MAX_SCOPES,
 } from '@/services/congress-api/hearing-roster.js';
+import { LIVE_SIGNALS } from '../../helpers/abort-reasons.js';
 import { jsonResponse, useFakeClock } from '../../helpers/budget-fixtures.js';
 
 type HearingRow = {
@@ -377,4 +378,89 @@ describe('fetchAllHearings', () => {
     ).catch(() => undefined);
     expect(seenSignal?.aborted).toBe(true);
   });
+
+  /**
+   * #155: the walk hands the caller's own signal to every page request and to
+   * the companion, so an abort with any reason — a TypeError included — ends
+   * the in-flight requests and the call as cancelled.
+   */
+  it('a TypeError abort mid-walk cancels the in-flight tail pages and the companion', async () => {
+    const controller = new AbortController();
+    const tailSignals: AbortSignal[] = [];
+    const { promise: tailsStarted, resolve: startedTails } = Promise.withResolvers<void>();
+    fetchMock.mockImplementation(async (url, init) => {
+      const offset = Number(new URL(String(url)).searchParams.get('offset'));
+      if (offset === 0) {
+        return jsonResponse({
+          hearings: makeRows(250),
+          pagination: { count: 750, next: 'https://api.congress.gov/v3/hearing/115' },
+        });
+      }
+      if (init?.signal) tailSignals.push(init.signal);
+      if (tailSignals.length === 2) startedTails();
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+          once: true,
+        });
+      });
+    });
+    let companionSignal: AbortSignal | undefined;
+    const walk = fetchAllHearings(
+      { congress: 115 },
+      createMockContext({ signal: controller.signal }),
+      /** Settles on abort as the GovInfo companion does: cancelled, not with the raw reason. */
+      (signal) => {
+        companionSignal = signal;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener(
+            'abort',
+            () => reject(requestCancelled('The companion was cancelled.')),
+            { once: true },
+          );
+        });
+      },
+    ).catch((error: unknown) => error);
+
+    await tailsStarted;
+    controller.abort(new TypeError('boom'));
+
+    expect(await walk).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    expect(tailSignals).toHaveLength(2);
+    expect(tailSignals.every((signal) => signal.aborted)).toBe(true);
+    expect(companionSignal?.aborted).toBe(true);
+    expect(companionSignal?.reason).toBeInstanceOf(TypeError);
+  });
+
+  it.each(LIVE_SIGNALS)(
+    '%s walks every page and runs the companion under a live signal',
+    async (_label, signal) => {
+      const rows = makeRows(300);
+      fetchMock.mockImplementation(async (url) => {
+        const offset = Number(new URL(String(url)).searchParams.get('offset'));
+        return jsonResponse({
+          hearings: rows.slice(offset, offset + 250),
+          pagination: {
+            count: 300,
+            ...(offset === 0 ? { next: 'https://api.congress.gov/v3/hearing/114' } : {}),
+          },
+        });
+      });
+      let companionSignal: AbortSignal | undefined;
+
+      const { roster, companion } = await fetchAllHearings(
+        { congress: 114 },
+        createMockContext({ signal: signal() }),
+        async (pageSignal) => {
+          companionSignal = pageSignal;
+          return 'titles';
+        },
+      );
+
+      expect(roster.pagination.count).toBe(300);
+      expect(roster.data).toHaveLength(300);
+      expect(companion).toBe('titles');
+      expect(companionSignal?.aborted).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    },
+  );
 });

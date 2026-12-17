@@ -13,6 +13,7 @@ import {
 import { DOCUMENT_FORMATS } from '@/services/congress-documents/document-formats.js';
 import { hasSearchableFind } from '@/services/congress-documents/document-search.js';
 import type { DocumentContent, DocumentSearchMiss } from '@/services/congress-documents/types.js';
+import type { BoundedWords } from '@/utils/text-normalization.js';
 
 /**
  * Shared output-schema building blocks. Upstream Congress.gov responses are
@@ -468,6 +469,15 @@ export function noticeIgnoredInputs(
   );
 }
 
+/** Disclose the distinct words of `field` that `boundWords` left out of matching; silent when none were. */
+export function noticeOmittedWords(ctx: Context, field: string, words: BoundedWords): void {
+  if (words.omitted === 0) return;
+  addNotice(
+    ctx,
+    `Only the first ${words.cap} distinct words of ${field} were matched; ${words.omitted} more ${words.omitted === 1 ? 'was' : 'were'} left out.`,
+  );
+}
+
 /**
  * Build an effective-query string for enrichment echo. Returns the scope plus
  * any non-empty filter values as a compact `(key=val, …)` suffix.
@@ -614,6 +624,10 @@ export function documentWindowQuery(
  * `recovery` hint declared here, so the hint lives in exactly one place.
  * Direct-handler tests retain explicit forwards where needed.
  * Resolves cyanheads/congressgov-mcp-server#53.
+ *
+ * `offset_past_end` is a caller-input refusal and logs at `notice`, as every
+ * caller-input `ValidationError` contract does (#153); `document_too_large` is
+ * this server's byte ceiling, not a caller mistake, and keeps `error`.
  */
 export const documentErrorContracts = [
   {
@@ -657,6 +671,7 @@ export const documentErrorContracts = [
     reason: 'offset_past_end',
     thrownBy: 'service',
     retryable: false,
+    severity: 'notice',
     when: "characterOffset is at or beyond the last character of every text the call would window — the document on 'content', or every returned row's summary text on 'summaries' — so the window would be empty.",
     recovery:
       "Restart the walk at characterOffset 0 and follow the response's nextOffset (or a summary row's textNextOffset), which goes null once the text has been read to the end.",
@@ -664,11 +679,13 @@ export const documentErrorContracts = [
 ] as const satisfies readonly ErrorContract[];
 
 /**
- * Shared `errors[]` contract for every Congress.gov API tool. Every tool except
- * the mirror-backed `congressgov_search_bills` reaches the same `CongressApiService` fetch path, so they surface the same six
+ * Shared `errors[]` contract for every Congress.gov API tool and the four
+ * Congress.gov-backed resources (current congress, bill, member, committee). Every
+ * tool except the mirror-backed `congressgov_search_bills` reaches the same `CongressApiService` fetch path, so they surface the same six
  * upstream failure modes. The service raises each with a matching `data.reason`
  * and `data.recovery.hint` (see `classifyUpstreamError`), making the failures
- * machine-readable; declaring them here advertises the contract in `tools/list`.
+ * machine-readable; declaring them here advertises the contract in `tools/list`
+ * and fills `retryable` on resource errors.
  * Resolves cyanheads/congressgov-mcp-server#32, #34, and #84.
  */
 export const congressErrorContracts = [
@@ -734,6 +751,7 @@ export const identityErrorContracts = [
     code: JsonRpcErrorCode.ValidationError,
     reason: 'incompatible_identity',
     retryable: false,
+    severity: 'notice',
     when: 'A list operation carries an entity identifier that only a detail operation uses.',
     recovery:
       'Remove the named identity field to browse, or select the compatible operation named in the error and supply its required identifiers.',
@@ -745,6 +763,7 @@ export const missingIdentityErrorContract = {
   code: JsonRpcErrorCode.ValidationError,
   reason: 'missing_identity',
   retryable: false,
+  severity: 'notice',
   when: 'A detail or sub-resource operation is missing a required entity identifier.',
   recovery:
     'Supply the required identifiers named in the error, or use the discovery operation it names to find valid values.',
@@ -755,6 +774,7 @@ export const missingScopeErrorContract = {
   code: JsonRpcErrorCode.ValidationError,
   reason: 'missing_scope',
   retryable: false,
+  severity: 'notice',
   when: 'A filter or lookup parameter was supplied without its required companion scope.',
   recovery:
     'Add the required companion scope parameter named in the error, or omit the optional filter that depends on it.',
@@ -766,6 +786,7 @@ export const invalidDateRangeErrorContract = {
   reason: 'invalid_date_range',
   thrownBy: 'service',
   retryable: false,
+  severity: 'notice',
   when: 'A date bound is malformed or impossible, or the start bound follows the end bound.',
   recovery:
     'Pass a valid ISO 8601 date (2026-05-01) or UTC date-time (2026-05-01T00:00:00Z), and ensure fromDateTime is not later than toDateTime.',
@@ -776,6 +797,7 @@ export const invalidFilterErrorContract = {
   code: JsonRpcErrorCode.ValidationError,
   reason: 'invalid_filter',
   retryable: false,
+  severity: 'notice',
   when: 'A non-blank filter value contains no letter or digit to match against.',
   recovery:
     'Pass a filter containing at least one letter or digit, or omit the filter to list unfiltered results.',

@@ -36,6 +36,7 @@ export const enactedLawsTool = tool('congressgov_enacted_laws', {
       reason: 'conflicting_identity',
       thrownBy: 'service',
       retryable: false,
+      severity: 'notice',
       when: 'A law citation names a law type or congress that disagrees with the supplied arguments.',
       recovery:
         'Pass the congress and lawType named in the law citation, or remove the conflicting prefix from lawNumber.',

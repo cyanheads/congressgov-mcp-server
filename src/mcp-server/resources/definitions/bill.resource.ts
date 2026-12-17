@@ -4,7 +4,7 @@
  */
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
-import { anyLetterCase } from '@/mcp-server/tools/tool-helpers.js';
+import { anyLetterCase, congressErrorContracts } from '@/mcp-server/tools/tool-helpers.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 import { BILL_TYPE_CODES } from '@/services/congress-api/types.js';
 
@@ -12,6 +12,7 @@ export const billResource = resource('congress://bill/{congress}/{billType}/{bil
   name: 'bill-detail',
   description: 'Bill detail: sponsor, status, policy area, committees, latest action.',
   mimeType: 'application/json',
+  errors: congressErrorContracts,
   params: z.object({
     congress: z
       .string()

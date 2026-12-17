@@ -393,6 +393,46 @@ describe('congressgov_search_bills', () => {
       expect(text).toContain('(reason invalid_query · not retryable)');
     });
 
+    describe('words searched', () => {
+      /** 63 words in no bill. */
+      const ABSENT = Array.from({ length: 63 }, (_, i) => `zz${i.toString(36)}`);
+
+      it('states the bound in the query description', () => {
+        expect(searchBillsTool.input.shape.query.description).toContain(
+          'At most 64 words are searched',
+        );
+      });
+
+      it('searches all 64 words of a 64-word query', async () => {
+        const result = await runToolContract(searchBillsTool, {
+          query: `${ABSENT.join(' ')} semiconductor`,
+        });
+        const structured = result.structuredContent as Record<string, unknown>;
+        expect(structured).toMatchObject({ pagination: { count: 0 } });
+        expect(structured.notice).toMatch(/^No bills matched /);
+        expect(contentText(result)).not.toContain('words of query');
+      });
+
+      it('leaves out the words past the first 64 and says so on both surfaces', async () => {
+        const result = await runToolContract(searchBillsTool, {
+          query: `semiconductor ${'export '.repeat(63)}zzzz`,
+        });
+        const structured = result.structuredContent as Record<string, unknown>;
+        const notice = 'Only the first 64 words of query were searched; 1 more was left out.';
+        expect(structured).toMatchObject({ pagination: { count: 1 }, notice });
+        expect(contentText(result)).toContain(`> ${notice}`);
+      });
+
+      it('counts several left-out words before the no-match notice', async () => {
+        const ctx = createMockContext({ errors: searchBillsTool.errors });
+        const query = `zzznomatch ${'export '.repeat(70)}`;
+        await searchBillsTool.handler(searchBillsTool.input.parse({ query }), ctx);
+        expect(getEnrichment(ctx).notice).toMatch(
+          /^Only the first 64 words of query were searched; 7 more were left out\. No bills matched /,
+        );
+      });
+    });
+
     it('names an ignored unmatched mark in the notice on both surfaces', async () => {
       const result = await runToolContract(searchBillsTool, { query: 'semiconductor (export' });
       const structured = result.structuredContent as Record<string, unknown>;

@@ -1,11 +1,12 @@
 /**
- * @fileoverview Tests for shared Unicode dash, quote, apostrophe, and word-tokenization helpers.
+ * @fileoverview Tests for shared Unicode dash, quote, apostrophe, word-tokenization, and word-bounding helpers.
  * @module tests/utils/text-normalization.test
  */
 
 import { describe, expect, it } from 'vitest';
 import {
   APOSTROPHE_CODE_POINTS,
+  boundWords,
   DOUBLE_QUOTE_CODE_POINTS,
   isApostropheCodePoint,
   isDashCodePoint,
@@ -41,6 +42,29 @@ describe('text-normalization predicates', () => {
     expect(isDoubleQuoteCodePoint(0x60)).toBe(false);
     expect(isApostropheCodePoint(0x60)).toBe(false);
     expect(isQuoteCodePoint(0x41)).toBe(false);
+  });
+});
+
+describe('boundWords', () => {
+  it.each<[string, string[], number, string[], number]>([
+    ['no words', [], 3, [], 0],
+    ['distinct words under the cap', ['a', 'b'], 3, ['a', 'b'], 0],
+    ['exactly the cap', ['a', 'b', 'c'], 3, ['a', 'b', 'c'], 0],
+    ['one distinct word past the cap', ['a', 'b', 'c', 'd'], 3, ['a', 'b', 'c'], 1],
+    ['several distinct words past the cap', ['a', 'b', 'c', 'd', 'e', 'f'], 3, ['a', 'b', 'c'], 3],
+    ['a repeat under the cap', ['a', 'b', 'a'], 3, ['a', 'b'], 0],
+    ['repeats kept in order of first appearance', ['b', 'a', 'b', 'c', 'a'], 3, ['b', 'a', 'c'], 0],
+    ['a matched word repeated past the cap', ['a', 'b', 'c', 'a', 'b'], 3, ['a', 'b', 'c'], 0],
+    ['a left-out word repeated', ['a', 'b', 'c', 'd', 'd', 'e', 'd'], 3, ['a', 'b', 'c'], 2],
+    ['one word repeated past the cap', Array(40).fill('a'), 3, ['a'], 0],
+  ])('%s', (_label, words, cap, matched, omitted) => {
+    expect(boundWords(words, cap)).toEqual({ matched, omitted, cap });
+  });
+
+  it('leaves the given words unchanged', () => {
+    const words = ['a', 'b', 'a', 'c', 'd'];
+    boundWords(words, 2);
+    expect(words).toEqual(['a', 'b', 'a', 'c', 'd']);
   });
 });
 
@@ -90,6 +114,11 @@ describe('tokenizeWords', () => {
       {
         name: 'combining marks',
         build: (n) => `a${String.fromCodePoint(0x0301).repeat(n)}b`,
+        maxSize: 320_000,
+      },
+      {
+        name: 'combining marks after a letter',
+        build: (n) => `a${'\u0301\u0316'.repeat(n / 2)}b`,
         maxSize: 320_000,
       },
       {

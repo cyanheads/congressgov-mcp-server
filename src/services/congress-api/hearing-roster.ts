@@ -56,10 +56,6 @@ interface ScopedRows {
 const rosterCaches = new WeakMap<CongressApiService, Map<string, CachedRoster>>();
 let nextLoadOrder = 0;
 
-function isNativeAbortSignal(signal: unknown): signal is AbortSignal {
-  return typeof AbortSignal !== 'undefined' && signal instanceof AbortSignal;
-}
-
 /**
  * Fetch the complete printed-hearing set for `scope`, invoking `onNonEmpty`
  * only once the scope is confirmed non-empty (from cache or after page 1) and
@@ -86,8 +82,7 @@ export async function fetchAllHearings<TCompanion = undefined>(
       cache.set(key, cached);
       const roster = structuredClone(cached.roster);
       if (roster.pagination.count === 0 || !onNonEmpty) return { roster, companion: undefined };
-      const nativeSignal = isNativeAbortSignal(ctx.signal) ? ctx.signal : undefined;
-      const companion = await onNonEmpty(nativeSignal ?? new AbortController().signal);
+      const companion = await onNonEmpty(ctx.signal);
       if (ctx.signal?.aborted) throw requestCancelled('The hearing roster read was cancelled.');
       return { roster, companion };
     }
@@ -117,12 +112,9 @@ export async function fetchAllHearings<TCompanion = undefined>(
   }
 
   const sibling = new AbortController();
-  const nativeSignal = isNativeAbortSignal(ctx.signal) ? ctx.signal : undefined;
-  const pageSignal = nativeSignal
-    ? AbortSignal.any([nativeSignal, sibling.signal])
-    : sibling.signal;
+  const pageSignal = AbortSignal.any([ctx.signal, sibling.signal]);
   const pageCtx: Context = { ...ctx, signal: pageSignal };
-  const shouldStop = () => pageSignal.aborted || Boolean(ctx.signal?.aborted);
+  const shouldStop = () => pageSignal.aborted;
   const companionPromise = onNonEmpty
     ? onNonEmpty(pageSignal)
     : Promise.resolve(undefined as TCompanion | undefined);

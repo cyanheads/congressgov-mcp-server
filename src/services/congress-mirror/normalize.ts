@@ -41,6 +41,8 @@ export interface FtsQuery {
   exclusions: ExclusionForm[];
   /** The `MATCH` expression: every term double-quoted, every operator and parenthesis explicit. */
   match: string;
+  /** Words past {@link MAX_QUERY_WORDS} left out of the search; absent when none were. */
+  omittedWords?: number;
   /** Each unmatched mark the translation ignored, once, in the order the query first shows them. */
   unmatched: UnmatchedMark[];
 }
@@ -55,11 +57,19 @@ export interface FtsQuery {
  */
 export const MAX_GROUP_DEPTH = 10;
 
+/**
+ * The most words of a query that are searched, every repeat counted — well
+ * above the words a keyword search holds. Bounds the work one query costs: the
+ * query is searched as if it ended at this word, and `omittedWords` counts the rest.
+ */
+export const MAX_QUERY_WORDS = 64;
+
 const OPEN = 0x28;
 const CLOSE = 0x29;
 const STAR = 0x2a;
 
 const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
+const WORD_RUN_RE = /[\p{L}\p{N}]+/gu;
 
 type Operator = 'AND' | 'OR' | 'NOT';
 
@@ -308,6 +318,68 @@ function lex(query: string): { stray: number; tokens: Token[] } {
     i = end;
   }
   return { stray, tokens };
+}
+
+/** How many words `text` holds: its runs of letters and digits. */
+function countWords(text: string): number {
+  let count = 0;
+  for (const _ of text.matchAll(WORD_RUN_RE)) count++;
+  return count;
+}
+
+/** `text` through the end of its `count`-th word. */
+function firstWords(text: string, count: number): string {
+  let seen = 0;
+  for (const match of text.matchAll(WORD_RUN_RE)) {
+    if (++seen === count) return text.slice(0, match.index + match[0].length);
+  }
+  return text;
+}
+
+/**
+ * The paired `tokens` as if the query ended at its {@link MAX_QUERY_WORDS}th word:
+ * the term that crosses the bound keeps its words before it, an operator or `(`
+ * left with no term after it is dropped, and a group whose `)` fell past the
+ * bound closes where the query now ends. `omitted` counts the words left out.
+ */
+function boundQueryWords(tokens: Token[]): { omitted: number; tokens: Token[] } {
+  let words = 0;
+  let omitted = 0;
+  let cut = -1;
+  let partial: Token | undefined;
+  tokens.forEach((token, index) => {
+    if (token.kind !== 'term') return;
+    const count = countWords(token.text);
+    if (cut !== -1) {
+      omitted += count;
+      return;
+    }
+    if (words + count <= MAX_QUERY_WORDS) {
+      words += count;
+      return;
+    }
+    cut = index;
+    const room = MAX_QUERY_WORDS - words;
+    if (room > 0) partial = { ...token, text: firstWords(token.text, room) };
+    omitted += count - room;
+  });
+  const cutToken = tokens[cut];
+  if (!cutToken) return { omitted: 0, tokens };
+
+  const kept = tokens.slice(0, cut);
+  if (partial) kept.push(partial);
+  for (let last = kept.at(-1); last?.kind === 'operator' || last?.kind === 'open'; ) {
+    kept.pop();
+    last = kept.at(-1);
+  }
+  /** Innermost first: the later a `(` opened, the sooner its group closes. */
+  for (let index = kept.length - 1; index >= 0; index--) {
+    const token = kept[index] as Token;
+    if (token.kind !== 'open' || token.close < cut) continue;
+    token.close = kept.length;
+    kept.push({ kind: 'close', start: cutToken.start, end: cutToken.start });
+  }
+  return { omitted, tokens: kept };
 }
 
 /** Note `key` at query position `at`, keeping the earliest position noted for it. */
@@ -602,8 +674,9 @@ export function toFtsMatch(query: string): FtsQuery {
   if (opens.length > 0) noteFirst(marks, '(', (tokens[opens[0] as number] as Token).start);
   if (stray !== -1) noteFirst(marks, '"', stray);
 
+  const bounded = boundQueryWords(tokens);
   const exclusions = new Map<ExclusionForm, number>();
-  const expr = translate(query, tokens, exclusions);
+  const expr = translate(query, bounded.tokens, exclusions);
   if (!expr) {
     invalidQuery(
       'The query has no term to search for. Search with at least one word that holds a letter or digit.',
@@ -612,6 +685,7 @@ export function toFtsMatch(query: string): FtsQuery {
   return {
     exclusions: inQueryOrder(exclusions),
     match: write(expr),
+    ...(bounded.omitted > 0 ? { omittedWords: bounded.omitted } : {}),
     unmatched: inQueryOrder(marks),
   };
 }

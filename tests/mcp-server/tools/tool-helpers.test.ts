@@ -1,7 +1,8 @@
 /**
  * @fileoverview Tests for shared tool-helpers — normalizeOptionalString, validateIsoDateTime,
  * numericIdentifier/toIdentifierNumber, lawNumberIdentifier/toLawNumber,
- * validateDateTimeRange, buildEffectiveQuery, notifyIfNoMatches, addNotice, noticeIgnoredInputs.
+ * validateDateTimeRange, buildEffectiveQuery, notifyIfNoMatches, addNotice, noticeIgnoredInputs,
+ * noticeOmittedWords.
  * @module tests/mcp-server/tools/tool-helpers.test
  */
 
@@ -14,6 +15,8 @@ import {
   buildEffectiveQuery,
   congressErrorContracts,
   DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS,
+  documentErrorContracts,
+  identityErrorContracts,
   invalidDateRangeErrorContract,
   invalidFilterErrorContract,
   lawNumberIdentifier,
@@ -21,6 +24,7 @@ import {
   missingScopeErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
+  noticeOmittedWords,
   notifyIfNoMatches,
   numericIdentifier,
   parseCalendarDate,
@@ -532,6 +536,39 @@ describe('noticeIgnoredInputs', () => {
   });
 });
 
+describe('noticeOmittedWords', () => {
+  it('stays silent when no word was left out', () => {
+    const ctx = createMockContext();
+    noticeOmittedWords(ctx, 'filter', { matched: ['a', 'b'], omitted: 0, cap: 32 });
+    expect(getEnrichment(ctx).notice).toBeUndefined();
+  });
+
+  it('names the field and the cap and counts one left-out word in the singular', () => {
+    const ctx = createMockContext();
+    noticeOmittedWords(ctx, 'committeeCode', { matched: ['a'], omitted: 1, cap: 32 });
+    expect(getEnrichment(ctx).notice).toBe(
+      'Only the first 32 distinct words of committeeCode were matched; 1 more was left out.',
+    );
+  });
+
+  it('counts several left-out words in the plural with the cap it was given', () => {
+    const ctx = createMockContext();
+    noticeOmittedWords(ctx, 'filter', { matched: ['a'], omitted: 7, cap: 512 });
+    expect(getEnrichment(ctx).notice).toBe(
+      'Only the first 512 distinct words of filter were matched; 7 more were left out.',
+    );
+  });
+
+  it('composes with a notice written before it', () => {
+    const ctx = createMockContext();
+    addNotice(ctx, 'Earlier.');
+    noticeOmittedWords(ctx, 'filter', { matched: ['a'], omitted: 2, cap: 32 });
+    expect(getEnrichment(ctx).notice).toBe(
+      'Earlier. Only the first 32 distinct words of filter were matched; 2 more were left out.',
+    );
+  });
+});
+
 describe('congressErrorContracts invalid_request recovery', () => {
   it('names both ISO 8601 date and date-time forms', () => {
     const entry = congressErrorContracts.find((contract) => contract.reason === 'invalid_request');
@@ -594,10 +631,33 @@ describe('shared exports for argument refusals and date helpers', () => {
       expect(contract.recovery.trim().split(/\s+/).filter(Boolean).length).toBeGreaterThanOrEqual(
         5,
       );
-      expect('severity' in contract ? contract.severity : undefined).toBeUndefined();
+      expect(contract.severity, contract.reason).toBe('notice');
     }
     expect(invalidDateRangeErrorContract.thrownBy).toBe('service');
     expect('thrownBy' in invalidFilterErrorContract).toBe(false);
+  });
+
+  /** A caller-input refusal logs at notice; a server ceiling or upstream failure keeps error (#153). */
+  it('declares notice severity on exactly the caller-input refusals among the shared contracts', () => {
+    const severities = Object.fromEntries(
+      [...identityErrorContracts, ...documentErrorContracts, ...congressErrorContracts].map(
+        (contract) => [contract.reason, 'severity' in contract ? contract.severity : undefined],
+      ),
+    );
+    expect(severities).toEqual({
+      incompatible_identity: 'notice',
+      document_unavailable: undefined,
+      format_unavailable: undefined,
+      document_fetch_failed: undefined,
+      document_too_large: undefined,
+      offset_past_end: 'notice',
+      not_found: undefined,
+      rate_limited: undefined,
+      invalid_request: undefined,
+      api_key_rejected: undefined,
+      upstream_error: undefined,
+      upstream_timeout: undefined,
+    });
   });
 
   it('exports DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS as 5,000', () => {

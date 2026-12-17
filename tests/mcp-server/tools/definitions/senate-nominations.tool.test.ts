@@ -515,6 +515,137 @@ describe('senateNominationsTool', () => {
     });
   });
 
+  // ── #151: 'list' refuses ordinal; detail operations name it ignored ──────────
+
+  describe('ordinal outside nominees (#151)', () => {
+    const LIST_ORDINAL_MESSAGE =
+      "'list' does not use ordinal. Remove ordinal to browse, or use 'nominees' with congress, nominationNumber, and ordinal.";
+
+    function noServiceCalls(): boolean {
+      return Object.values(mockApi).every((mock) => mock.mock.calls.length === 0);
+    }
+
+    it("refuses ordinal on 'list' as incompatible_identity before any request", async () => {
+      const result = await runToolContract(senateNominationsTool, {
+        operation: 'list',
+        congress: 118,
+        ordinal: 1,
+        limit: 1,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message: LIST_ORDINAL_MESSAGE,
+          data: {
+            reason: 'incompatible_identity',
+            field: 'ordinal',
+            operation: 'list',
+            retryable: false,
+          },
+        },
+      });
+      expect(contentText(result)).toContain(LIST_ORDINAL_MESSAGE);
+      expect(noServiceCalls()).toBe(true);
+    });
+
+    it("still names nominationNumber ahead of ordinal on 'list'", async () => {
+      const result = await runToolContract(senateNominationsTool, {
+        operation: 'list',
+        congress: 118,
+        nominationNumber: 'PN882',
+        ordinal: 1,
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'incompatible_identity', field: 'nominationNumber' } },
+      });
+      expect(noServiceCalls()).toBe(true);
+    });
+
+    it("serves 'list' without ordinal with no notice", async () => {
+      const page = { data: [{ number: '882' }], pagination: { count: 2308, nextOffset: 1 } };
+      mockApi.listNominations.mockResolvedValue(page);
+      const result = await runToolContract(senateNominationsTool, {
+        operation: 'list',
+        congress: 118,
+        limit: 1,
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject(page);
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it("serves 'get' with ordinal and names it ignored on both surfaces", async () => {
+      mockApi.getNomination.mockResolvedValue({ nomination: { number: '882' } });
+      const result = await runToolContract(senateNominationsTool, {
+        operation: 'get',
+        congress: 118,
+        nominationNumber: 'PN882',
+        ordinal: 1,
+      });
+      expect(result.isError).not.toBe(true);
+      expect(mockApi.getNomination).toHaveBeenCalledWith(118, '882', expect.anything());
+      expect(result.structuredContent).toMatchObject({
+        nomination: { number: '882' },
+        notice: "'get' does not use ordinal, so it was ignored.",
+      });
+      expect(contentText(result)).toContain("'get' does not use ordinal, so it was ignored.");
+    });
+
+    it.each(['actions', 'committees', 'hearings'] as const)(
+      "serves '%s' with ordinal and names it beside the date pair in one sentence",
+      async (operation) => {
+        mockApi.getNominationSubResource.mockResolvedValue({
+          data: [{ name: 'row' }],
+          pagination: { count: 1, nextOffset: null },
+        });
+        const result = await runToolContract(senateNominationsTool, {
+          operation,
+          congress: 118,
+          nominationNumber: '882',
+          ordinal: 1,
+          fromDateTime: '2024-01-01',
+        });
+        expect(result.isError).not.toBe(true);
+        expect(mockApi.getNominationSubResource).toHaveBeenCalledWith(
+          { congress: 118, nominationNumber: '882', subResource: operation, limit: 20, offset: 0 },
+          expect.anything(),
+        );
+        expect(result.structuredContent).toMatchObject({
+          notice: `'${operation}' does not use ordinal or fromDateTime, so they were ignored.`,
+        });
+      },
+    );
+
+    it("serves 'get' without ordinal, and 'nominees' with it, with no ordinal notice", async () => {
+      mockApi.getNomination.mockResolvedValue({ nomination: { number: '882' } });
+      mockApi.getNominee.mockResolvedValue({
+        data: [{ firstName: 'A' }],
+        pagination: { count: 1, nextOffset: null },
+      });
+      const get = await runToolContract(senateNominationsTool, {
+        operation: 'get',
+        congress: 118,
+        nominationNumber: '882',
+      });
+      const nominees = await runToolContract(senateNominationsTool, {
+        operation: 'nominees',
+        congress: 118,
+        nominationNumber: '882',
+        ordinal: 1,
+      });
+      expect(get.structuredContent).not.toHaveProperty('notice');
+      expect(nominees.structuredContent).not.toHaveProperty('notice');
+      expect(mockApi.getNominee).toHaveBeenCalledWith(
+        118,
+        '882',
+        1,
+        { limit: 20, offset: 0 },
+        expect.anything(),
+      );
+    });
+  });
+
   describe('Senate roll vote pointers (issue #62)', () => {
     /** Trimmed from /nomination/119/730-2/actions: the confirmation, cloture, and three rows citing no vote. */
     const pn730_2Actions = [

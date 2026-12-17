@@ -43,6 +43,12 @@ import {
 } from '@/services/congress-documents/extract-text.js';
 import type { DocumentContent } from '@/services/congress-documents/types.js';
 import {
+  ABORT_REASONS,
+  abortedWith,
+  LIVE_SIGNALS,
+  signalAwareFetch,
+} from '../../helpers/abort-reasons.js';
+import {
   CALL_BUDGET_MS,
   CLIENT_TIMEOUT_MS,
   expectBudgetTimeout,
@@ -1560,6 +1566,55 @@ describe('CongressDocumentsService', () => {
         reason: 'offset_past_end',
         totalCharacters: CRS_TEXT.length,
       });
+    });
+  });
+
+  /** #155: every reason a caller's signal can abort with ends the read as cancelled, fetched or replayed. */
+  describe('caller cancellation', () => {
+    const read = (characterOffset: number, signal?: AbortSignal) =>
+      service.fetchDocument(
+        { url: URL_BILL, characterOffset, characterLimit: 100, reading: 'gpo' },
+        createMockContext(signal ? { signal } : {}),
+      );
+
+    beforeEach(() => {
+      mockFetch.mockImplementation(signalAwareFetch(serveDocuments(DOCUMENTS)));
+    });
+
+    it.each(ABORT_REASONS)(
+      'a signal aborted with %s rejects RequestCancelled from its one fetch, without retrying',
+      async (_label, reason) => {
+        await expect(read(0, abortedWith(reason()))).rejects.toMatchObject({
+          code: JsonRpcErrorCode.RequestCancelled,
+        });
+        expect(mockFetch).toHaveBeenCalledOnce();
+        expect((mockFetch.mock.calls[0]?.[1] as RequestInit | undefined)?.signal?.aborted).toBe(
+          true,
+        );
+      },
+    );
+
+    it.each(ABORT_REASONS)(
+      'a signal aborted with %s rejects RequestCancelled from a cached body, with no fetch',
+      async (_label, reason) => {
+        await expect(read(0)).resolves.toMatchObject({ nextOffset: 100 });
+        expect(mockFetch).toHaveBeenCalledOnce();
+
+        await expect(read(100, abortedWith(reason()))).rejects.toMatchObject({
+          code: JsonRpcErrorCode.RequestCancelled,
+        });
+        expect(mockFetch).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each(LIVE_SIGNALS)('%s reads the fetched and the cached window', async (_label, signal) => {
+      await expect(read(0, signal())).resolves.toMatchObject({
+        text: LONG_TEXT.slice(0, 100),
+      });
+      await expect(read(100, signal())).resolves.toMatchObject({
+        text: LONG_TEXT.slice(100, 200),
+      });
+      expect(mockFetch).toHaveBeenCalledOnce();
     });
   });
 

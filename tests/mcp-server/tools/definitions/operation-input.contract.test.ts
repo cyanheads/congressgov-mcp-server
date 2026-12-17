@@ -233,6 +233,12 @@ describe('explicit list operations', () => {
       'nominationNumber',
       'get',
     ],
+    [
+      senateNominationsTool,
+      { operation: 'list', congress: 118, ordinal: 1 },
+      'ordinal',
+      'nominees',
+    ],
     [crsReportsTool, { operation: 'list', reportNumber: 'R40097' }, 'reportNumber', 'get'],
     [
       committeeReportsTool,
@@ -243,6 +249,7 @@ describe('explicit list operations', () => {
     [committeeReportsTool, { operation: 'list', congress: 119, part: 2 }, 'part', 'get'],
     [dailyRecordTool, { operation: 'list', volumeNumber: '172' }, 'volumeNumber', 'issues'],
     [dailyRecordTool, { operation: 'list', date: '2023-12-14' }, 'date', 'issues'],
+    [dailyRecordTool, { operation: 'list', issueNumber: '206' }, 'issueNumber', 'articles'],
     [memberLookupTool, { operation: 'list', bioguideId: 'J000298' }, 'bioguideId', 'get'],
     [
       enactedLawsTool,
@@ -831,6 +838,110 @@ describe('declared argument-refusal contracts (#146)', () => {
       expect(text).toContain(`reason ${testCase.reason}`);
       expect(text).toContain('not retryable');
       expect(Object.values(api).every((mock) => mock.mock.calls.length === 0)).toBe(true);
+    });
+  }
+});
+
+describe('caller-input refusal severity leaves the envelope unchanged (#153)', () => {
+  /** The same definition with every declared severity removed — the pre-#153 contract. */
+  function withoutSeverity<T extends { errors?: readonly object[] }>(definition: T): T {
+    return {
+      ...definition,
+      errors: definition.errors?.map((entry) =>
+        Object.fromEntries(Object.entries(entry).filter(([key]) => key !== 'severity')),
+      ),
+    };
+  }
+
+  const cases = [
+    {
+      reason: 'incompatible_identity',
+      tool: dailyRecordTool,
+      input: { operation: 'list', volumeNumber: 169 },
+    },
+    {
+      reason: 'missing_identity',
+      tool: billLookupTool,
+      input: { operation: 'get', congress: 119 },
+    },
+    { reason: 'missing_scope', tool: memberLookupTool, input: { operation: 'list', district: 12 } },
+    {
+      reason: 'invalid_date_range',
+      tool: billLookupTool,
+      input: { operation: 'list', congress: 119, fromDateTime: '2026-13-01T00:00:00Z' },
+    },
+    {
+      reason: 'invalid_date_range',
+      tool: dailyRecordTool,
+      input: { operation: 'issues', date: '2023-02-30' },
+    },
+    {
+      reason: 'conflicting_identity',
+      tool: enactedLawsTool,
+      input: { operation: 'get', congress: 117, lawType: 'pub', lawNumber: '118-31' },
+    },
+    {
+      reason: 'conflicting_identity',
+      tool: dailyRecordTool,
+      input: { operation: 'issues', date: '2023-12-14', volumeNumber: 169 },
+    },
+    {
+      reason: 'ambiguous_date',
+      tool: dailyRecordTool,
+      input: { operation: 'articles', date: '2023-01-03' },
+      setup: () =>
+        api.getDailyIssuesByDate.mockResolvedValue({
+          data: [
+            { volumeNumber: 168, issueNumber: '204' },
+            { volumeNumber: 169, issueNumber: '1' },
+          ],
+        }),
+    },
+    {
+      reason: 'incompatible_chamber',
+      tool: committeeLookupTool,
+      input: { operation: 'nominations', committeeCode: 'hsju00', chamber: 'house' },
+    },
+    {
+      reason: 'invalid_filter',
+      tool: memberLookupTool,
+      input: { operation: 'list', filter: '!!!' },
+    },
+    {
+      reason: 'offset_past_end',
+      tool: billLookupTool,
+      input: {
+        operation: 'summaries',
+        congress: 118,
+        billType: 'hr',
+        billNumber: 2882,
+        characterOffset: 10_000,
+      },
+      setup: () =>
+        api.getBillSubResource.mockResolvedValue({
+          data: [{ versionCode: '00', text: '<p>Short summary.</p>' }],
+          pagination: { count: 1, nextOffset: null },
+        }),
+    },
+  ] as const;
+
+  for (const testCase of cases) {
+    it(`declares ${testCase.reason} at notice on ${testCase.tool.name} and returns the same envelope as without it`, async () => {
+      const declared = testCase.tool.errors?.find((entry) => entry.reason === testCase.reason);
+      expect(declared && 'severity' in declared ? declared.severity : undefined).toBe('notice');
+
+      ('setup' in testCase ? testCase.setup : undefined)?.();
+      const declaredResult = await runToolContract(testCase.tool, { ...testCase.input });
+      ('setup' in testCase ? testCase.setup : undefined)?.();
+      const undeclaredResult = await runToolContract(withoutSeverity(testCase.tool), {
+        ...testCase.input,
+      });
+
+      expect(declaredResult.isError).toBe(true);
+      expect(declaredResult.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.ValidationError, data: { reason: testCase.reason } },
+      });
+      expect(JSON.stringify(declaredResult)).toBe(JSON.stringify(undeclaredResult));
     });
   }
 });

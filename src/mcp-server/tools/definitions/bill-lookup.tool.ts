@@ -172,8 +172,11 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
 
   async handler(input, ctx) {
     const api = getCongressApi();
-    if (input.operation !== 'content')
-      noticeIgnoredInputs(ctx, input.operation, { find: input.find });
+    noticeIgnoredInputs(ctx, input.operation, {
+      find: input.operation === 'content' ? undefined : input.find,
+      versionCode:
+        input.operation === 'summaries' ? undefined : normalizeOptionalString(input.versionCode),
+    });
     const fromDateTime = validateIsoDateTime(
       normalizeOptionalString(input.fromDateTime),
       'fromDateTime',

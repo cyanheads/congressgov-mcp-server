@@ -19,11 +19,15 @@ import {
   missingScopeErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
+  noticeOmittedWords,
   notifyIfNoMatches,
   pageLimitInput,
 } from '@/mcp-server/tools/tool-helpers.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
-import { queryMemberRoster } from '@/services/congress-api/member-roster.js';
+import {
+  MEMBER_FILTER_MAX_WORDS,
+  queryMemberRoster,
+} from '@/services/congress-api/member-roster.js';
 import { tokenizeWords } from '@/utils/text-normalization.js';
 
 export const memberLookupTool = tool('congressgov_member_lookup', {
@@ -79,7 +83,7 @@ export const memberLookupTool = tool('congressgov_member_lookup', {
       .string()
       .optional()
       .describe(
-        "Filter member-list results by name (e.g., 'Murkowski', 'ben ray lujan', 'ocasio-cortez'), for 'list' only. Whole-word, case- and accent-insensitive in any order; apostrophes are ignored and dashes or punctuation split words. Falls back to surname matches with a notice when no full name matches. Blank values are treated as unset; non-blank values without a letter or digit are rejected on 'list'.",
+        `Filter member-list results by name (e.g., 'Murkowski', 'ben ray lujan', 'ocasio-cortez'), for 'list' only. Whole-word, case- and accent-insensitive in any order; apostrophes are ignored and dashes or punctuation split words. Repeated words count once, and at most ${MEMBER_FILTER_MAX_WORDS} distinct words are matched. Falls back to surname matches with a notice when no full name matches. Blank values are treated as unset; non-blank values without a letter or digit are rejected on 'list'.`,
       ),
     limit: pageLimitInput(),
     offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
@@ -143,6 +147,7 @@ export const memberLookupTool = tool('congressgov_member_lookup', {
         const roster = await queryMemberRoster({ ...listParams, filter }, ctx);
         result = { data: roster.data, pagination: roster.pagination };
         surnameFallback = roster.surnameFallback;
+        if (roster.filterWords) noticeOmittedWords(ctx, 'filter', roster.filterWords);
       } else {
         result = await api.listMembers(listParams, ctx);
       }

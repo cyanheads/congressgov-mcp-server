@@ -176,7 +176,7 @@ export const senateNominationsTool = tool('congressgov_senate_nominations', {
       .positive()
       .optional()
       .describe(
-        "Batch ordinal within a multi-nominee nomination. Each ordinal addresses a group of nominees; the 'nominees' operation returns every individual in that batch. Use 'get' first to see available ordinals on the nomination's `nominees` array (multi-part parents have no nominees array — use a partitioned form like '851-1' instead).",
+        "Batch ordinal within a multi-nominee nomination, for 'nominees' only: 'list' refuses it and the other operations ignore it. Each ordinal addresses a group of nominees; the 'nominees' operation returns every individual in that batch. Use 'get' first to see available ordinals on the nomination's `nominees` array (multi-part parents have no nominees array — use a partitioned form like '851-1' instead).",
       ),
     fromDateTime: z
       .string()
@@ -213,6 +213,13 @@ export const senateNominationsTool = tool('congressgov_senate_nominations', {
           'incompatible_identity',
           "'list' does not use nominationNumber. Remove nominationNumber to browse, or use 'get' with congress and nominationNumber.",
           { field: 'nominationNumber', operation: input.operation },
+        );
+      }
+      if (input.ordinal !== undefined) {
+        throw ctx.fail(
+          'incompatible_identity',
+          "'list' does not use ordinal. Remove ordinal to browse, or use 'nominees' with congress, nominationNumber, and ordinal.",
+          { field: 'ordinal', operation: input.operation },
         );
       }
       const result = await api.listNominations(
@@ -253,7 +260,11 @@ export const senateNominationsTool = tool('congressgov_senate_nominations', {
         { field: 'nominationNumber', operation: input.operation },
       );
     }
-    noticeIgnoredInputs(ctx, input.operation, { fromDateTime, toDateTime });
+    noticeIgnoredInputs(ctx, input.operation, {
+      ordinal: input.operation === 'nominees' ? undefined : input.ordinal,
+      fromDateTime,
+      toDateTime,
+    });
 
     if (input.operation === 'get') {
       const result = await api.getNomination(input.congress, nominationNumber, ctx);

@@ -845,6 +845,70 @@ describe('billLookupTool', () => {
         ctx,
       );
     });
+
+    it.each(['list', 'get', 'actions'] as const)(
+      "names versionCode ignored on '%s' on both surfaces",
+      async (operation) => {
+        mockApi.listBills.mockResolvedValue({
+          data: [{ number: '2882' }],
+          pagination: { count: 1, nextOffset: null },
+        });
+        mockApi.getBill.mockResolvedValue({ bill: { title: 'Test Bill' } });
+        mockApi.getBillSubResource.mockResolvedValue({
+          data: [{ actionDate: '2024-01-01', text: 'Introduced.' }],
+          pagination: { count: 1, nextOffset: null },
+        });
+        const notice = `'${operation}' does not use versionCode, so it was ignored.`;
+
+        const result = await runToolContract(billLookupTool, {
+          operation,
+          congress: 118,
+          ...(operation === 'list' ? {} : { billType: 'hr', billNumber: 2882 }),
+          versionCode: '00',
+        });
+
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({ notice });
+        expect(joinText(result.content)).toContain(notice);
+      },
+    );
+
+    it('names versionCode beside find in one sentence, and stays silent on a blank versionCode', async () => {
+      mockApi.getBill.mockResolvedValue({ bill: { title: 'Test Bill' } });
+      const bill = { operation: 'get', congress: 118, billType: 'hr', billNumber: 2882 } as const;
+
+      const both = await runToolContract(billLookupTool, {
+        ...bill,
+        find: 'tax',
+        versionCode: '00',
+      });
+      expect(both.structuredContent).toMatchObject({
+        notice: "'get' does not use find or versionCode, so they were ignored.",
+      });
+
+      for (const versionCode of ['', '   ']) {
+        const blank = await runToolContract(billLookupTool, { ...bill, versionCode });
+        expect(blank.structuredContent, JSON.stringify(versionCode)).not.toHaveProperty('notice');
+      }
+    });
+
+    it("draws no ignored-input notice for versionCode on 'summaries', which reads it", async () => {
+      mockApi.getBillSubResource.mockResolvedValue({
+        data: [summaryRow('00', 'Introduced in House', 600)],
+        pagination: { count: 1, nextOffset: null },
+      });
+
+      const result = await runToolContract(billLookupTool, {
+        operation: 'summaries',
+        congress: 118,
+        billType: 'hr',
+        billNumber: 2882,
+        versionCode: '00',
+      });
+
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    });
   });
 
   // ── #94: the echo spells the congress ordinal ──

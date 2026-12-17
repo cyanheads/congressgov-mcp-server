@@ -168,22 +168,6 @@ function httpStatusOf(error: Error): number | undefined {
   return;
 }
 
-function isNativeAbortSignal(value: unknown): value is AbortSignal {
-  if (
-    typeof AbortSignal !== 'function' ||
-    typeof AbortSignal.prototype.throwIfAborted !== 'function' ||
-    !value
-  ) {
-    return false;
-  }
-  try {
-    AbortSignal.prototype.throwIfAborted.call(value);
-    return true;
-  } catch (error) {
-    return !(error instanceof TypeError);
-  }
-}
-
 export class SenateVoteService {
   private readonly baseUrl: string;
   private readonly voteview = new VoteviewSource();
@@ -212,8 +196,7 @@ export class SenateVoteService {
           ),
         ),
       }),
-      () =>
-        this.voteview.sessionVotes(params.congress, params.session, ctx, this.getAbortSignal(ctx)),
+      () => this.voteview.sessionVotes(params.congress, params.session, ctx, ctx?.signal),
     );
 
     /** Roll number is chronological within a session; sort explicitly so order does
@@ -251,7 +234,7 @@ export class SenateVoteService {
     let data = slice;
     let memberEnrichmentUnavailable = false;
     if (!source && slice.length > 0 && voteviewAnswersFor(params.congress)) {
-      const signal = this.getAbortSignal(ctx);
+      const signal = ctx?.signal;
       if (params.requireBioguideId) {
         const voteviewMembers = await this.voteview.members(params.congress, ctx, signal);
         data = enrichSenateMembers(slice, voteviewMembers);
@@ -316,7 +299,7 @@ export class SenateVoteService {
             voteParams,
           ),
         ),
-      () => this.voteview.rollCallVote(voteParams, ctx, this.getAbortSignal(ctx)),
+      () => this.voteview.rollCallVote(voteParams, ctx, ctx?.signal),
     );
   }
 
@@ -368,7 +351,6 @@ export class SenateVoteService {
     data: { congress: number; session: number; voteNumber?: number },
   ): Promise<string> {
     const requestContext = this.getRequestContext(ctx, operation);
-    const signal = this.getAbortSignal(ctx);
     const refusalFallsBack = voteviewAnswersFor(data.congress);
 
     const text = await withCallBudget(
@@ -384,7 +366,7 @@ export class SenateVoteService {
         baseDelayMs: BASE_BACKOFF_MS,
         maxRetries: MAX_ATTEMPTS - 1,
         isTransient: (error: unknown) => this.isRetryableError(error),
-        ...(signal ? { signal } : {}),
+        ...(ctx ? { signal: ctx.signal } : {}),
       },
     );
 
@@ -472,11 +454,6 @@ export class SenateVoteService {
       operation,
       ...(ctx ? { parentContext: ctx } : {}),
     });
-  }
-
-  private getAbortSignal(ctx?: Context): AbortSignal | undefined {
-    const signal = ctx?.signal;
-    return isNativeAbortSignal(signal) ? signal : undefined;
   }
 }
 

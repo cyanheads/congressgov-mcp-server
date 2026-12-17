@@ -18,6 +18,7 @@ import {
 import {
   type CongressApiService,
   getCongressApi,
+  NOT_FOUND_RECOVERY,
 } from '@/services/congress-api/congress-api-service.js';
 import type { Chamber } from '@/services/congress-api/types.js';
 
@@ -246,7 +247,7 @@ export async function readCommittee<T>(
   if (listed === undefined) {
     throw notFound(
       `Committee ${committeeCode} is not in the committee roster. Call \`congressgov_committee_lookup\` with \`operation: 'list'\` and an optional \`filter\` to discover valid codes.`,
-      { committeeCode },
+      { committeeCode, ...NOT_FOUND_RECOVERY },
     );
   }
   return { value: await read(listed), chamber: listed };

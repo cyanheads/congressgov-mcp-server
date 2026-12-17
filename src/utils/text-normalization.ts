@@ -1,5 +1,5 @@
 /**
- * @fileoverview Shared Unicode dash, quote, apostrophe, and word-tokenization helpers.
+ * @fileoverview Shared Unicode dash, quote, apostrophe, word-tokenization, and word-bounding helpers.
  * @module utils/text-normalization
  */
 
@@ -66,4 +66,27 @@ export function tokenizeWords(text: string): string[] {
     .replace(COMBINING_MARK_RE, '')
     .replace(APOSTROPHE_RUN_RE, '');
   return folded.split(NON_WORD_RUN_RE).filter((token) => token.length > 0);
+}
+
+/** The words of a caller's value that take part in matching, and how many distinct words past the cap were left out. */
+export interface BoundedWords {
+  /** The cap applied. */
+  cap: number;
+  /** Distinct words in order of first appearance, at most `cap` of them. */
+  matched: string[];
+  /** Distinct words past the cap, left out of matching. */
+  omitted: number;
+}
+
+/**
+ * Bounds the work one caller value costs a word matcher: repeated words count once,
+ * and only the first `cap` distinct words, in order of first appearance, take part.
+ */
+export function boundWords(words: readonly string[], cap: number): BoundedWords {
+  const distinct = [...new Set(words)];
+  return {
+    cap,
+    matched: distinct.slice(0, cap),
+    omitted: Math.max(0, distinct.length - cap),
+  };
 }

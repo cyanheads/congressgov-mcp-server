@@ -83,6 +83,7 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
       code: JsonRpcErrorCode.ValidationError,
       reason: 'invalid_date_range',
       retryable: false,
+      severity: 'notice',
       when: 'The supplied date is malformed or not a real calendar date.',
       recovery:
         'Pass a valid calendar date formatted as YYYY-MM-DD (for example, 2023-12-14) with no time component.',
@@ -91,6 +92,7 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
       code: JsonRpcErrorCode.ValidationError,
       reason: 'conflicting_identity',
       retryable: false,
+      severity: 'notice',
       when: 'The date parameter was supplied alongside volumeNumber or issueNumber.',
       recovery:
         "Pass either date alone, or omit date and pass volumeNumber (plus issueNumber for 'articles' or 'content').",
@@ -99,6 +101,7 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
       code: JsonRpcErrorCode.ValidationError,
       reason: 'ambiguous_date',
       retryable: false,
+      severity: 'notice',
       when: 'More than one Congressional Record issue was published on the supplied date.',
       recovery:
         'Retry with the volumeNumber and issueNumber of one of the listed issues instead of date, or call issues with that date to inspect all matches.',
@@ -112,7 +115,7 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
       "Volume number. Required for 'issues', 'articles', and 'content' unless 'date' is supplied; cannot be combined with 'date'. Accepts a number or the digit-string form list rows carry.",
     ).optional(),
     issueNumber: numericIdentifier(
-      "Issue number within a volume. Required for 'articles' and 'content' unless 'date' is supplied; cannot be combined with 'date'. List rows carry this as a string (e.g. \"109\") — both forms are accepted.",
+      "Issue number within a volume. Required for 'articles' and 'content' unless 'date' is supplied; cannot be combined with 'date'. Refused by 'list' and ignored by 'issues'. List rows carry this as a string (e.g. \"109\") — both forms are accepted.",
     ).optional(),
     date: z
       .string()
@@ -157,8 +160,6 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
 
   async handler(input, ctx) {
     const api = getCongressApi();
-    if (input.operation !== 'content')
-      noticeIgnoredInputs(ctx, input.operation, { find: input.find });
 
     const rawDate = normalizeOptionalString(input.date);
     const parsedDate = rawDate === undefined ? undefined : parseCalendarDate(rawDate);
@@ -169,6 +170,16 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
         { field: 'date', value: rawDate },
       );
     }
+
+    /**
+     * 'list' refuses issueNumber below and 'issues' with date fails
+     * conflicting_identity, so only an 'issues' volume lookup names it ignored.
+     */
+    noticeIgnoredInputs(ctx, input.operation, {
+      find: input.operation === 'content' ? undefined : input.find,
+      issueNumber:
+        input.operation === 'issues' && parsedDate === undefined ? input.issueNumber : undefined,
+    });
 
     if (input.operation === 'list') {
       if (input.volumeNumber !== undefined) {
@@ -183,6 +194,13 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
           'incompatible_identity',
           "'list' does not use date. Remove date to browse, or use 'issues', 'articles', or 'content' with date.",
           { field: 'date', operation: input.operation },
+        );
+      }
+      if (input.issueNumber !== undefined) {
+        throw ctx.fail(
+          'incompatible_identity',
+          "'list' does not use issueNumber. Remove issueNumber to browse, or use 'articles' or 'content' with volumeNumber and issueNumber (or date).",
+          { field: 'issueNumber', operation: input.operation },
         );
       }
       const result = await api.listDailyRecord(

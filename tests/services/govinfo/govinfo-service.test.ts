@@ -17,6 +17,12 @@ import {
   parseHearingPackageId,
 } from '@/services/govinfo/govinfo-service.js';
 import {
+  ABORT_REASONS,
+  abortedWith,
+  LIVE_SIGNALS,
+  signalAwareFetch,
+} from '../../helpers/abort-reasons.js';
+import {
   CALL_BUDGET_MS,
   jsonResponse,
   stalledHeadersFetch,
@@ -631,6 +637,50 @@ describe('GovInfoService', () => {
       code: JsonRpcErrorCode.Timeout,
       data: { reason: 'upstream_timeout', budgetMs: CALL_BUDGET_MS },
     });
+  });
+
+  /** #155: every reason a caller's signal can abort with ends the lookup before any request. */
+  describe('caller cancellation', () => {
+    const titled = () =>
+      jsonResponse({
+        count: 1,
+        nextPage: null,
+        packages: [{ packageId: 'CHRG-118shrg1', title: 'A Hearing' }],
+      });
+    /** The two ways a caller's cancellation reaches the lookup: its context, or the per-wait option. */
+    const viaCtx = (signal: AbortSignal) => [createMockContext({ signal }), undefined] as const;
+    const viaOption = (signal: AbortSignal) => [createMockContext(), { signal }] as const;
+
+    beforeEach(() => {
+      fetchMock.mockImplementation(signalAwareFetch(titled));
+    });
+
+    it.each(
+      ABORT_REASONS.flatMap(([label, reason]) => [
+        [`ctx.signal aborted with ${label}`, () => viaCtx(abortedWith(reason()))] as const,
+        [`options.signal aborted with ${label}`, () => viaOption(abortedWith(reason()))] as const,
+      ]),
+    )('%s rejects RequestCancelled with no request', async (_label, args) => {
+      const [ctx, options] = args();
+
+      await expect(
+        new GovInfoService(BASE).getHearingTitles(118, ctx, options),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it.each(LIVE_SIGNALS)(
+      '%s on ctx or options answers with one request each',
+      async (_label, signal) => {
+        await expect(
+          new GovInfoService(BASE).getHearingTitles(118, ...viaCtx(signal())),
+        ).resolves.toEqual(new Map([[1, { title: 'A Hearing' }]]));
+        await expect(
+          new GovInfoService(BASE).getHearingTitles(118, ...viaOption(signal())),
+        ).resolves.toEqual(new Map([[1, { title: 'A Hearing' }]]));
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      },
+    );
   });
 
   it('exposes initGovInfo and getGovInfo singleton lifecycle', () => {

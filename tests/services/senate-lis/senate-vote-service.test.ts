@@ -20,6 +20,7 @@ import {
   initSenateVoteService,
   SenateVoteService,
 } from '@/services/senate-lis/senate-vote-service.js';
+import { ABORT_REASONS, abortedWith, signalAwareFetch } from '../../helpers/abort-reasons.js';
 import {
   CALL_BUDGET_MS,
   CLIENT_TIMEOUT_MS,
@@ -961,6 +962,68 @@ describe('SenateVoteService', () => {
           },
         );
       });
+    });
+
+    /**
+     * #155: every reason a caller's signal can abort with ends the call as
+     * cancelled, at each place the service hands the signal on — the feed
+     * request, the Voteview fallback, and the member enrichment after the vote.
+     */
+    describe('caller cancellation', () => {
+      it.each(ABORT_REASONS)(
+        'a signal aborted with %s rejects RequestCancelled after one feed request, asking Voteview nothing',
+        async (_label, reason) => {
+          serve(signalAwareFetch(() => xmlResponse(MENU)));
+          const { value, error } = await settle(
+            service.listVotes(LIST_119_2, createMockContext({ signal: abortedWith(reason()) })),
+          );
+          expect(value).toBeUndefined();
+          expect(error?.code).toBe(JsonRpcErrorCode.RequestCancelled);
+          expect(router.hits(SENATE_HOST)).toBe(1);
+          expect(router.hits(VOTEVIEW_HOST)).toBe(0);
+        },
+      );
+
+      it('a TypeError abort after the vote is read ends member enrichment as cancelled, not as a success', async () => {
+        const controller = new AbortController();
+        serve(async () => ({
+          ...xmlResponse(CLOTURE),
+          /** The caller leaves as the vote's body arrives, before enrichment asks Voteview. */
+          text: async () => {
+            controller.abort(new TypeError('boom'));
+            return CLOTURE;
+          },
+        }));
+        const { value, error } = await settle(
+          service.getVoteMembers(
+            { congress: 118, session: 2, voteNumber: 1, limit: 2, offset: 0 },
+            createMockContext({ signal: controller.signal }),
+          ),
+        );
+        expect(value).toBeUndefined();
+        expect(error?.code).toBe(JsonRpcErrorCode.RequestCancelled);
+        expect(router.hits(VOTEVIEW_HOST)).toBe(0);
+      });
+
+      type Call = (ctx: ReturnType<typeof createMockContext>) => Promise<unknown>;
+      it.each([
+        ['listVotes', (ctx) => service.listVotes(LIST_119_2, ctx)],
+        ['getVote', (ctx) => service.getVote(VOTE_119_2_256, ctx)],
+      ] as Array<[string, Call]>)(
+        '%s: a TypeError abort as the call falls back to Voteview ends it as cancelled, not as a Voteview answer',
+        async (_label, call) => {
+          const controller = new AbortController();
+          serve(refused);
+          const ctx = createMockContext({ signal: controller.signal });
+          /** The caller leaves between the feed's refusal and the fallback's first wait. */
+          vi.spyOn(ctx.log, 'notice').mockImplementation(() => {
+            controller.abort(new TypeError('boom'));
+          });
+          const { value, error } = await settle(call(ctx));
+          expect(value).toBeUndefined();
+          expect(error?.code).toBe(JsonRpcErrorCode.RequestCancelled);
+        },
+      );
     });
 
     /**

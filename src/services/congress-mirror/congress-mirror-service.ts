@@ -109,14 +109,15 @@ export class CongressMirrorService {
    * Keyword-search the mirror. `toFtsMatch` translates the query grammar to the
    * FTS5 `MATCH`, every term individually quoted; a query it can't translate
    * fails `invalid_query` before any SQL runs, and the page carries each unmatched
-   * `(`, `)`, or `"` the translation ignored and each exclusion form it applied.
+   * `(`, `)`, or `"` the translation ignored, each exclusion form it applied, and
+   * how many words past `MAX_QUERY_WORDS` it left out.
    * Optional exact-match filters ride the indexed columns; results are BM25-ranked.
    */
   async search(
     filters: SearchBillsFilters,
     ctx: Context,
-  ): Promise<SearchBillsPage & Pick<FtsQuery, 'exclusions' | 'unmatched'>> {
-    const { exclusions, match, unmatched } = toFtsMatch(filters.query);
+  ): Promise<SearchBillsPage & Pick<FtsQuery, 'exclusions' | 'omittedWords' | 'unmatched'>> {
+    const { exclusions, match, omittedWords, unmatched } = toFtsMatch(filters.query);
 
     const structured: QueryFilter[] = [];
     if (filters.congress !== undefined) {
@@ -151,6 +152,7 @@ export class CongressMirrorService {
       limit: filters.limit,
       unmatched,
       exclusions,
+      ...(omittedWords !== undefined ? { omittedWords } : {}),
     };
   }
 }

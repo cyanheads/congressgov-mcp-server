@@ -30,7 +30,11 @@ vi.mock('@/config/server-config.js', () => ({
   }),
 }));
 
-import { committeeLookupTool } from '@/mcp-server/tools/definitions/committee-lookup.tool.js';
+import {
+  committeeLookupTool,
+  normalizeForMatch,
+} from '@/mcp-server/tools/definitions/committee-lookup.tool.js';
+import { invalidFilterErrorContract } from '@/mcp-server/tools/tool-helpers.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 
 /** The real API client, for the cases where the call budget across chained requests is under test. */
@@ -1066,6 +1070,476 @@ describe('committeeLookupTool', () => {
       const rows = result.data as Array<Record<string, unknown>>;
       expect(rows.every((r) => !r.approximate)).toBe(true);
       expect(rows.map((r) => r.systemCode)).toContain('hsju00');
+    });
+  });
+
+  // ── #152: filter words, letter-free filters, and name resolution ────────────
+
+  describe('filter words and letter-free filters', () => {
+    /** Names as the live roster carries them. */
+    const ROSTER = [
+      {
+        name: 'Children, Youth, and Families (Select) Committee',
+        systemCode: 'hlcf00',
+        chamber: 'House',
+      },
+      {
+        name: 'Children and Families Subcommittee',
+        systemCode: 'sshr06',
+        chamber: 'Senate',
+        parent: { systemCode: 'sshr00' },
+      },
+      {
+        name: "Children's Health and Environmental Responsibility Subcommittee",
+        systemCode: 'ssev17',
+        chamber: 'Senate',
+        parent: { systemCode: 'ssev00' },
+      },
+      {
+        name: "Western Hemisphere, Transnational Crime, Civilian Security, Democracy, Human Rights, and Global Women's Issues Subcommittee",
+        systemCode: 'ssfr06',
+        chamber: 'Senate',
+        parent: { systemCode: 'ssfr00' },
+      },
+      {
+        name: 'Task Force on Social Security and Women Subcommittee',
+        systemCode: 'hlse05',
+        chamber: 'House',
+        parent: { systemCode: 'hlse00' },
+      },
+      { name: "Freedmen's Affairs Committee", systemCode: 'nr00013789', chamber: 'House' },
+      { name: 'Elections no. 1 Committee', systemCode: 'n2007069138', chamber: 'House' },
+      { name: 'Armed Services Committee', systemCode: 'hsas00', chamber: 'House' },
+      { name: 'Armed Services Committee', systemCode: 'ssas00', chamber: 'Senate' },
+      {
+        name: 'Civil Rights and Human Services Subcommittee',
+        systemCode: 'hsed07',
+        chamber: 'House',
+        parent: { systemCode: 'hsed00' },
+      },
+      {
+        name: 'National Parks Subcommittee',
+        systemCode: 'sseg04',
+        chamber: 'Senate',
+        parent: { systemCode: 'sseg00' },
+      },
+      {
+        name: 'Patents, Copyrights and Trademarks Subcommittee',
+        systemCode: 'ssju06',
+        chamber: 'Senate',
+        parent: { systemCode: 'ssju00' },
+      },
+      { name: 'Watergate Committee', systemCode: 'slzp00', chamber: 'Senate' },
+      {
+        name: 'Investigate Whitewater Development Corporation and Related Matters (Special) Committee',
+        systemCode: 'spww00',
+        chamber: 'Senate',
+      },
+    ];
+
+    beforeEach(() => {
+      mockApi.listCommittees.mockResolvedValue({
+        data: ROSTER,
+        pagination: { count: ROSTER.length, nextOffset: null },
+      });
+    });
+
+    /** `list` with `filter` through the tool contract; codes sorted, approximate rows marked `~`. */
+    async function listFiltered(filter: string) {
+      const result = await runToolContract(committeeLookupTool, {
+        operation: 'list',
+        filter,
+        limit: 250,
+      });
+      const data = ((result.structuredContent as { data?: unknown[] }).data ?? []) as Array<{
+        systemCode: string;
+        approximate?: boolean;
+      }>;
+      const codes = data.map((row) => `${row.systemCode}${row.approximate ? '~' : ''}`).toSorted();
+      return { result, codes };
+    }
+
+    it.each([
+      ["children's", ['hlcf00', 'ssev17', 'sshr06']],
+      ["women's", ['hlse05', 'ssfr06']],
+      ['children’s', ['hlcf00', 'ssev17', 'sshr06']],
+      ['children\u02bcs', ['hlcf00', 'ssev17', 'sshr06']],
+    ])('keeps an apostrophe as a word break: %j matches %j', async (filter, expected) => {
+      const { result, codes } = await listFiltered(filter);
+      expect(codes).toEqual(expected);
+      for (const code of expected) expect(contentText(result)).toContain(code);
+    });
+
+    it('still finds a possessive with a misspelled word among approximate matches', async () => {
+      const { codes } = await listFiltered("children's helth");
+      expect(codes).toEqual(['ssev17~']);
+    });
+
+    it.each(['', '   '])(
+      'treats filter %j as unset: the upstream page, no notice, no filter echo',
+      async (filter) => {
+        mockApi.listCommittees.mockResolvedValue({
+          data: ROSTER.slice(0, 2),
+          pagination: { count: 818, nextOffset: 2 },
+        });
+        const result = await runToolContract(committeeLookupTool, {
+          operation: 'list',
+          filter,
+          limit: 2,
+        });
+        expect(result.isError).toBeFalsy();
+        expect(mockApi.listCommittees).toHaveBeenCalledTimes(1);
+        expect(mockApi.listCommittees).toHaveBeenCalledWith(
+          expect.objectContaining({ limit: 2, offset: 0 }),
+          expect.anything(),
+        );
+        expect(result.structuredContent).toMatchObject({
+          effectiveQuery: 'committees',
+          pagination: { count: 818, nextOffset: 2 },
+        });
+        expect(result.structuredContent).not.toHaveProperty('notice');
+        expect(contentText(result)).toContain('818 results');
+      },
+    );
+
+    it.each(['get', 'bills'] as const)(
+      "ignores a filter with no letter or digit on '%s' with the ignored-input notice",
+      async (operation) => {
+        mockApi.getCommittee.mockResolvedValue({ committee: { name: 'Judiciary Committee' } });
+        mockApi.getCommitteeSubResource.mockResolvedValue({
+          data: [{ number: '1' }],
+          pagination: { count: 1, nextOffset: null },
+        });
+        const result = await runToolContract(committeeLookupTool, {
+          operation,
+          committeeCode: 'hsju00',
+          filter: '---',
+          order: 'oldest',
+        });
+        expect(result.isError).toBeFalsy();
+        const notice = `'${operation}' does not use filter, so it was ignored.`;
+        expect(result.structuredContent).toMatchObject({ notice });
+        expect(contentText(result)).toContain(notice);
+      },
+    );
+
+    it("refuses committeeCode on 'list' before looking at a letter-free filter", async () => {
+      const result = await runToolContract(committeeLookupTool, {
+        operation: 'list',
+        committeeCode: 'hsju00',
+        filter: '---',
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'incompatible_identity', field: 'committeeCode' } },
+      });
+      expect(mockApi.listCommittees).not.toHaveBeenCalled();
+    });
+
+    it.each(['---', '_', '___', "'", '\u02bc', '\u0301', '\u1dc0', '\u20dd', ' -_- '])(
+      'refuses filter %j, which holds no letter or digit, with invalid_filter before any request',
+      async (filter) => {
+        const result = await runToolContract(committeeLookupTool, { operation: 'list', filter });
+
+        expect(mockApi.listCommittees).not.toHaveBeenCalled();
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            message: `Filter '${filter.trim()}' contains no letter or digit to match against.`,
+            data: {
+              reason: 'invalid_filter',
+              retryable: false,
+              field: 'filter',
+              value: filter.trim(),
+              recovery: { hint: invalidFilterErrorContract.recovery },
+            },
+          },
+        });
+        // content[] renders the message as Markdown, escaping `_`.
+        const text = contentText(result);
+        expect(text).toContain('contains no letter or digit to match against.');
+        expect(text).toContain(invalidFilterErrorContract.recovery);
+      },
+    );
+
+    it.each([
+      ['armed_services', 'armed services', ['hsas00', 'ssas00']],
+      ['pa\u1dc0rks', 'parks', ['sseg04']],
+      ['parks\u20dd', 'parks', ['sseg04']],
+      ['pa\u0301rks', 'parks', ['sseg04']],
+    ])('matches %j exactly as %j', async (filter, plain, expected) => {
+      const marked = await listFiltered(filter);
+      const unmarked = await listFiltered(plain);
+      expect(unmarked.codes).toEqual(expected);
+      expect(marked.codes).toEqual(expected);
+      const text = contentText(marked.result);
+      for (const code of expected) expect(text).toContain(code);
+      expect(text).not.toContain('approximate');
+    });
+
+    it.each(['суд', '司法', 'Ø', 'ж', '3'])(
+      'answers %j, a word no committee name holds, with an empty page and the no-match notice',
+      async (filter) => {
+        const { result, codes } = await listFiltered(filter);
+
+        expect(result.isError).toBeFalsy();
+        expect(mockApi.listCommittees).toHaveBeenCalled();
+        expect(codes).toEqual([]);
+        const notice = `No committees matched '${filter}'. Call 'list' without filter to browse all committees.`;
+        expect(result.structuredContent).toMatchObject({
+          notice,
+          effectiveQuery: `committees (filter=${filter})`,
+          pagination: { count: 0, nextOffset: null },
+        });
+        expect(contentText(result)).toContain(notice);
+      },
+    );
+
+    it('still matches a one-character word to the same word in an approximate match', async () => {
+      const { codes } = await listFiltered('electoins no 1');
+      expect(codes).toEqual(['n2007069138~']);
+    });
+
+    it('resolves a committee name with marks given as committeeCode as it resolves the plain name', async () => {
+      mockApi.getCommittee.mockResolvedValue({
+        committee: { name: 'Watergate Committee', systemCode: 'slzp00' },
+      });
+      for (const committeeCode of ['Water\u1dc0gate', 'Watergate']) {
+        mockApi.getCommittee.mockClear();
+        const result = await runToolContract(committeeLookupTool, {
+          operation: 'get',
+          committeeCode,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(mockApi.getCommittee).toHaveBeenCalledExactlyOnceWith(
+          'senate',
+          'slzp00',
+          expect.anything(),
+        );
+        const notice = `Resolved '${committeeCode}' → slzp00 (Watergate Committee).`;
+        expect(result.structuredContent).toMatchObject({
+          committee: { systemCode: 'slzp00' },
+          notice,
+        });
+        expect(contentText(result)).toContain(notice);
+      }
+    });
+
+    it("splits a committee name given as committeeCode at '_' as it splits at a space", async () => {
+      mockApi.getCommittee.mockImplementation(async (_chamber: string, code: string) => ({
+        committee: { systemCode: code, isCurrent: true },
+      }));
+      const candidates = async (committeeCode: string) => {
+        const result = await runToolContract(committeeLookupTool, {
+          operation: 'get',
+          committeeCode,
+        });
+        const data = (result.structuredContent as { data: Array<Record<string, unknown>> }).data;
+        return {
+          rows: data.map((row) => `${row.systemCode}${row.approximate ? '~' : ''}`).toSorted(),
+          notice: (result.structuredContent as { notice?: string }).notice,
+        };
+      };
+
+      const plain = await candidates('armed services');
+      const underscored = await candidates('armed_services');
+      expect(plain.rows).toEqual(['hsas00', 'ssas00']);
+      expect(underscored.rows).toEqual(plain.rows);
+      expect(underscored.notice).toBe(
+        "'armed_services' matched 2 committees. Use the systemCode from one of these results, or narrow your name.",
+      );
+    });
+
+    it('declares the shared invalid_filter contract and describes the refusal on filter', () => {
+      expect(committeeLookupTool.errors).toContainEqual(invalidFilterErrorContract);
+      const description = committeeLookupTool.input.shape.filter.description;
+      expect(description).toContain("'list' only");
+      expect(description).toMatch(/blank is unset; a value with no letter or digit is rejected/i);
+    });
+
+    it('describes the word bound and the empty page on filter', () => {
+      const description = committeeLookupTool.input.shape.filter.description;
+      expect(description).toContain('at most 32 distinct words are matched');
+      expect(description).toContain('Repeated words count once');
+      expect(description).toContain('if none comes close, the page is empty');
+      expect(description).not.toContain('the closest names return');
+    });
+
+    describe('compatibility forms', () => {
+      const FINANCE = [
+        { name: 'Finance Committee', systemCode: 'ssfi00', chamber: 'Senate' },
+        { name: 'Financial Services Committee', systemCode: 'hsba00', chamber: 'House' },
+      ];
+
+      beforeEach(() => {
+        mockApi.listCommittees.mockResolvedValue({
+          data: [...ROSTER, ...FINANCE],
+          pagination: { count: ROSTER.length + FINANCE.length, nextOffset: null },
+        });
+      });
+
+      it.each([
+        ['\uff21rmed', 'armed', ['hsas00', 'ssas00']],
+        ['\ufb01nance', 'finance', ['ssfi00']],
+        ['\u2460', '1', ['n2007069138']],
+      ])('matches %j exactly as %j', async (filter, plain, expected) => {
+        const folded = await listFiltered(filter);
+        const unfolded = await listFiltered(plain);
+        expect(unfolded.codes).toEqual(expected);
+        expect(folded.codes).toEqual(expected);
+        const text = contentText(folded.result);
+        for (const code of expected) expect(text).toContain(code);
+        expect(text).not.toContain('approximate');
+      });
+
+      it('accepts a symbol that folds to letters, answering a no-match with the no-match notice', async () => {
+        const { result, codes } = await listFiltered('\u2122');
+
+        expect(result.isError).toBeFalsy();
+        expect(codes).toEqual([]);
+        const notice =
+          "No committees matched '\u2122'. Call 'list' without filter to browse all committees.";
+        expect(result.structuredContent).toMatchObject({ notice });
+        expect(contentText(result)).toContain(notice);
+      });
+
+      it.each(['\u2026', '\u00a9'])(
+        'still refuses %j, which folds to no letter or digit',
+        async (filter) => {
+          const result = await runToolContract(committeeLookupTool, { operation: 'list', filter });
+
+          expect(mockApi.listCommittees).not.toHaveBeenCalled();
+          expect(result.structuredContent).toMatchObject({
+            error: { data: { reason: 'invalid_filter', field: 'filter', value: filter } },
+          });
+        },
+      );
+
+      it('resolves a committee name in compatibility forms given as committeeCode as it resolves the plain name', async () => {
+        mockApi.getCommittee.mockResolvedValue({
+          committee: { name: 'Watergate Committee', systemCode: 'slzp00' },
+        });
+        for (const committeeCode of ['\uff37atergate', 'Watergate']) {
+          mockApi.getCommittee.mockClear();
+          const result = await runToolContract(committeeLookupTool, {
+            operation: 'get',
+            committeeCode,
+          });
+
+          expect(mockApi.getCommittee).toHaveBeenCalledExactlyOnceWith(
+            'senate',
+            'slzp00',
+            expect.anything(),
+          );
+          const notice = `Resolved '${committeeCode}' → slzp00 (Watergate Committee).`;
+          expect(result.structuredContent).toMatchObject({ notice });
+          expect(contentText(result)).toContain(notice);
+        }
+      });
+    });
+
+    describe('distinct words matched', () => {
+      const SSFR06_WORDS = [
+        'western',
+        'hemisphere',
+        'transnational',
+        'crime',
+        'civilian',
+        'security',
+        'democracy',
+        'human',
+        'rights',
+        'global',
+        'women',
+        'issues',
+        'subcommittee',
+      ];
+      /** 32 distinct words, every one inside ssfr06's name; no other name holds them all. */
+      const INSIDE_SSFR06 = [
+        ...SSFR06_WORDS,
+        ...SSFR06_WORDS.map((word) => word.slice(0, -1)),
+        ...SSFR06_WORDS.map((word) => word.slice(0, -2)),
+      ].slice(0, 32);
+      const WATERGATE_SUBSTRINGS = Array.from({ length: 7 }, (_, length) =>
+        Array.from({ length: 7 - length }, (_, start) =>
+          'watergate'.slice(start, start + length + 3),
+        ),
+      ).flat();
+      const COMMITTEE_SUBSTRINGS = ['committee', 'committe', 'committ', 'commit', 'mmittee'];
+      /** 32 distinct words, every one inside 'Watergate Committee'. */
+      const INSIDE_WATERGATE = [
+        ...new Set([...WATERGATE_SUBSTRINGS, ...COMMITTEE_SUBSTRINGS]),
+      ].slice(0, 32);
+      const bound = (field: string, left: number) =>
+        `Only the first 32 distinct words of ${field} were matched; ${left} more ${left === 1 ? 'was' : 'were'} left out.`;
+
+      it('builds fixtures of 32 distinct words', () => {
+        expect(new Set(INSIDE_SSFR06).size).toBe(32);
+        expect(new Set(INSIDE_WATERGATE).size).toBe(32);
+      });
+
+      it('matches every word of a full committee name', async () => {
+        const name = ROSTER.find((row) => row.systemCode === 'ssfr06')?.name ?? '';
+        const { result, codes } = await listFiltered(name);
+        expect(codes).toEqual(['ssfr06']);
+        expect(result.structuredContent).not.toHaveProperty('notice');
+      });
+
+      it('matches every word of a filter with 32 distinct words', async () => {
+        const words = [...INSIDE_SSFR06.slice(0, 31), 'zzzz'];
+        const { result, codes } = await listFiltered(words.join(' '));
+        expect(codes).toEqual([]);
+        expect((result.structuredContent as { notice?: string }).notice).toMatch(
+          /^No committees matched '/,
+        );
+        expect(contentText(result)).not.toContain('distinct words');
+      });
+
+      it('leaves out the distinct words past the first 32 and says so on both surfaces', async () => {
+        const { result, codes } = await listFiltered([...INSIDE_SSFR06, 'zzzz'].join(' '));
+        expect(codes).toEqual(['ssfr06']);
+        expect(result.structuredContent).toMatchObject({ notice: bound('filter', 1) });
+        expect(contentText(result)).toContain(bound('filter', 1));
+      });
+
+      it('counts a repeated word once', async () => {
+        const junk = ['zzza', 'zzzb', 'zzzc', 'zzzd', 'zzze', 'zzzf', 'zzzg', 'zzzh'];
+        const words = [...INSIDE_SSFR06.flatMap((word) => [word, word]), ...junk, ...junk];
+        const { result, codes } = await listFiltered(words.join(' '));
+        expect(codes).toEqual(['ssfr06']);
+        expect(result.structuredContent).toMatchObject({ notice: bound('filter', 8) });
+        expect(contentText(result)).toContain(bound('filter', 8));
+      });
+
+      it('matches a word repeated past 32 times once, keeping the words after it', async () => {
+        const { result, codes } = await listFiltered(`${'armed '.repeat(40)}services`);
+        expect(codes).toEqual(['hsas00', 'ssas00']);
+        expect(result.structuredContent).not.toHaveProperty('notice');
+      });
+
+      it('resolves a committee name given as committeeCode from its first 32 distinct words, saying so', async () => {
+        mockApi.getCommittee.mockResolvedValue({
+          committee: { name: 'Watergate Committee', systemCode: 'slzp00' },
+        });
+        const committeeCode = [...INSIDE_WATERGATE, 'zzzz'].join(' ');
+        const result = await runToolContract(committeeLookupTool, {
+          operation: 'get',
+          committeeCode,
+        });
+
+        expect(mockApi.getCommittee).toHaveBeenCalledExactlyOnceWith(
+          'senate',
+          'slzp00',
+          expect.anything(),
+        );
+        const notice = `${bound('committeeCode', 1)} Resolved '${committeeCode}' → slzp00 (Watergate Committee).`;
+        expect(result.structuredContent).toMatchObject({
+          committee: { systemCode: 'slzp00' },
+          notice,
+        });
+        expect(contentText(result)).toContain(bound('committeeCode', 1));
+      });
     });
   });
 
@@ -2604,5 +3078,287 @@ describe('committeeLookupTool', () => {
         '{congress, type, number, actionDate, relationshipType, updateDate, url}',
       );
     });
+  });
+});
+
+describe('normalizeForMatch', () => {
+  it.each([
+    ['Armed Services', 'armed services'],
+    ['armed_services', 'armed services'],
+    ["Children's", 'children s'],
+    ['Children’s', 'children s'],
+    ['Children\u02bcs', 'children s'],
+    ['U.S.-China Economic', 'u s china economic'],
+    ['  Ways   and\tMeans\n', 'ways and means'],
+    ['Pétition', 'petition'],
+    ['Pe\u0301tition', 'petition'],
+    ['Judi\u1dc0ciary', 'judiciary'],
+    ['judiciary\u20dd', 'judiciary'],
+    ['İnterior', 'interior'],
+    ['Elections no. 1', 'elections no 1'],
+    ['суд', 'суд'],
+    ['司法', '司法'],
+    ['Ø', 'ø'],
+    ['\uff21rmed', 'armed'],
+    ['\ufb01nance', 'finance'],
+    ['\u01c4', 'dz'],
+    ['\u01c5', 'dz'],
+    ['\u3392', 'mhz'],
+    ['\u2122', 'tm'],
+    ['\u2460', '1'],
+    ['\u00bd', '1 2'],
+    ['\u00b2', '2'],
+    ['\u2163', 'iv'],
+    ['\u1f82', '\u03b1'],
+    ['\uff76\uff9e', '\u30ab'],
+    ['\u30ac', '\u30ab'],
+    ['\u0e33', '\u0e32'],
+    ['\u0eb3', '\u0eb2'],
+    [
+      '\ufdfa',
+      '\u0635\u0644\u0649 \u0627\u0644\u0644\u0647 \u0639\u0644\u064a\u0647 \u0648\u0633\u0644\u0645',
+    ],
+    ['---', ''],
+    ['_', ''],
+    ["'", ''],
+    ['\u02bc', ''],
+    ['\u0301\u1dc0\u20dd', ''],
+    ['\u2026', ''],
+    ['\u00a9', ''],
+    ['   ', ''],
+  ])('normalizes %j to %j', (input, expected) => {
+    expect(normalizeForMatch(input)).toBe(expected);
+  });
+});
+
+describe('normalizeForMatch timing', () => {
+  /** Least thread CPU microseconds per call over `rounds` batches of `batch` calls. */
+  function leastCpuMicrosPerCall(input: string, batch: number, rounds = 5): number {
+    let least = Number.POSITIVE_INFINITY;
+    for (let round = 0; round < rounds; round++) {
+      const start = process.threadCpuUsage();
+      for (let i = 0; i < batch; i++) normalizeForMatch(input);
+      const used = process.threadCpuUsage(start);
+      least = Math.min(least, (used.user + used.system) / batch);
+    }
+    return least;
+  }
+
+  /** About 80k characters per batch, so every batch spans far more than the timer's 1 µs resolution. */
+  const batchFor = (chars: number) => Math.max(1, Math.round(80_000 / chars));
+
+  /**
+   * Doubles the input from 5k characters to `maxChars`, timing the 5k baseline again
+   * beside each size and checking the absolute bound before the next doubling. Returns
+   * the least size/baseline ratio of three pairs at the largest size.
+   */
+  function growthAtLargest(
+    build: (chars: number) => string,
+    maxChars: number,
+    microsPerChar: number,
+  ): number {
+    const baseline = build(5_000);
+    let growth = Number.POSITIVE_INFINITY;
+    for (let chars = 10_000; chars <= maxChars; chars *= 2) {
+      const input = build(chars);
+      growth = Number.POSITIVE_INFINITY;
+      for (let pair = 0; pair < 3; pair++) {
+        const base = leastCpuMicrosPerCall(baseline, batchFor(5_000));
+        const micros = leastCpuMicrosPerCall(input, batchFor(chars));
+        /** A per-character bound: linear normalization runs far inside it at every size. */
+        expect(micros, `${chars} chars`).toBeLessThan(chars * microsPerChar);
+        growth = Math.min(growth, micros / base);
+      }
+    }
+    return growth;
+  }
+
+  /** Label, input builder, largest size, growth bound, and an optional per-character bound. */
+  const shapes: Array<[string, (chars: number) => string, number, number, number?]> = [
+    [
+      'combining marks after a letter',
+      (chars) => `a${'\u0301\u0316'.repeat(chars / 2)}b`,
+      320_000,
+      256,
+    ],
+    ['precomposed letters', (chars) => '\u00e9'.repeat(chars), 320_000, 256],
+    ['letters with three marks', (chars) => '\u1f82'.repeat(chars), 320_000, 256],
+    [
+      'halfwidth sound marks after a letter',
+      (chars) => `a${'\uff9e\uff9f'.repeat(chars / 2)}b`,
+      320_000,
+      256,
+    ],
+    [
+      'halfwidth sound marks after a letter with two marks',
+      (chars) => `\u01d6${'\uff9e'.repeat(chars)}b`,
+      320_000,
+      256,
+    ],
+    ['Thai and Lao am vowels', (chars) => '\u0e33\u0eb3'.repeat(chars / 2), 320_000, 256],
+    ['dotted capital I', (chars) => '\u0130'.repeat(chars), 320_000, 256],
+    /** U+FDFA reads as 18 characters in four words, so each input character carries that much text. */
+    ['a long ligature', (chars) => '\ufdfa'.repeat(chars), 320_000, 256, 2],
+    ['one long line ending in a break', (chars) => `${'§1 x'.repeat(chars / 4)}\ny`, 80_000, 64],
+    ['breaks throughout', (chars) => '  \r\n'.repeat(chars / 4), 80_000, 64],
+  ];
+
+  for (const [label, build, maxChars, maxGrowth, microsPerChar = 0.5] of shapes) {
+    it(`normalizes ${label} in linear time up to ${maxChars} characters`, { timeout: 0 }, () => {
+      expect(growthAtLargest(build, maxChars, microsPerChar)).toBeLessThan(maxGrowth);
+    });
+  }
+});
+
+describe('committee name matching up to the default request body limit', () => {
+  /** The framework's default MCP_HTTP_MAX_BODY_BYTES: no larger request reaches the HTTP transport at its default settings. */
+  const BODY_LIMIT_CHARS = 1024 * 1024;
+  const BASELINE_CHARS = 4096;
+  const VOCABULARY = [
+    'armed',
+    'services',
+    'judiciary',
+    'finance',
+    'commerce',
+    'science',
+    'transportation',
+    'infrastructure',
+    'energy',
+    'natural',
+    'resources',
+    'foreign',
+    'affairs',
+    'homeland',
+    'security',
+    'veterans',
+    'agriculture',
+    'nutrition',
+    'forestry',
+    'budget',
+    'appropriations',
+    'oversight',
+    'reform',
+    'education',
+    'labor',
+    'health',
+    'pensions',
+    'intelligence',
+    'ethics',
+    'rules',
+    'administration',
+    'banking',
+    'housing',
+    'urban',
+    'environment',
+    'public',
+    'works',
+    'small',
+    'business',
+    'entrepreneurship',
+  ];
+  /** As many rows as the live roster, each name 4 to 16 words long. */
+  const ROWS = Array.from({ length: 818 }, (_, i) => ({
+    name: `${Array.from({ length: 3 + (i % 13) }, (_, j) => VOCABULARY[(i * 7 + j * 11) % VOCABULARY.length]).join(' ')} Committee`,
+    systemCode: `hs${i.toString(36).padStart(4, '0')}`,
+    chamber: 'House',
+  }));
+  const api = {
+    listCommittees: vi.fn(async (params: { chamber?: string; offset?: number }) => {
+      if (params.chamber !== 'house') {
+        return { data: [], pagination: { count: 0, nextOffset: null } };
+      }
+      const offset = params.offset ?? 0;
+      const next = offset + 250;
+      return {
+        data: ROWS.slice(offset, next),
+        pagination: { count: ROWS.length, nextOffset: next < ROWS.length ? next : null },
+      };
+    }),
+    getCommittee: vi.fn(),
+    getCommitteeSubResource: vi.fn(),
+  };
+
+  beforeEach(() => {
+    vi.mocked(getCongressApi).mockReturnValue(api as any);
+  });
+
+  /** `chars` characters of distinct words, none of them inside a committee name. */
+  function distinctWords(chars: number): string {
+    const words: string[] = [];
+    let length = 0;
+    for (let i = 0; length < chars; i++) {
+      const word = `q${i.toString(36)}`;
+      words.push(word);
+      length += word.length + 1;
+    }
+    return words.join(' ').slice(0, chars);
+  }
+
+  /** Least thread CPU microseconds of `rounds` handler calls. */
+  async function leastCpuMicros(run: () => Promise<unknown>, rounds: number): Promise<number> {
+    let least = Number.POSITIVE_INFINITY;
+    for (let round = 0; round < rounds; round++) {
+      const start = process.threadCpuUsage();
+      await run();
+      const used = process.threadCpuUsage(start);
+      least = Math.min(least, used.user + used.system);
+    }
+    return least;
+  }
+
+  /** A fixed part for the roster pass and a per-character part for reading the value. */
+  const boundFor = (chars: number) => 100_000 + chars * 0.5;
+
+  /**
+   * Doubles the value from 4,096 characters to the body limit, timing the baseline
+   * again beside each size and checking the absolute bound before the next doubling.
+   * Returns the least size/baseline ratio of three pairs at the largest size.
+   */
+  async function growthToBodyLimit(call: (value: string) => Promise<unknown>): Promise<number> {
+    const baseline = distinctWords(BASELINE_CHARS);
+    let growth = Number.POSITIVE_INFINITY;
+    for (let chars = BASELINE_CHARS * 2; chars <= BODY_LIMIT_CHARS; chars *= 2) {
+      const value = distinctWords(chars);
+      growth = Number.POSITIVE_INFINITY;
+      for (let pair = 0; pair < 3; pair++) {
+        const base = await leastCpuMicros(() => call(baseline), 3);
+        expect(base, `${BASELINE_CHARS} chars`).toBeLessThan(boundFor(BASELINE_CHARS));
+        const micros = await leastCpuMicros(() => call(value), 2);
+        expect(micros, `${chars} chars`).toBeLessThan(boundFor(chars));
+        growth = Math.min(growth, micros / base);
+      }
+    }
+    return growth;
+  }
+
+  it('lists with a body-limit filter in linear time', { timeout: 0 }, async () => {
+    const list = async (filter: string) => {
+      const ctx = createMockContext({ errors: committeeLookupTool.errors });
+      const result = await committeeLookupTool.handler(
+        committeeLookupTool.input.parse({ operation: 'list', filter }),
+        ctx,
+      );
+      expect(result.data).toEqual([]);
+      expect(getEnrichment(ctx).notice).toMatch(
+        /^Only the first 32 distinct words of filter were matched/,
+      );
+    };
+    expect(await growthToBodyLimit(list)).toBeLessThan(256);
+  });
+
+  it('resolves a body-limit committeeCode in linear time', { timeout: 0 }, async () => {
+    const get = async (committeeCode: string) => {
+      const ctx = createMockContext({ errors: committeeLookupTool.errors });
+      const result = await committeeLookupTool.handler(
+        committeeLookupTool.input.parse({ operation: 'get', committeeCode }),
+        ctx,
+      );
+      expect(result.data).toEqual([]);
+      expect(getEnrichment(ctx).notice).toMatch(
+        /^Only the first 32 distinct words of committeeCode were matched/,
+      );
+    };
+    expect(await growthToBodyLimit(get)).toBeLessThan(256);
+    expect(api.getCommittee).not.toHaveBeenCalled();
   });
 });

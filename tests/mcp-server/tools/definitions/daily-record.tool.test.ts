@@ -837,4 +837,152 @@ describe('dailyRecordTool', () => {
       expect(mockFetch).not.toHaveBeenCalled();
     });
   });
+
+  // ── #151: 'list' refuses issueNumber; 'issues' names it ignored ───────────
+
+  describe('issueNumber outside articles and content (#151)', () => {
+    const LIST_ISSUE_MESSAGE =
+      "'list' does not use issueNumber. Remove issueNumber to browse, or use 'articles' or 'content' with volumeNumber and issueNumber (or date).";
+
+    function noServiceCalls(): boolean {
+      return Object.values(mockApi).every((mock) => mock.mock.calls.length === 0);
+    }
+
+    it.each(['206', 206])(
+      "refuses issueNumber %o on 'list' as incompatible_identity before any request",
+      async (issueNumber) => {
+        const result = await runToolContract(dailyRecordTool, {
+          operation: 'list',
+          issueNumber,
+          limit: 1,
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            message: LIST_ISSUE_MESSAGE,
+            data: {
+              reason: 'incompatible_identity',
+              field: 'issueNumber',
+              operation: 'list',
+              retryable: false,
+            },
+          },
+        });
+        expect(renderedText(result)).toContain(LIST_ISSUE_MESSAGE);
+        expect(noServiceCalls()).toBe(true);
+      },
+    );
+
+    it("still names volumeNumber, then date, ahead of issueNumber on 'list'", async () => {
+      for (const [payload, field] of [
+        [{ operation: 'list', volumeNumber: 169, issueNumber: '206' }, 'volumeNumber'],
+        [{ operation: 'list', date: '2023-12-14', issueNumber: '206' }, 'date'],
+      ] as const) {
+        const result = await runToolContract(dailyRecordTool, payload);
+        expect(result.structuredContent, field).toMatchObject({
+          error: { data: { reason: 'incompatible_identity', field, operation: 'list' } },
+        });
+      }
+      expect(noServiceCalls()).toBe(true);
+    });
+
+    it("rejects a blank issueNumber on 'list' at the schema, not as an identity", async () => {
+      const result = await runToolContract(dailyRecordTool, { operation: 'list', issueNumber: '' });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+      });
+      expect(noServiceCalls()).toBe(true);
+    });
+
+    it("serves 'list' without issueNumber with no notice", async () => {
+      const page = {
+        data: [{ volumeNumber: '169', issueNumber: '206' }],
+        pagination: { count: 5913, nextOffset: 1 },
+      };
+      mockApi.listDailyRecord.mockResolvedValue(page);
+      const result = await runToolContract(dailyRecordTool, { operation: 'list', limit: 1 });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject(page);
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it("serves 'issues' by volume with issueNumber and names issueNumber ignored on both surfaces", async () => {
+      const page = { data: [{ issueNumber: '1' }], pagination: { count: 215, nextOffset: 1 } };
+      mockApi.getDailyIssues.mockResolvedValue(page);
+      const result = await runToolContract(dailyRecordTool, {
+        operation: 'issues',
+        volumeNumber: 169,
+        issueNumber: '206',
+        limit: 1,
+      });
+      expect(result.isError).not.toBe(true);
+      expect(mockApi.getDailyIssues).toHaveBeenCalledWith(
+        { volumeNumber: 169, limit: 1, offset: 0 },
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        ...page,
+        notice: "'issues' does not use issueNumber, so it was ignored.",
+      });
+      expect(renderedText(result)).toContain(
+        "'issues' does not use issueNumber, so it was ignored.",
+      );
+    });
+
+    it("names issueNumber beside find in one sentence on 'issues'", async () => {
+      mockApi.getDailyIssues.mockResolvedValue({
+        data: [{ issueNumber: '1' }],
+        pagination: { count: 215, nextOffset: 1 },
+      });
+      const result = await runToolContract(dailyRecordTool, {
+        operation: 'issues',
+        volumeNumber: 169,
+        issueNumber: 206,
+        find: 'budget',
+      });
+      expect(result.structuredContent).toMatchObject({
+        notice: "'issues' does not use find or issueNumber, so they were ignored.",
+      });
+    });
+
+    it("serves 'issues' by volume alone, and 'articles' with issueNumber, with no notice", async () => {
+      mockApi.getDailyIssues.mockResolvedValue({
+        data: [{ issueNumber: '1' }],
+        pagination: { count: 215, nextOffset: 1 },
+      });
+      mockApi.getDailyArticles.mockResolvedValue({
+        data: [{ title: 'Speech' }],
+        pagination: { count: 1, nextOffset: null },
+      });
+      const issues = await runToolContract(dailyRecordTool, {
+        operation: 'issues',
+        volumeNumber: 169,
+      });
+      const articles = await runToolContract(dailyRecordTool, {
+        operation: 'articles',
+        volumeNumber: 169,
+        issueNumber: '206',
+      });
+      expect(issues.structuredContent).not.toHaveProperty('notice');
+      expect(articles.structuredContent).not.toHaveProperty('notice');
+      expect(mockApi.getDailyArticles).toHaveBeenCalledWith(
+        expect.objectContaining({ volumeNumber: 169, issueNumber: 206 }),
+        expect.anything(),
+      );
+    });
+
+    it("still fails conflicting_identity for 'issues' with date and issueNumber", async () => {
+      const result = await runToolContract(dailyRecordTool, {
+        operation: 'issues',
+        date: '2023-12-14',
+        issueNumber: '206',
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'conflicting_identity', field: 'date', issueNumber: '206' } },
+      });
+      expect(noServiceCalls()).toBe(true);
+    });
+  });
 });

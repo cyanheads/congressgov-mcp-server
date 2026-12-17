@@ -10,7 +10,11 @@
 
 import { JsonRpcErrorCode, type McpError } from '@cyanheads/mcp-ts-core/errors';
 import { describe, expect, it } from 'vitest';
-import { htmlToPlainText, toFtsMatch } from '@/services/congress-mirror/normalize.js';
+import {
+  htmlToPlainText,
+  MAX_QUERY_WORDS,
+  toFtsMatch,
+} from '@/services/congress-mirror/normalize.js';
 
 describe('htmlToPlainText', () => {
   it('flattens a CRS summary to one line of words', () => {
@@ -273,9 +277,15 @@ describe('toFtsMatch', () => {
     expect(toFtsMatch(`${'('.repeat(50_000)}wildfire${')'.repeat(50_000)}`).match).toBe(
       '"wildfire"',
     );
-    expect(toFtsMatch(`${'(a '.repeat(20_000)}x${')'.repeat(20_000)}`).match).toBe(
-      `${'"a" AND '.repeat(20_000)}"x"`,
+    expect(toFtsMatch(`${'(a '.repeat(63)}x${')'.repeat(63)}`).match).toBe(
+      `${'"a" AND '.repeat(63)}"x"`,
     );
+    expect(toFtsMatch(`${'(a '.repeat(20_000)}x${')'.repeat(20_000)}`)).toEqual({
+      match: `${'"a" AND '.repeat(63)}"a"`,
+      unmatched: [],
+      exclusions: [],
+      omittedWords: 20_001 - 64,
+    });
     expect(toFtsMatch(`x -${'('.repeat(50)}a b${')'.repeat(50)}`).match).toBe(
       '"x" NOT ("a" AND "b")',
     );
@@ -447,6 +457,115 @@ describe('toFtsMatch', () => {
  * its cost grows with the query's length. These time it, in the thread's own
  * CPU time, on shapes a re-scanning scanner turns quadratic on.
  */
+describe('toFtsMatch word bound', () => {
+  /** `n` distinct words, `w0` upward. */
+  const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i.toString(36)}`);
+  const quotedAnd = (list: string[]) => list.map((word) => `"${word}"`).join(' AND ');
+
+  it('exports the bound', () => {
+    expect(MAX_QUERY_WORDS).toBe(64);
+  });
+
+  it('searches every word of a 64-word query', () => {
+    expect(toFtsMatch(words(64).join(' '))).toEqual({
+      match: quotedAnd(words(64)),
+      unmatched: [],
+      exclusions: [],
+    });
+  });
+
+  it('leaves out the words past the first 64 and counts them', () => {
+    expect(toFtsMatch(words(70).join(' '))).toEqual({
+      match: quotedAnd(words(64)),
+      unmatched: [],
+      exclusions: [],
+      omittedWords: 6,
+    });
+  });
+
+  it('counts every repeat of a word', () => {
+    expect(toFtsMatch('the '.repeat(100))).toEqual({
+      match: quotedAnd(Array(64).fill('the')),
+      unmatched: [],
+      exclusions: [],
+      omittedWords: 36,
+    });
+  });
+
+  it('counts each word of a phrase and keeps the part before the bound', () => {
+    expect(toFtsMatch(`${words(62).join(' ')} "alpha beta gamma delta"`)).toEqual({
+      match: `${quotedAnd(words(62))} AND "alpha beta"`,
+      unmatched: [],
+      exclusions: [],
+      omittedWords: 2,
+    });
+  });
+
+  it('keeps the first 64 words of a longer phrase', () => {
+    expect(toFtsMatch(`"${words(100).join(' ')}"`)).toEqual({
+      match: `"${words(64).join(' ')}"`,
+      unmatched: [],
+      exclusions: [],
+      omittedWords: 36,
+    });
+  });
+
+  it('drops an operator the bound leaves without a term', () => {
+    expect(toFtsMatch(`${words(64).join(' ')} OR zz`)).toEqual({
+      match: quotedAnd(words(64)),
+      unmatched: [],
+      exclusions: [],
+      omittedWords: 1,
+    });
+  });
+
+  it('drops a group the bound leaves without a term', () => {
+    expect(toFtsMatch(`${words(64).join(' ')} -(zz yy)`)).toEqual({
+      match: quotedAnd(words(64)),
+      unmatched: [],
+      exclusions: [],
+      omittedWords: 2,
+    });
+  });
+
+  it('closes a group the bound cuts through', () => {
+    expect(toFtsMatch(`x OR (${words(70).join(' ')})`)).toEqual({
+      match: `"x" OR (${quotedAnd(words(63))})`,
+      unmatched: [],
+      exclusions: [],
+      omittedWords: 7,
+    });
+  });
+
+  it('closes an excluded group the bound cuts through', () => {
+    expect(toFtsMatch(`x -(${words(70).join(' ')})`)).toEqual({
+      match: `"x" NOT (${quotedAnd(words(63))})`,
+      unmatched: [],
+      exclusions: ['-'],
+      omittedWords: 7,
+    });
+  });
+
+  it('searches the query as if it ended at the bound, so exclusions alone before it leave no term', () => {
+    expect(() => toFtsMatch(`${'-x '.repeat(64)}y`)).toThrow(/no term to search for/);
+    expect(toFtsMatch(`y ${'-x '.repeat(64)}`)).toEqual({
+      match: `"y" NOT (${Array(63).fill('"x"').join(' OR ')})`,
+      unmatched: [],
+      exclusions: ['-'],
+      omittedWords: 1,
+    });
+  });
+
+  it('still reports a group left open by the query itself', () => {
+    expect(toFtsMatch(`x OR (${words(70).join(' ')}`)).toEqual({
+      match: `"x" OR (${quotedAnd(words(63))})`,
+      unmatched: ['('],
+      exclusions: [],
+      omittedWords: 7,
+    });
+  });
+});
+
 describe('toFtsMatch timing', () => {
   /** Least thread CPU time per call, in microseconds, over `rounds` batches of `batch` calls. */
   function leastCpuMicrosPerCall(fn: () => void, batch: number, rounds = 3): number {
@@ -525,7 +644,7 @@ describe('toFtsMatch timing', () => {
       false,
     ],
     ['an OR chain', (chars) => `${repeatTo('x OR ', chars)}y`, false],
-    ['an exclusion run', (chars) => `${repeatTo('-x ', chars)}y`, false],
+    ['an exclusion run', (chars) => `y ${repeatTo('-x ', chars)}`, false],
     ['many phrases', (chars) => repeatTo('"a b" ', chars), false],
     ['a phrase of line breaks', (chars) => `"${repeatTo('  \r\n', chars)}x"`, false],
     ['control characters', (chars) => repeatTo('x\u0000\u0001', chars), false],
@@ -571,10 +690,10 @@ describe('toFtsMatch timing', () => {
         false,
       ],
       ['many curly-quoted phrases', (chars) => repeatTo(`${LDQUO}a b${RDQUO} `, chars), false],
-      ['an en-dash exclusion run', (chars) => `${repeatTo(`${EN_DASH}x `, chars)}y`, false],
+      ['an en-dash exclusion run', (chars) => `y ${repeatTo(`${EN_DASH}x `, chars)}`, false],
       [
         'a supplementary-dash exclusion run',
-        (chars) => `${repeatTo(`${YEZIDI_HYPHEN}x `, chars)}y`,
+        (chars) => `y ${repeatTo(`${YEZIDI_HYPHEN}x `, chars)}`,
         false,
       ],
       [

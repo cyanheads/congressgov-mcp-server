@@ -97,22 +97,6 @@ interface FetchedWindow {
   window: ExtractedWindow;
 }
 
-function isNativeAbortSignal(value: unknown): value is AbortSignal {
-  if (
-    typeof AbortSignal !== 'function' ||
-    typeof AbortSignal.prototype.throwIfAborted !== 'function' ||
-    !value
-  ) {
-    return false;
-  }
-  try {
-    AbortSignal.prototype.throwIfAborted.call(value);
-    return true;
-  } catch (error) {
-    return !(error instanceof TypeError);
-  }
-}
-
 export class CongressDocumentsService {
   constructor(
     private readonly maxDocumentBytes: number = MAX_DOCUMENT_BYTES,
@@ -151,9 +135,10 @@ export class CongressDocumentsService {
   ): Promise<DocumentContent | DocumentSearchMiss> {
     this.assertAllowedHost(params.url);
 
-    const signal = this.getAbortSignal(ctx);
     const cached = this.bodyCache.get(params.url);
-    if (cached) return this.describeWindow(await this.replayWindow(cached, params, signal), params);
+    if (cached) {
+      return this.describeWindow(await this.replayWindow(cached, params, ctx.signal), params);
+    }
 
     const operation = 'CongressDocumentsService GET document';
     const requestContext = this.getRequestContext(ctx, operation);
@@ -167,7 +152,7 @@ export class CongressDocumentsService {
       baseDelayMs: BASE_BACKOFF_MS,
       maxRetries: MAX_ATTEMPTS - 1,
       isTransient: (error: unknown) => this.isRetryableError(error),
-      ...(signal ? { signal } : {}),
+      signal: ctx.signal,
     });
 
     const content = this.describeWindow(read.window, params);
@@ -187,13 +172,13 @@ export class CongressDocumentsService {
   private async replayWindow(
     body: Uint8Array,
     params: FetchDocumentParams,
-    signal?: AbortSignal,
+    signal: AbortSignal,
   ): Promise<ExtractedWindow> {
     const decoder = new TextDecoder('utf-8');
     const extractor = createStreamingExtractor(params);
     for (let start = 0; start < body.byteLength; start += REPLAY_SLICE_BYTES) {
       if (start > 0) await new Promise<void>((resolve) => setImmediate(resolve));
-      if (signal?.aborted) throw requestCancelled('The document read was cancelled.');
+      if (signal.aborted) throw requestCancelled('The document read was cancelled.');
       const slice = body.subarray(start, start + REPLAY_SLICE_BYTES);
       extractor.push(decoder.decode(slice, { stream: true }));
     }
@@ -432,11 +417,6 @@ export class CongressDocumentsService {
    */
   private getRequestContext(ctx: Context, operation: string): RequestContext {
     return requestContextService.createRequestContext({ operation, parentContext: ctx });
-  }
-
-  private getAbortSignal(ctx: Context): AbortSignal | undefined {
-    const signal = ctx.signal;
-    return isNativeAbortSignal(signal) ? signal : undefined;
   }
 }
 

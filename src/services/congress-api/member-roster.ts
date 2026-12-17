@@ -26,7 +26,7 @@ import {
 } from '@/services/congress-api/congress-api-service.js';
 import type { ListMembersParams, Pagination } from '@/services/congress-api/types.js';
 import { congressFirstYear } from '@/utils/congress-calendar.js';
-import { tokenizeWords } from '@/utils/text-normalization.js';
+import { type BoundedWords, boundWords, tokenizeWords } from '@/utils/text-normalization.js';
 
 type ApiRecord = Record<string, unknown>;
 type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
@@ -44,6 +44,12 @@ export const MEMBER_ROSTER_CACHE_MAX_SCOPES = 32;
 
 /** Maximum estimated retained bytes across cached member-list scopes per `CongressApiService` instance (16 MiB). */
 export const MEMBER_ROSTER_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The most distinct words of a name `filter` that take part in matching — well
+ * above the words any member's name holds. Bounds the work one filter costs.
+ */
+export const MEMBER_FILTER_MAX_WORDS = 32;
 
 /**
  * Trailing generational suffixes stripped from the surname segment before the
@@ -71,6 +77,8 @@ export interface MemberRosterQuery {
 /** Paged result from {@link queryMemberRoster}, plus notice flags for the tool handler. */
 export interface MemberRosterResult {
   data: ApiRecord[];
+  /** The words of `filter` matched against names, when a filter was given. */
+  filterWords?: BoundedWords;
   historicalDistrict: boolean;
   pagination: Pagination;
   surnameFallback: boolean;
@@ -362,9 +370,10 @@ export async function queryMemberRoster(
 
   /** Stage 3: name filtering with surname fallback on zero primary matches. */
   let surnameFallback = false;
+  let filterWords: BoundedWords | undefined;
   if (params.filter !== undefined) {
-    const queryTokens = tokenizeWords(params.filter);
-    const matched = filterByName(rows, queryTokens);
+    filterWords = boundWords(tokenizeWords(params.filter), MEMBER_FILTER_MAX_WORDS);
+    const matched = filterByName(rows, filterWords.matched);
     rows = matched.rows;
     surnameFallback = matched.surnameFallback;
   }
@@ -374,6 +383,7 @@ export async function queryMemberRoster(
   const paged = rows.slice(params.offset, windowEnd);
   return {
     data: paged,
+    ...(filterWords ? { filterWords } : {}),
     historicalDistrict,
     pagination: {
       count: rows.length,

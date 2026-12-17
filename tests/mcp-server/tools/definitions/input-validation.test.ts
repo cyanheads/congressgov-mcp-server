@@ -786,6 +786,7 @@ describe('error contracts', () => {
       'missing_scope',
       'invalid_date_range',
       'incompatible_chamber',
+      'invalid_filter',
     ],
     committee_reports: ['missing_identity', 'invalid_date_range'],
     crs_reports: ['missing_identity', 'invalid_date_range'],
@@ -816,7 +817,7 @@ describe('error contracts', () => {
         expect(entry.code, `${name}.${entry.reason}`).toBe(JsonRpcErrorCode.ValidationError);
         expect(entry.retryable, `${name}.${entry.reason}`).toBe(false);
         expect('severity' in entry ? entry.severity : undefined, `${name}.${entry.reason}`).toBe(
-          undefined,
+          'notice',
         );
         expect(entry.when, `${name}.${entry.reason}`).toMatch(/[A-Za-z]\.$/);
         expect(
@@ -826,6 +827,33 @@ describe('error contracts', () => {
         expect('thrownBy' in entry ? entry.thrownBy : undefined, `${name}.${entry.reason}`).toBe(
           SERVICE_THROWN_REFUSALS.has(`${name}.${entry.reason}`) ? 'service' : undefined,
         );
+      }
+    });
+  }
+
+  /**
+   * Caller-input refusals log at notice; the byte ceiling and every upstream or
+   * not-found failure keep error (#153). Checked per reason, so a refusal a tool
+   * gains is held to the same rule without a count to update.
+   */
+  const NOTICE_REASONS = new Set([
+    ...ARGUMENT_REFUSAL_REASONS,
+    'incompatible_identity',
+    'offset_past_end',
+  ]);
+  for (const [name, contractTool] of Object.entries(contractTools)) {
+    it(`${name} logs each caller-input refusal at notice and every other failure at error`, () => {
+      for (const entry of contractTool.errors ?? []) {
+        const severity = 'severity' in entry ? entry.severity : undefined;
+        expect(severity, `${name}.${entry.reason}`).toBe(
+          NOTICE_REASONS.has(entry.reason) ? 'notice' : undefined,
+        );
+        if (
+          entry.code === JsonRpcErrorCode.ValidationError &&
+          entry.reason !== 'document_too_large'
+        ) {
+          expect(NOTICE_REASONS.has(entry.reason), `${name}.${entry.reason}`).toBe(true);
+        }
       }
     });
   }

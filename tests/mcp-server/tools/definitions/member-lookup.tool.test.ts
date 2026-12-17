@@ -548,6 +548,83 @@ describe('memberLookupTool', () => {
       expect((pastEnd.structuredContent as { notice?: string }).notice).toBeUndefined();
     });
 
+    describe('distinct words matched', () => {
+      /** 32 distinct given-name words, none of them a surname. */
+      const GIVEN = Array.from({ length: 32 }, (_, i) => `g${i.toString(36)}`);
+      /** 32 distinct words in no member's name. */
+      const JUNK = Array.from({ length: 32 }, (_, i) => `zz${i.toString(36)}`);
+      const ROWS = [
+        { bioguideId: 'W000001', name: `Wordsworth, ${GIVEN.join(' ')}` },
+        { bioguideId: 'P000197', name: 'Pelosi, Nancy' },
+      ];
+      const bound = (left: number) =>
+        `Only the first 32 distinct words of filter were matched; ${left} more ${left === 1 ? 'was' : 'were'} left out.`;
+
+      beforeEach(() => {
+        mockApi.listMembers.mockResolvedValue({
+          data: ROWS,
+          pagination: { count: ROWS.length, nextOffset: null },
+        });
+      });
+
+      async function listFiltered(filter: string) {
+        const result = await runToolContract(memberLookupTool, { operation: 'list', filter });
+        expect(result.isError).toBeFalsy();
+        const sc = result.structuredContent as {
+          data: Array<{ bioguideId: string }>;
+          notice?: string;
+        };
+        return { result, sc, ids: sc.data.map((row) => row.bioguideId) };
+      }
+
+      it('states the bound in the filter description', () => {
+        expect(memberLookupTool.input.shape.filter.description).toContain(
+          'at most 32 distinct words are matched',
+        );
+      });
+
+      it('matches every word of a filter with 32 distinct words', async () => {
+        const { sc, ids } = await listFiltered(GIVEN.join(' '));
+        expect(ids).toEqual(['W000001']);
+        expect(sc.notice).toBeUndefined();
+      });
+
+      it('counts the 32nd distinct word against a name', async () => {
+        const { result, sc, ids } = await listFiltered([...GIVEN.slice(0, 31), 'zzzz'].join(' '));
+        expect(ids).toEqual([]);
+        expect(sc.notice).toMatch(/^No members matched the filters for '/);
+        expect(contentText(result)).not.toContain('distinct words');
+      });
+
+      it('leaves out the distinct words past the first 32 and says so on both surfaces', async () => {
+        const { result, sc, ids } = await listFiltered([...GIVEN, 'zzzz'].join(' '));
+        expect(ids).toEqual(['W000001']);
+        expect(sc.notice).toBe(bound(1));
+        expect(contentText(result)).toContain(bound(1));
+      });
+
+      it('leaves a surname past the first 32 distinct words out of the surname fallback', async () => {
+        const { result, sc, ids } = await listFiltered([...JUNK, 'pelosi'].join(' '));
+        expect(ids).toEqual([]);
+        expect(sc.notice).toMatch(new RegExp(`^${bound(1)} No members matched the filters for '`));
+        expect(contentText(result)).toContain(bound(1));
+      });
+
+      it('counts a repeated word once', async () => {
+        const { sc, ids } = await listFiltered(`${'nancy '.repeat(40)}pelosi`);
+        expect(ids).toEqual(['P000197']);
+        expect(sc.notice).toBeUndefined();
+      });
+
+      it('counts only distinct words toward the bound', async () => {
+        const { sc, ids } = await listFiltered(
+          [...GIVEN, ...GIVEN, 'zzzz', 'zzzz', 'yyyy'].join(' '),
+        );
+        expect(ids).toEqual(['W000001']);
+        expect(sc.notice).toBe(bound(2));
+      });
+    });
+
     it.each(['get', 'sponsored', 'cosponsored'] as const)(
       "reports non-blank filter (including punctuation) as ignored on '%s' and stays silent for blank",
       async (operation) => {
@@ -586,5 +663,123 @@ describe('memberLookupTool', () => {
         expect((withBlank.structuredContent as { notice?: string }).notice).toBeUndefined();
       },
     );
+  });
+});
+
+describe('member name matching up to the default request body limit', () => {
+  /** The framework's default MCP_HTTP_MAX_BODY_BYTES: no larger request reaches the HTTP transport at its default settings. */
+  const BODY_LIMIT_CHARS = 1024 * 1024;
+  const BASELINE_CHARS = 4096;
+  /** As many rows as the full Congress.gov member list, every name holding the word 'given'. */
+  const ROWS = Array.from({ length: 2700 }, (_, i) => ({
+    bioguideId: `M${String(i).padStart(6, '0')}`,
+    name: `Surname${i.toString(36)}, Given ${String.fromCharCode(65 + (i % 26))}.`,
+  }));
+  const api = {
+    listMembers: vi.fn(async (params: { offset?: number }) => {
+      const offset = params.offset ?? 0;
+      const next = offset + 250;
+      return {
+        data: ROWS.slice(offset, next),
+        pagination: { count: ROWS.length, nextOffset: next < ROWS.length ? next : null },
+      };
+    }),
+    getMember: vi.fn(),
+    getMemberLegislation: vi.fn(),
+  };
+
+  beforeEach(() => {
+    vi.mocked(getCongressApi).mockReturnValue(api as any);
+  });
+
+  /** `chars` characters of distinct words, none of them in a member's name. */
+  function distinctWords(chars: number): string {
+    const words: string[] = [];
+    let length = 0;
+    for (let i = 0; length < chars; i++) {
+      const word = `q${i.toString(36)}`;
+      words.push(word);
+      length += word.length + 1;
+    }
+    return words.join(' ').slice(0, chars);
+  }
+
+  /** Lists members by `filter`, returning the result and its notice. */
+  async function list(filter: string) {
+    const ctx = createMockContext({ errors: memberLookupTool.errors });
+    const result = await memberLookupTool.handler(
+      memberLookupTool.input.parse({ operation: 'list', filter }),
+      ctx,
+    );
+    return { result, notice: getEnrichment(ctx).notice };
+  }
+
+  /** Least thread CPU microseconds of `rounds` handler calls. */
+  async function leastCpuMicros(filter: string, rounds: number): Promise<number> {
+    let least = Number.POSITIVE_INFINITY;
+    for (let round = 0; round < rounds; round++) {
+      const start = process.threadCpuUsage();
+      await list(filter);
+      const used = process.threadCpuUsage(start);
+      least = Math.min(least, used.user + used.system);
+    }
+    return least;
+  }
+
+  /** A fixed part for the roster pass and a per-character part for reading the value. */
+  const boundFor = (chars: number) => 100_000 + chars * 0.25;
+
+  /**
+   * Doubles the value from 4,096 characters to `maxChars`, timing the baseline again
+   * beside each size and checking the absolute bound before the next doubling.
+   * Returns the least size/baseline ratio of three pairs at the largest size.
+   */
+  async function growthTo(build: (chars: number) => string, maxChars: number): Promise<number> {
+    const baseline = build(BASELINE_CHARS);
+    let growth = Number.POSITIVE_INFINITY;
+    for (let chars = BASELINE_CHARS * 2; chars <= maxChars; chars *= 2) {
+      const value = build(chars);
+      growth = Number.POSITIVE_INFINITY;
+      for (let pair = 0; pair < 3; pair++) {
+        const base = await leastCpuMicros(baseline, 3);
+        expect(base, `${BASELINE_CHARS} chars`).toBeLessThan(boundFor(BASELINE_CHARS));
+        const micros = await leastCpuMicros(value, 2);
+        expect(micros, `${chars} chars`).toBeLessThan(boundFor(chars));
+        growth = Math.min(growth, micros / base);
+      }
+    }
+    return growth;
+  }
+
+  it('lists by distinct words up to the body limit in linear time', { timeout: 0 }, async () => {
+    const listed = await list(distinctWords(BODY_LIMIT_CHARS));
+    expect(listed.result.data).toEqual([]);
+    expect(listed.notice).toMatch(/^Only the first 32 distinct words of filter were matched/);
+    expect(await growthTo(distinctWords, BODY_LIMIT_CHARS)).toBeLessThan(256);
+  });
+
+  it('lists by a repeated word up to the body limit in linear time', { timeout: 0 }, async () => {
+    /** A word every name holds. */
+    const repeated = (chars: number) => 'given '.repeat(Math.floor(chars / 6));
+    const listed = await list(repeated(BODY_LIMIT_CHARS));
+    expect(listed.result.pagination).toMatchObject({ count: ROWS.length });
+    expect(listed.notice).toBeUndefined();
+    expect(await growthTo(repeated, BODY_LIMIT_CHARS)).toBeLessThan(256);
+  });
+
+  it('lists with one long line ending in a break in linear time', { timeout: 0 }, async () => {
+    const line = (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`;
+    const listed = await list(line(65_536));
+    expect(listed.result.data).toEqual([]);
+    expect(listed.notice).toMatch(/^No members matched the filters for '/);
+    expect(await growthTo(line, 80_000)).toBeLessThan(64);
+  });
+
+  it('lists with breaks throughout in linear time', { timeout: 0 }, async () => {
+    const breaks = (chars: number) => `x${'  \r\n'.repeat(chars / 4)}y`;
+    const listed = await list(breaks(65_536));
+    expect(listed.result.data).toEqual([]);
+    expect(listed.notice).toMatch(/^No members matched the filters for '/);
+    expect(await growthTo(breaks, 80_000)).toBeLessThan(64);
   });
 });

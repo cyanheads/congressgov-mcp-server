@@ -639,7 +639,7 @@ describe('CongressMirrorService', () => {
         }
         return query;
       });
-      /** Each runs past FTS5's expression depth limit (256), so a chain translated as nested operators rather than one flat one would fail. */
+      /** Each is written past FTS5's expression depth limit (256); none may reach SQLite as an FTS5 error. */
       const chains = [
         terms(1_000, (i) => `w${i}`).join(' '),
         `${terms(1_000, (i) => `w${i}`).join(' OR ')} OR wildfire`,
@@ -657,7 +657,7 @@ describe('CongressMirrorService', () => {
         if (failure) failures.push(failure.slice(0, 300));
       }
       expect(failures).toEqual([]);
-      expect(await numbers(`${terms(1_000, () => 'wildfire').join(' ')} -smoke`)).toEqual([
+      expect(await numbers(`-smoke ${terms(1_000, () => 'wildfire').join(' ')}`)).toEqual([
         2, 4, 6,
       ]);
     }, 120_000);
@@ -1748,6 +1748,109 @@ describe('CongressMirrorService', () => {
       expect(run.value?.recordsApplied).toBe(400);
       expect((await service.mirrorInstance.status()).checkpoint).toBe('2025-03-04|119');
       expect(await stored()).toEqual({ ids: idsOf(bills), summarized: 134 });
+    });
+  });
+
+  describe('search up to the default request body limit', () => {
+    /** The framework's default MCP_HTTP_MAX_BODY_BYTES: no larger request reaches the HTTP transport at its default settings. */
+    const BODY_LIMIT_CHARS = 1024 * 1024;
+    const BASELINE_CHARS = 4096;
+
+    const TOPICS = ['budget', 'agency', 'program', 'treaty'];
+
+    beforeEach(async () => {
+      /** 2,000 bills, every title holding the word 'the'. */
+      api = makeApi(
+        fakeBills(
+          119,
+          2_000,
+          1,
+          (i) => plusSeconds('2025-03-01T00:00:00Z', i),
+          (i) => `Oversight of the ${TOPICS[i % 4]} request ${i}`,
+        ),
+        [],
+      );
+      await service.mirrorInstance.runSync({ mode: 'init', signal: AbortSignal.timeout(60_000) });
+    });
+
+    /** `chars` characters of distinct words, none of them in a bill. */
+    function distinctWords(chars: number): string {
+      const words: string[] = [];
+      let length = 0;
+      for (let i = 0; length < chars; i++) {
+        const word = `q${i.toString(36)}`;
+        words.push(word);
+        length += word.length + 1;
+      }
+      return words.join(' ').slice(0, chars);
+    }
+
+    const search = (query: string) =>
+      service.search({ query, limit: 20, offset: 0 }, createMockContext());
+
+    /** Least thread CPU microseconds of `rounds` searches. */
+    async function leastCpuMicros(query: string, rounds: number): Promise<number> {
+      let least = Number.POSITIVE_INFINITY;
+      for (let round = 0; round < rounds; round++) {
+        const start = process.threadCpuUsage();
+        await search(query);
+        const used = process.threadCpuUsage(start);
+        least = Math.min(least, used.user + used.system);
+      }
+      return least;
+    }
+
+    /** A fixed part for the index read and a per-character part for reading the query. */
+    const boundFor = (chars: number) => 100_000 + chars * 0.25;
+
+    /**
+     * Doubles the query from 4,096 characters to `maxChars`, timing the baseline again
+     * beside each size and checking the absolute bound before the next doubling.
+     * Returns the least size/baseline ratio of three pairs at the largest size.
+     */
+    async function growthTo(build: (chars: number) => string, maxChars: number): Promise<number> {
+      const baseline = build(BASELINE_CHARS);
+      let growth = Number.POSITIVE_INFINITY;
+      for (let chars = BASELINE_CHARS * 2; chars <= maxChars; chars *= 2) {
+        const query = build(chars);
+        growth = Number.POSITIVE_INFINITY;
+        for (let pair = 0; pair < 3; pair++) {
+          const base = await leastCpuMicros(baseline, 3);
+          expect(base, `${BASELINE_CHARS} chars`).toBeLessThan(boundFor(BASELINE_CHARS));
+          const micros = await leastCpuMicros(query, 2);
+          expect(micros, `${chars} chars`).toBeLessThan(boundFor(chars));
+          growth = Math.min(growth, micros / base);
+        }
+      }
+      return growth;
+    }
+
+    it('searches a repeated word up to the body limit linearly', { timeout: 0 }, async () => {
+      /** A word every bill holds. */
+      const repeated = (chars: number) => 'the '.repeat(Math.floor(chars / 4));
+      const page = await search(repeated(BODY_LIMIT_CHARS));
+      expect(page.total).toBe(2_000);
+      expect(page.omittedWords).toBe(Math.floor(BODY_LIMIT_CHARS / 4) - 64);
+      expect(await growthTo(repeated, BODY_LIMIT_CHARS)).toBeLessThan(256);
+    });
+
+    it('searches distinct words up to the body limit linearly', { timeout: 0 }, async () => {
+      const page = await search(distinctWords(BODY_LIMIT_CHARS));
+      expect(page.total).toBe(0);
+      expect(page.omittedWords).toBeGreaterThan(0);
+      expect(await growthTo(distinctWords, BODY_LIMIT_CHARS)).toBeLessThan(256);
+    });
+
+    it('searches one long line ending in a break in linear time', { timeout: 0 }, async () => {
+      const line = (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`;
+      expect((await search(line(65_536))).total).toBe(0);
+      expect(await growthTo(line, 80_000)).toBeLessThan(64);
+    });
+
+    it('searches breaks throughout in linear time', { timeout: 0 }, async () => {
+      const breaks = (chars: number) => `the${'  \r\n'.repeat(chars / 4)}oversight`;
+      expect((await search(breaks(65_536))).total).toBe(2_000);
+      expect(await growthTo(breaks, 80_000)).toBeLessThan(64);
     });
   });
 });

@@ -21,6 +21,7 @@ import {
   missingIdentityErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
+  noticeOmittedWords,
   notifyIfNoMatches,
   numericIdentifier,
   pageLimitInput,
@@ -36,9 +37,16 @@ import {
   type GovInfoHearingMeta,
   getGovInfo,
 } from '@/services/govinfo/govinfo-service.js';
-import { tokenizeWords } from '@/utils/text-normalization.js';
+import { boundWords, tokenizeWords } from '@/utils/text-normalization.js';
 
 type ApiRecord = Record<string, unknown>;
+
+/**
+ * The most distinct words of a title `filter` that take part in matching — about
+ * three times the distinct words of the longest printed hearing title, so a whole
+ * pasted title always matches. Bounds the work one filter costs.
+ */
+const HEARING_FILTER_MAX_WORDS = 512;
 
 /** Congress.gov publishes a bare-host HTTPS link that redirects to its canonical document host. */
 function transcriptUrl(formats: unknown, jacketNumber: number): string {
@@ -181,7 +189,7 @@ export const hearingsTool = tool('congressgov_hearings', {
       .string()
       .optional()
       .describe(
-        "Filter 'list' hearings by title words (case- and accent-insensitive whole words, any order, e.g., 'financial stability oversight council'). Blank is unset; a value with no letter or digit is rejected. Rows without a GovInfo title cannot match and are counted in the notice. Ignored by 'get' and 'content'.",
+        `Filter 'list' hearings by title words (case- and accent-insensitive whole words, any order, e.g., 'financial stability oversight council'). Repeated words count once, and at most ${HEARING_FILTER_MAX_WORDS} distinct words are matched. Blank is unset; a value with no letter or digit is rejected. Rows without a GovInfo title cannot match and are counted in the notice. Ignored by 'get' and 'content'.`,
       ),
     limit: pageLimitInput(),
     offset: z
@@ -206,8 +214,11 @@ export const hearingsTool = tool('congressgov_hearings', {
           { field: 'jacketNumber', operation: 'list' },
         );
       }
-      const queryTokens = filter !== undefined ? tokenizeWords(filter) : undefined;
-      if (filter !== undefined && queryTokens?.length === 0) {
+      const words =
+        filter !== undefined
+          ? boundWords(tokenizeWords(filter), HEARING_FILTER_MAX_WORDS)
+          : undefined;
+      if (filter !== undefined && words?.matched.length === 0) {
         throw ctx.fail(
           'invalid_filter',
           `filter '${filter}' must contain at least one letter or digit.`,
@@ -215,13 +226,14 @@ export const hearingsTool = tool('congressgov_hearings', {
         );
       }
       noticeIgnoredInputs(ctx, input.operation, { find: input.find });
+      if (words) noticeOmittedWords(ctx, 'filter', words);
       const limit = clampPageLimit(ctx, input.limit);
       const scopeSuffix = [input.chamber, filter !== undefined ? `filter=${filter}` : undefined]
         .filter(Boolean)
         .join(', ');
       const effectiveQuery = `Printed hearings in Congress ${input.congress}${scopeSuffix ? ` (${scopeSuffix})` : ''}`;
 
-      if (filter !== undefined && queryTokens) {
+      if (filter !== undefined && words) {
         const { roster, companion: titles } = await fetchAllHearings(
           { congress: input.congress, chamber: input.chamber },
           ctx,
@@ -238,7 +250,7 @@ export const hearingsTool = tool('congressgov_hearings', {
             untitledCount++;
             continue;
           }
-          if (matchesAllWords(row.title, queryTokens)) matched.push(row);
+          if (matchesAllWords(row.title, words.matched)) matched.push(row);
         }
         const windowEnd = input.offset + limit;
         const result = {

@@ -4,13 +4,14 @@
  */
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
-import { anyLetterCase } from '@/mcp-server/tools/tool-helpers.js';
+import { anyLetterCase, congressErrorContracts } from '@/mcp-server/tools/tool-helpers.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 
 export const memberResource = resource('congress://member/{bioguideId}', {
   name: 'member-profile',
   description: 'Member profile: name, state, party, terms, leadership, office, legislation counts.',
   mimeType: 'application/json',
+  errors: congressErrorContracts,
   params: z.object({
     bioguideId: anyLetterCase(
       z

@@ -4,7 +4,7 @@
  */
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
-import { anyLetterCase } from '@/mcp-server/tools/tool-helpers.js';
+import { anyLetterCase, congressErrorContracts } from '@/mcp-server/tools/tool-helpers.js';
 import { readCommittee } from '@/services/congress-api/committee-roster.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 
@@ -28,6 +28,7 @@ export const committeeResource = resource('congress://committee/{committeeCode}'
   name: 'committee-detail',
   description: 'Committee detail: name, chamber, subcommittees, history, legislation counts.',
   mimeType: 'application/json',
+  errors: congressErrorContracts,
   params: z.object({
     committeeCode: z
       .preprocess(

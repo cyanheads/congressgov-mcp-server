@@ -25,6 +25,13 @@ import {
 } from '@/services/congress-api/congress-api-service.js';
 import { createCongressBillIngester } from '@/services/congress-mirror/ingest.js';
 import {
+  ABORT_REASONS,
+  abortedWith,
+  type FetchInput,
+  LIVE_SIGNALS,
+  signalAwareFetch,
+} from '../../helpers/abort-reasons.js';
+import {
   CALL_BUDGET_MS,
   CLIENT_TIMEOUT_MS,
   contentText,
@@ -722,15 +729,53 @@ describe('CongressApiService', () => {
         },
       );
     });
+  });
 
-    it('ignores signal-like objects that are not native AbortSignal instances', async () => {
-      mockFetch.mockResolvedValue(okJson({ congress: {} }));
-      const ctx = {
-        ...createMockContext(),
-        signal: Object.create(AbortSignal.prototype),
-      };
+  /** #155: every reason a caller's signal can abort with ends the call as cancelled. */
+  describe('caller cancellation', () => {
+    /** Records the signal each request is sent under; answers like the platform fetch. */
+    function serveCurrentCongress() {
+      const sent: AbortSignal[] = [];
+      mockFetch.mockImplementation((url: FetchInput, init?: RequestInit) => {
+        if (init?.signal) sent.push(init.signal);
+        return signalAwareFetch(() => okJson({ congress: { number: 119 } }))(url, init);
+      });
+      return sent;
+    }
 
-      await expect(service.getCurrentCongress(ctx as any)).resolves.toEqual({});
+    it.each(ABORT_REASONS)(
+      'a signal aborted with %s rejects RequestCancelled, sending its one request under the aborted signal',
+      async (_label, reason) => {
+        const sent = serveCurrentCongress();
+        const ctx = createMockContext({ signal: abortedWith(reason()) });
+
+        await expect(service.getCurrentCongress(ctx)).rejects.toMatchObject({
+          code: JsonRpcErrorCode.RequestCancelled,
+        });
+        expect(mockFetch).toHaveBeenCalledOnce();
+        expect(sent[0]?.aborted).toBe(true);
+      },
+    );
+
+    it.each(LIVE_SIGNALS)(
+      '%s answers, and the request carries the caller signal',
+      async (_label, signal) => {
+        const sent = serveCurrentCongress();
+        const callerSignal = signal();
+
+        await expect(
+          service.getCurrentCongress(createMockContext({ signal: callerSignal })),
+        ).resolves.toEqual({ number: 119 });
+        expect(mockFetch).toHaveBeenCalledOnce();
+        expect(sent[0]?.aborted).toBe(false);
+      },
+    );
+
+    it('a call with no context (the mirror scripts) answers', async () => {
+      serveCurrentCongress();
+
+      await expect(service.getCurrentCongress()).resolves.toEqual({ number: 119 });
+      expect(mockFetch).toHaveBeenCalledOnce();
     });
   });
 

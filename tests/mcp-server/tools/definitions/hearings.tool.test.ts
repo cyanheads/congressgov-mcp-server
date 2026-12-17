@@ -5,7 +5,7 @@
  */
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetServerConfig } from '@/config/server-config.js';
 import { hearingsTool } from '@/mcp-server/tools/definitions/hearings.tool.js';
@@ -415,6 +415,79 @@ describe('printed hearings', () => {
     expect(counts).toEqual({ congress: 1, govinfo: 1, documents: 0 });
   });
 
+  describe('distinct words matched', () => {
+    /** 512 distinct words, all in one title. */
+    const WORDS = Array.from({ length: 512 }, (_, i) => `t${i.toString(36)}`);
+    /** The printed hearing title with the most distinct words from the 99th through 119th Congresses (167). */
+    const LONGEST_TITLE =
+      'Legislative Hearing on H.R. 1437, to Authorize Livestock Producers and Their Employees to Take Black Vultures in Order to Prevent Death, Injury, or Destruction to Livestock, and for Other Purposes, "Black Vulture Relief Act of 2023"; H.R. 1792, to Amend the South Pacific Tuna Act of 1988, and for Other Purposes, "South Pacific Tuna Treaty Act of 2023"; H.R. 2950, to Authorize the Secretary of the Interior, Through the Coastal Program of the United States Fish and Wildlife Service, to Work with Willing Partners and Provide Support to Efforts to Assess, Protect, Restore, and Enhance Important Coastal Landscapes that Provide Fish and Wildlife Habitat on Which Certain Federal Trust Species Depend, and for Other Purposes, "Coastal Habitat Conservation Act of 2023"; H.R. 2982, to Establish the New York-New Jersey Watershed Restoration Program, and for Other Purposes, "New York-New Jersey Watershed Protection Act"; H.R. 4051, to Direct the Secretary of Commerce to Establish a Task Force Regarding Shark Depredation, and for Other Purposes, "Supporting the Health of Aquatic Systems Through Research Knowledge and Enhanced Dialogue Act (Sharked) Act"; H.R. 4094, to Amend the Central Utah Project Completion Act to Authorize Expenditures for the Conduct of Certain Water Conservation Measures in the Great Salt Lake Basin, and for Other Purposes, "Great Salt Lake Stewardship Act"; H.R. 4587, to Provide that the Administrator of the National Oceanic and Atmospheric Administration Shall Not Issue an Interim or Final Rule that Includes an Area Closure in the South Atlantic for Species Managed Under the Snapper-Grouper Fishery Management Plan Until the South Atlantic Great Red Snapper Count Study Is Complete and the Data Related to that Study Is Integrated into the Stock Assessment, "Red Snapper Act"; and H.R. 4596, to Reauthorize the Bureau of Reclamation to Provide Cost-Shared Funding to Implement the Endangered and Threatened Fish Recovery Programs for the Upper Colorado and San Juan River Basins, "Upper Colorado and San Juan River Basins Endangered Fish Recovery Programs Reauthorization Act of 2023"';
+    const bound = (left: number) =>
+      `Only the first 512 distinct words of filter were matched; ${left} more ${left === 1 ? 'was' : 'were'} left out.`;
+
+    beforeEach(() => {
+      const rows = [1, 2, 3].map((jacketNumber) => ({
+        chamber: 'House',
+        congress: 118,
+        jacketNumber,
+      }));
+      installRouter({
+        congress: () => jsonResponse({ hearings: rows, pagination: { count: rows.length } }),
+        govinfo: () =>
+          jsonResponse({
+            count: 3,
+            nextPage: null,
+            packages: [
+              { packageId: 'CHRG-118hhrg1', title: WORDS.join(' ') },
+              { packageId: 'CHRG-118hhrg2', title: LONGEST_TITLE },
+              { packageId: 'CHRG-118hhrg3', title: 'Oversight of the Black Vulture' },
+            ],
+          }),
+      });
+    });
+
+    async function listFiltered(filter: string) {
+      const result = await runToolContract(hearingsTool, {
+        operation: 'list',
+        congress: 118,
+        filter,
+      });
+      expect(result.isError).toBeFalsy();
+      const sc = result.structuredContent as {
+        data: Array<{ jacketNumber: number }>;
+        notice?: string;
+      };
+      return { result, sc, jackets: sc.data.map((row) => row.jacketNumber) };
+    }
+
+    it('states the bound in the filter description', () => {
+      expect(hearingsTool.input.shape.filter.description).toContain(
+        'at most 512 distinct words are matched',
+      );
+    });
+
+    it('matches a whole printed title with 167 distinct words', async () => {
+      const { sc, jackets } = await listFiltered(LONGEST_TITLE);
+      expect(jackets).toEqual([2]);
+      expect(sc.notice).toBeUndefined();
+    });
+
+    it('counts the 512th distinct word against a title', async () => {
+      const { result, sc, jackets } = await listFiltered(
+        [...WORDS.slice(0, 511), 'zzzz'].join(' '),
+      );
+      expect(jackets).toEqual([]);
+      expect(sc.notice).toMatch(/^No titled hearings matched '/);
+      expect(contentText(result)).not.toContain('distinct words');
+    });
+
+    it('leaves out the distinct words past the first 512 and says so on both surfaces', async () => {
+      const { result, sc, jackets } = await listFiltered([...WORDS, 'zzzz'].join(' '));
+      expect(jackets).toEqual([1]);
+      expect(sc.notice).toBe(bound(1));
+      expect(contentText(result)).toContain(bound(1));
+    });
+  });
+
   it('skips GovInfo on filtered list when page 1 count is 0 and treats blank filter as unset', async () => {
     const { counts } = installRouter({
       congress: () => jsonResponse({ hearings: [], pagination: { count: 0 } }),
@@ -778,5 +851,149 @@ describe('printed hearings', () => {
       dateIssued: '2024-02-08',
       extra: true,
     });
+  });
+});
+
+describe('hearing title matching up to the default request body limit', () => {
+  /** The framework's default MCP_HTTP_MAX_BODY_BYTES: no larger request reaches the HTTP transport at its default settings. */
+  const BODY_LIMIT_CHARS = 1024 * 1024;
+  const BASELINE_CHARS = 4096;
+  /** About as many printed hearings as one congress publishes, every title holding the word 'the'. */
+  const ROWS = Array.from({ length: 1500 }, (_, i) => ({
+    chamber: 'Senate',
+    congress: 118,
+    jacketNumber: i + 1,
+  }));
+  const TITLES = ROWS.map(
+    (row, i) =>
+      `Oversight of the ${['budget', 'agency', 'program', 'nomination', 'treaty'][i % 5]} request, hearing ${row.jacketNumber}`,
+  );
+
+  beforeEach(() => {
+    vi.useRealTimers();
+    resetServerConfig();
+    vi.stubEnv('CONGRESS_API_KEY', 'test-api-key');
+    initCongressApi();
+    initCongressDocuments();
+    initGovInfo();
+    installRouter({
+      congress: (url) => {
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        const limit = Number(url.searchParams.get('limit') ?? '20');
+        const next = offset + limit;
+        return jsonResponse({
+          hearings: ROWS.slice(offset, next),
+          pagination: {
+            count: ROWS.length,
+            ...(next < ROWS.length ? { next: `${url.origin}${url.pathname}?offset=${next}` } : {}),
+          },
+        });
+      },
+      govinfo: () =>
+        jsonResponse({
+          count: ROWS.length,
+          nextPage: null,
+          packages: ROWS.map((row, i) => ({
+            packageId: `CHRG-118shrg${row.jacketNumber}`,
+            title: TITLES[i],
+          })),
+        }),
+    });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    resetServerConfig();
+  });
+
+  /** `chars` characters of distinct words, none of them in a title. */
+  function distinctWords(chars: number): string {
+    const words: string[] = [];
+    let length = 0;
+    for (let i = 0; length < chars; i++) {
+      const word = `q${i.toString(36)}`;
+      words.push(word);
+      length += word.length + 1;
+    }
+    return words.join(' ').slice(0, chars);
+  }
+
+  /** Lists Senate hearings by `filter`, returning the result and its notice. */
+  async function list(filter: string) {
+    const ctx = createMockContext({ errors: hearingsTool.errors });
+    const result = await hearingsTool.handler(
+      hearingsTool.input.parse({ operation: 'list', congress: 118, chamber: 'Senate', filter }),
+      ctx,
+    );
+    return { result, notice: getEnrichment(ctx).notice };
+  }
+
+  /** Least thread CPU microseconds of `rounds` handler calls. */
+  async function leastCpuMicros(filter: string, rounds: number): Promise<number> {
+    let least = Number.POSITIVE_INFINITY;
+    for (let round = 0; round < rounds; round++) {
+      const start = process.threadCpuUsage();
+      await list(filter);
+      const used = process.threadCpuUsage(start);
+      least = Math.min(least, used.user + used.system);
+    }
+    return least;
+  }
+
+  /** A fixed part for the roster pass and a per-character part for reading the value. */
+  const boundFor = (chars: number) => 100_000 + chars * 0.25;
+
+  /**
+   * Doubles the value from 4,096 characters to `maxChars`, timing the baseline again
+   * beside each size and checking the absolute bound before the next doubling.
+   * Returns the least size/baseline ratio of three pairs at the largest size.
+   */
+  async function growthTo(build: (chars: number) => string, maxChars: number): Promise<number> {
+    const baseline = build(BASELINE_CHARS);
+    let growth = Number.POSITIVE_INFINITY;
+    for (let chars = BASELINE_CHARS * 2; chars <= maxChars; chars *= 2) {
+      const value = build(chars);
+      growth = Number.POSITIVE_INFINITY;
+      for (let pair = 0; pair < 3; pair++) {
+        const base = await leastCpuMicros(baseline, 3);
+        expect(base, `${BASELINE_CHARS} chars`).toBeLessThan(boundFor(BASELINE_CHARS));
+        const micros = await leastCpuMicros(value, 2);
+        expect(micros, `${chars} chars`).toBeLessThan(boundFor(chars));
+        growth = Math.min(growth, micros / base);
+      }
+    }
+    return growth;
+  }
+
+  it('lists by distinct words up to the body limit in linear time', { timeout: 0 }, async () => {
+    const listed = await list(distinctWords(BODY_LIMIT_CHARS));
+    expect(listed.result.data).toEqual([]);
+    expect(listed.notice).toMatch(/^Only the first 512 distinct words of filter were matched/);
+    expect(await growthTo(distinctWords, BODY_LIMIT_CHARS)).toBeLessThan(256);
+  });
+
+  it('lists by a repeated word up to the body limit in linear time', { timeout: 0 }, async () => {
+    /** A word every title holds. */
+    const repeated = (chars: number) => 'the '.repeat(Math.floor(chars / 4));
+    const listed = await list(repeated(BODY_LIMIT_CHARS));
+    expect(listed.result.pagination).toMatchObject({ count: ROWS.length });
+    expect(listed.notice).toBeUndefined();
+    expect(await growthTo(repeated, BODY_LIMIT_CHARS)).toBeLessThan(256);
+  });
+
+  it('lists with one long line ending in a break in linear time', { timeout: 0 }, async () => {
+    const line = (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`;
+    const listed = await list(line(65_536));
+    expect(listed.result.data).toEqual([]);
+    expect(listed.notice).toMatch(/^No titled hearings matched '/);
+    expect(await growthTo(line, 80_000)).toBeLessThan(64);
+  });
+
+  it('lists with breaks throughout in linear time', { timeout: 0 }, async () => {
+    const breaks = (chars: number) => `x${'  \r\n'.repeat(chars / 4)}y`;
+    const listed = await list(breaks(65_536));
+    expect(listed.result.data).toEqual([]);
+    expect(listed.notice).toMatch(/^No titled hearings matched '/);
+    expect(await growthTo(breaks, 80_000)).toBeLessThan(64);
   });
 });
