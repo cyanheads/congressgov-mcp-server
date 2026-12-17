@@ -921,7 +921,7 @@ Committee name filtering first requires every normalized query token to occur in
 
 Roll-vote member filtering runs in the tool over whole rosters, not in the services: both services already fetch a vote's whole roster in one request, so a filtered call asks for one page holding all of it and pages the matches. On Senate `members`, `bioguideId` works on both LIS and Voteview via Voteview's standalone `S{congress}_members.csv` (failing closed and hinting `stateCode` when Voteview is unavailable).
 
-The existing [MCP Congress server](https://github.com/bsmi021/mcp-congress_gov_server) uses 2 generic tools — forcing the LLM to construct URIs. This design uses 11 domain-specific tools grouped by noun, each with operations that share parameter patterns.
+The existing [MCP Congress server](https://github.com/bsmi021/mcp-congress_gov_server) uses 2 generic tools — forcing the LLM to construct URIs. This design uses 12 domain-specific tools grouped by noun, each with operations that share parameter patterns, plus `congressgov_search_bills` when the local mirror is enabled.
 
 Split decisions:
 - **Bills vs. Laws**: Different type systems (`hr`/`s` vs `pub`/`priv`), different conceptual entities
