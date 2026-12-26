@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.3](changelog/0.11.x/0.11.3.md) — 2026-12-25
+
+Fix congressgov_search_bills 64-word prefix cuts and exclusion-only error messages, simplify chamber-prefixed committee name matching, and update dependencies.
+
 ## [0.11.2](changelog/0.11.x/0.11.2.md) — 2026-12-17 · 🛡️ Security
 
 Senate en bloc and multi-amendment roll call votes list each matter, and committee, member, hearing, and bill-search text matches a bounded number of words. Caller-input refusals log at notice, and cancellation, list identity refusals, and resource errors are fixed.
