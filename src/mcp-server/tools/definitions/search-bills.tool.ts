@@ -29,6 +29,7 @@ import { getCongressMirror } from '@/services/congress-mirror/congress-mirror-se
 import { parseCheckpoint } from '@/services/congress-mirror/ingest.js';
 import {
   type ExclusionForm,
+  MAX_GROUP_DEPTH,
   MAX_QUERY_WORDS,
   type UnmatchedMark,
 } from '@/services/congress-mirror/normalize.js';
@@ -109,9 +110,8 @@ const searchBillsDef = tool('congressgov_search_bills', {
       thrownBy: 'service',
       retryable: false,
       severity: 'notice',
-      when: 'The query has no term to search for (only exclusions such as -smoke or NOT smoke), has an AND, OR, or NOT with no term beside it, or nests more than 10 levels of groups that hold OR or an exclusion or are themselves excluded.',
-      recovery:
-        'Keep at least one term to search for beside any -word or NOT word, put a term on each side of AND and OR and after NOT, nest groups that hold OR or an exclusion, or are excluded, at most 10 levels deep, and quote an operator ("OR") to search for the word itself.',
+      when: `The query (or its first ${MAX_QUERY_WORDS} words, where searching stops) has no term to search for (only exclusions such as -smoke or NOT smoke), has an AND, OR, or NOT with no term beside it, or nests more than ${MAX_GROUP_DEPTH} levels of groups that hold OR or an exclusion or are themselves excluded.`,
+      recovery: `Keep at least one term to search for within the first ${MAX_QUERY_WORDS} words beside any -word or NOT word, put a term on each side of AND and OR and after NOT, nest groups that hold OR or an exclusion, or are excluded, at most ${MAX_GROUP_DEPTH} levels deep, and quote an operator ("OR") to search for the word itself.`,
     },
   ],
   input: z.object({

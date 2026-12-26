@@ -431,6 +431,51 @@ describe('congressgov_search_bills', () => {
           /^Only the first 64 words of query were searched; 7 more were left out\. No bills matched /,
         );
       });
+
+      it('names the 64-word bound in invalid_query contract and surfaces it on both surfaces (#159)', async () => {
+        const declared = searchBillsTool.errors?.find((entry) => entry.reason === 'invalid_query');
+        expect(declared?.when).toContain('first 64 words');
+        expect(declared?.recovery).toContain('first 64 words');
+
+        const result = await runToolContract(searchBillsTool, {
+          query: `${'-export '.repeat(64)}semiconductor`,
+        });
+        expect(result.isError).toBe(true);
+        const expectedMessage =
+          'The first 64 words of the query have no term to search for: -export only excludes. Add a term to search for within the first 64 words, as in wildfire -export.';
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            message: expectedMessage,
+            data: {
+              reason: 'invalid_query',
+              retryable: false,
+              recovery: { hint: declared?.recovery },
+            },
+          },
+        });
+        const text = contentText(result);
+        expect(text).toContain(
+          'Error: The first 64 words of the query have no term to search for: `-export` only excludes.',
+        );
+        expect(text).toContain(`Recovery: ${declared?.recovery}`);
+      });
+
+      it('drops the prefix * on a multi-word prefix term cut at the 64-word bound (#159)', async () => {
+        // `semicon*` would match "semiconductor", while exact `"semicon"` does not.
+        const result = await runToolContract(searchBillsTool, {
+          query: `${'export '.repeat(63)}semicon-extra*`,
+        });
+        expect(result.isError).toBeFalsy();
+        const structured = result.structuredContent as {
+          pagination: { count: number };
+          notice?: string;
+        };
+        expect(structured.pagination.count).toBe(0);
+        expect(structured.notice).toMatch(
+          /^Only the first 64 words of query were searched; 1 more was left out\./,
+        );
+      });
     });
 
     it('names an ignored unmatched mark in the notice on both surfaces', async () => {

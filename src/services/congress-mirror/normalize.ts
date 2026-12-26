@@ -78,7 +78,8 @@ type Token =
   | { kind: 'operator'; operator: Operator; start: number; end: number }
   /** `close` is the index of the matching close token, or -1 when nothing closes it. */
   | { kind: 'open'; negated: boolean; close: number; start: number; end: number }
-  | { kind: 'close'; start: number; end: number };
+  /** `synthetic` is set when {@link boundQueryWords} closed the group at the word limit. */
+  | { kind: 'close'; start: number; end: number; synthetic?: true };
 
 /** One translated (sub)expression: a quoted term, or an operator over its operands. */
 type Expr =
@@ -122,6 +123,8 @@ type Entry =
 /** One group being translated: the whole query, or the tokens between a `(` and its `)`. */
 interface Group {
   alternatives: Operand[][];
+  /** True when the group's closing `)` was inserted by {@link boundQueryWords} at the word limit. */
+  cut: boolean;
   /** Token index the group ends at: its `)`, or the token count for the whole query. */
   end: number;
   /** Null for the whole query. */
@@ -360,7 +363,7 @@ function boundQueryWords(tokens: Token[]): { omitted: number; tokens: Token[] } 
     }
     cut = index;
     const room = MAX_QUERY_WORDS - words;
-    if (room > 0) partial = { ...token, text: firstWords(token.text, room) };
+    if (room > 0) partial = { ...token, prefix: false, text: firstWords(token.text, room) };
     omitted += count - room;
   });
   const cutToken = tokens[cut];
@@ -377,7 +380,7 @@ function boundQueryWords(tokens: Token[]): { omitted: number; tokens: Token[] } 
     const token = kept[index] as Token;
     if (token.kind !== 'open' || token.close < cut) continue;
     token.close = kept.length;
-    kept.push({ kind: 'close', start: cutToken.start, end: cutToken.start });
+    kept.push({ kind: 'close', start: cutToken.start, end: cutToken.start, synthetic: true });
   }
   return { omitted, tokens: kept };
 }
@@ -454,9 +457,10 @@ function tooDeep(): never {
   );
 }
 
-function openGroup(end: number, entry: Entry | null): Group {
+function openGroup(end: number, entry: Entry | null, cut = false): Group {
   return {
     alternatives: [[]],
+    cut,
     end,
     entry,
     excluded: [],
@@ -464,6 +468,10 @@ function openGroup(end: number, entry: Entry | null): Group {
     operandSincePending: false,
     pending: null,
   };
+}
+
+function isSyntheticClose(token: Token | undefined): boolean {
+  return token?.kind === 'close' && token.synthetic === true;
 }
 
 /** Record an operand in `group`: an exclusion, a new OR alternative, or one more AND-joined item. */
@@ -482,7 +490,11 @@ function add(group: Group, operand: Operand, negated: boolean): void {
  * deeper however many terms it excludes. Returns null for a group with nothing
  * in it to search.
  */
-function closeGroup(query: string, group: Group): { expr: Expr; levels: Levels } | null {
+function closeGroup(
+  query: string,
+  group: Group,
+  bounded: boolean,
+): { expr: Expr; levels: Levels } | null {
   if (group.pending) missingOperand(group.pending);
   const included = group.alternatives.filter((alternative) => alternative.length > 0);
   const first = group.excluded[0];
@@ -490,8 +502,20 @@ function closeGroup(query: string, group: Group): { expr: Expr; levels: Levels }
     if (!first) return null;
     const token = query.slice(first.start, first.end);
     if (group.entry) {
+      if (group.cut) {
+        invalidQuery(
+          `A group opened within the first ${MAX_QUERY_WORDS} words has no term to search for before the ${MAX_QUERY_WORDS}-word limit: ${token} only excludes. Add a term to search for inside the group within the first ${MAX_QUERY_WORDS} words, or move ${token} out of it.`,
+          token,
+        );
+      }
       invalidQuery(
         `The group ${query.slice(group.entry.span.start, group.entry.span.end)} has no term to search for: ${token} only excludes. Add a term to search for inside the group, or move ${token} out of it.`,
+        token,
+      );
+    }
+    if (bounded) {
+      invalidQuery(
+        `The first ${MAX_QUERY_WORDS} words of the query have no term to search for: ${token} only excludes. Add a term to search for within the first ${MAX_QUERY_WORDS} words, as in wildfire ${token}.`,
         token,
       );
     }
@@ -551,13 +575,14 @@ function translate(
   query: string,
   tokens: readonly Token[],
   exclusions: Map<ExclusionForm, number>,
+  bounded: boolean,
 ): Expr | null {
   const groups: Group[] = [openGroup(tokens.length, null)];
   let k = 0;
   for (;;) {
     const group = groups.at(-1) as Group;
     if (k === group.end) {
-      const closed = closeGroup(query, group);
+      const closed = closeGroup(query, group, bounded);
       groups.pop();
       const around = groups.at(-1);
       const { entry } = group;
@@ -598,12 +623,16 @@ function translate(
           noteFirst(exclusions, 'NOT', token.start);
         } else if (operand?.kind === 'open') {
           groups.push(
-            openGroup(operand.close, {
-              kind: 'not',
-              negated: negated || operand.negated,
-              span: spanOf(tokens, operand),
-              start: token.start,
-            }),
+            openGroup(
+              operand.close,
+              {
+                kind: 'not',
+                negated: negated || operand.negated,
+                span: spanOf(tokens, operand),
+                start: token.start,
+              },
+              isSyntheticClose(tokens[operand.close]),
+            ),
           );
         } else missingOperand('NOT');
         k = next + 1;
@@ -628,11 +657,15 @@ function translate(
       if (negated) noteFirst(exclusions, '-', token.start);
     } else {
       groups.push(
-        openGroup(token.close, {
-          kind: 'operand',
-          negated: token.negated || group.negateNext,
-          span: spanOf(tokens, token),
-        }),
+        openGroup(
+          token.close,
+          {
+            kind: 'operand',
+            negated: token.negated || group.negateNext,
+            span: spanOf(tokens, token),
+          },
+          isSyntheticClose(tokens[token.close]),
+        ),
       );
     }
     group.negateNext = false;
@@ -676,7 +709,7 @@ export function toFtsMatch(query: string): FtsQuery {
 
   const bounded = boundQueryWords(tokens);
   const exclusions = new Map<ExclusionForm, number>();
-  const expr = translate(query, bounded.tokens, exclusions);
+  const expr = translate(query, bounded.tokens, exclusions, bounded.omitted > 0);
   if (!expr) {
     invalidQuery(
       'The query has no term to search for. Search with at least one word that holds a letter or digit.',

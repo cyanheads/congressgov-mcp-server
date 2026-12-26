@@ -52,6 +52,20 @@ describe('htmlToPlainText', () => {
   });
 });
 
+/** The error `toFtsMatch(query)` throws, asserting it is `invalid_query`. */
+function rejection(query: string): McpError {
+  try {
+    toFtsMatch(query);
+  } catch (error) {
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'invalid_query', retryable: false },
+    });
+    return error as McpError;
+  }
+  throw new Error(`expected ${JSON.stringify(query)} to fail invalid_query`);
+}
+
 describe('toFtsMatch', () => {
   /** The expression the pre-grammar translation produced for plain keywords, unchanged. */
   it('quotes each word and AND-combines them', () => {
@@ -185,20 +199,6 @@ describe('toFtsMatch', () => {
       expect(toFtsMatch(query)).toEqual({ match, unmatched, exclusions });
     },
   );
-
-  /** The error `toFtsMatch(query)` throws, asserting it is `invalid_query`. */
-  function rejection(query: string): McpError {
-    try {
-      toFtsMatch(query);
-    } catch (error) {
-      expect(error).toMatchObject({
-        code: JsonRpcErrorCode.ValidationError,
-        data: { reason: 'invalid_query', retryable: false },
-      });
-      return error as McpError;
-    }
-    throw new Error(`expected ${JSON.stringify(query)} to fail invalid_query`);
-  }
 
   const NOTHING_TO_SEARCH =
     'The query has no term to search for. Search with at least one word that holds a letter or digit.';
@@ -546,8 +546,76 @@ describe('toFtsMatch word bound', () => {
     });
   });
 
-  it('searches the query as if it ended at the bound, so exclusions alone before it leave no term', () => {
-    expect(() => toFtsMatch(`${'-x '.repeat(64)}y`)).toThrow(/no term to search for/);
+  it('drops the prefix marker when a multi-word prefix term is split at the bound, while keeping it when uncut (#159)', () => {
+    expect(toFtsMatch(`${words(63).join(' ')} covid-relief*`)).toEqual({
+      match: `${quotedAnd(words(63))} AND "covid"`,
+      unmatched: [],
+      exclusions: [],
+      omittedWords: 1,
+    });
+    expect(toFtsMatch(`${words(62).join(' ')} covid-19-relief*`)).toEqual({
+      match: `${quotedAnd(words(62))} AND "covid-19"`,
+      unmatched: [],
+      exclusions: [],
+      omittedWords: 1,
+    });
+    expect(toFtsMatch(`${words(63).join(' ')} covid\u2013relief*`)).toEqual({
+      match: `${quotedAnd(words(63))} AND "covid"`,
+      unmatched: [],
+      exclusions: [],
+      omittedWords: 1,
+    });
+    expect(toFtsMatch(`y ${words(62).join(' ')} -covid-relief*`)).toEqual({
+      match: `("y" AND ${quotedAnd(words(62))}) NOT "covid"`,
+      unmatched: [],
+      exclusions: ['-'],
+      omittedWords: 1,
+    });
+    expect(toFtsMatch(`${words(63).join(' ')} covid*`)).toEqual({
+      match: `${quotedAnd(words(63))} AND "covid"*`,
+      unmatched: [],
+      exclusions: [],
+    });
+  });
+
+  it('names the 64-word bound when cutting leaves the query or a cut group with exclusions only (#159)', () => {
+    const dashHead = rejection(`${'-x '.repeat(64)}wildfire`);
+    expect(dashHead.message).toBe(
+      'The first 64 words of the query have no term to search for: -x only excludes. Add a term to search for within the first 64 words, as in wildfire -x.',
+    );
+    expect(dashHead.literals).toEqual(['-x']);
+
+    const notHead = rejection(`${'NOT x '.repeat(64)}wildfire`);
+    expect(notHead.message).toBe(
+      'The first 64 words of the query have no term to search for: NOT x only excludes. Add a term to search for within the first 64 words, as in wildfire NOT x.',
+    );
+    expect(notHead.literals).toEqual(['NOT x']);
+
+    const unmatchedOpenHead = rejection(`(-x ${'-x '.repeat(63)}wildfire`);
+    expect(unmatchedOpenHead.message).toBe(
+      'The first 64 words of the query have no term to search for: -x only excludes. Add a term to search for within the first 64 words, as in wildfire -x.',
+    );
+    expect(unmatchedOpenHead.literals).toEqual(['-x']);
+
+    const expectedCutGroup =
+      'A group opened within the first 64 words has no term to search for before the 64-word limit: -x only excludes. Add a term to search for inside the group within the first 64 words, or move -x out of it.';
+    for (const query of [
+      `wildfire (${'-x '.repeat(63)}drought)`,
+      `(${'-x '.repeat(64)}wildfire)`,
+    ]) {
+      const err = rejection(query);
+      expect(err.message).toBe(expectedCutGroup);
+      expect(err.literals).toEqual(['-x']);
+    }
+
+    /** Controls: an uncut 64-word exclusion-only query and a group closed before the cut keep their existing messages. */
+    expect(rejection('-x '.repeat(64).trim()).message).toBe(
+      'The query has no term to search for: -x only excludes. Add a term to search for beside it, as in wildfire -x.',
+    );
+    expect(rejection(`wildfire (-x) ${words(65).join(' ')}`).message).toBe(
+      'The group (-x) has no term to search for: -x only excludes. Add a term to search for inside the group, or move -x out of it.',
+    );
+
     expect(toFtsMatch(`y ${'-x '.repeat(64)}`)).toEqual({
       match: `"y" NOT (${Array(63).fill('"x"').join(' OR ')})`,
       unmatched: [],
