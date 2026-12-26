@@ -123,11 +123,6 @@ const FUZZY_MAX_RESULTS = 5;
 
 type ApiRecord = Record<string, unknown>;
 
-/** Filter a committee list by name, matching the `filterWords` of `filter`. */
-function filterCommittees<T extends ApiRecord>(items: T[], filter: string): T[] {
-  return matchCommittees(items, filterWords(filter).matched);
-}
-
 /**
  * Match a committee list against normalized words using a two-pass strategy:
  * 1. Primary: every word appears in the normalized committee name.
@@ -586,9 +581,9 @@ async function resolveCommittee(
       (!chamber || chamber === first)
     ) {
       nameChamber = first;
-      matches = filterCommittees(
+      matches = matchCommittees(
         parents.filter((row) => rosterChamber(row) === first),
-        remaining.join(' '),
+        remaining,
       );
     } else {
       // An explicit chamber can contain a literal name beginning with a different chamber word.

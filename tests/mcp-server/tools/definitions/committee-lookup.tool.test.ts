@@ -1540,6 +1540,58 @@ describe('committeeLookupTool', () => {
         });
         expect(contentText(result)).toContain(bound('committeeCode', 1));
       });
+
+      it('resolves chamber-prefixed names identically for exact, fuzzy, normalized, and >32-word inputs (#160)', async () => {
+        mockApi.getCommittee.mockImplementation(async (_chamber: string, code: string) => ({
+          committee: { systemCode: code, name: code },
+        }));
+
+        // Exact chamber-prefixed disambiguation across House and Senate Armed Services.
+        for (const [committeeCode, expectedChamber, expectedCode] of [
+          ['house armed services', 'house', 'hsas00'],
+          ['senate armed services', 'senate', 'ssas00'],
+          ['House \uff21rmed_Serv\u0301ices', 'house', 'hsas00'],
+        ] as const) {
+          mockApi.getCommittee.mockClear();
+          const result = await runToolContract(committeeLookupTool, {
+            operation: 'get',
+            committeeCode,
+          });
+          expect(result.isError).toBeFalsy();
+          expect(mockApi.getCommittee).toHaveBeenCalledExactlyOnceWith(
+            expectedChamber,
+            expectedCode,
+            expect.anything(),
+          );
+        }
+
+        // Fuzzy chamber-prefixed match stays a candidate (scoped approximate is never auto-resolved).
+        mockApi.getCommittee.mockClear();
+        const fuzzy = await runToolContract(committeeLookupTool, {
+          operation: 'get',
+          committeeCode: 'house armde servcies',
+        });
+        expect(mockApi.getCommittee).not.toHaveBeenCalled();
+        expect(fuzzy.structuredContent).toMatchObject({
+          data: [expect.objectContaining({ systemCode: 'hsas00', approximate: true })],
+        });
+
+        // >32 distinct words with leading chamber word: chamber word consumes 1 of 32 slots, 31 remain, 1 omitted.
+        mockApi.getCommittee.mockClear();
+        const boundedCode = ['senate', ...INSIDE_WATERGATE.slice(0, 31), 'zzzz'].join(' ');
+        const boundedResult = await runToolContract(committeeLookupTool, {
+          operation: 'get',
+          committeeCode: boundedCode,
+        });
+        expect(mockApi.getCommittee).toHaveBeenCalledExactlyOnceWith(
+          'senate',
+          'slzp00',
+          expect.anything(),
+        );
+        expect(boundedResult.structuredContent).toMatchObject({
+          notice: `${bound('committeeCode', 1)} Resolved '${boundedCode}' → slzp00 (Watergate Committee).`,
+        });
+      });
     });
   });
 
