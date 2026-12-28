@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.12.0](changelog/0.12.x/0.12.0.md) — 2026-12-28
+
+Add GovInfo full-text document search, current committee rosters and member assignments, House roll-call questions, per-member vote history and party breaks, plus blank-input and numeric Retry-After fixes.
+
 ## [0.11.3](changelog/0.11.x/0.11.3.md) — 2026-12-25
 
 Fix congressgov_search_bills 64-word prefix cuts and exclusion-only error messages, simplify chamber-prefixed committee name matching, and update dependencies.

@@ -1,6 +1,6 @@
 # congressgov-mcp-server - Directory Structure
 
-Generated on: 2026-12-17 21:20:57
+Generated on: 2026-12-28 21:03:28
 
 ```text
 congressgov-mcp-server/
@@ -27,6 +27,7 @@ congressgov-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.10.x/
 │   ├── 0.11.x/
+│   ├── 0.12.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
@@ -142,7 +143,6 @@ congressgov-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   └── tree.ts
@@ -183,6 +183,7 @@ congressgov-mcp-server/
 │   │       │   ├── member-lookup.tool.ts
 │   │       │   ├── roll-votes.tool.ts
 │   │       │   ├── search-bills.tool.ts
+│   │       │   ├── search-documents.tool.ts
 │   │       │   └── senate-nominations.tool.ts
 │   │       ├── format-helpers.ts
 │   │       ├── roll-vote-pointer.ts
@@ -190,6 +191,10 @@ congressgov-mcp-server/
 │   │       ├── text-version-index.ts
 │   │       └── tool-helpers.ts
 │   ├── services/
+│   │   ├── committee-membership/
+│   │   │   ├── committee-membership-service.ts
+│   │   │   ├── parse.ts
+│   │   │   └── types.ts
 │   │   ├── congress-api/
 │   │   │   ├── committee-roster.ts
 │   │   │   ├── congress-api-service.ts
@@ -211,7 +216,8 @@ congressgov-mcp-server/
 │   │   │   ├── schema.ts
 │   │   │   └── types.ts
 │   │   ├── govinfo/
-│   │   │   └── govinfo-service.ts
+│   │   │   ├── govinfo-service.ts
+│   │   │   └── search-query.ts
 │   │   ├── senate-lis/
 │   │   │   ├── csv.ts
 │   │   │   ├── parse.ts
@@ -267,6 +273,7 @@ congressgov-mcp-server/
 │   │       │   ├── output-fidelity.parity.test.ts
 │   │       │   ├── roll-votes.tool.test.ts
 │   │       │   ├── search-bills.tool.test.ts
+│   │       │   ├── search-documents.tool.test.ts
 │   │       │   ├── senate-nominations.tool.test.ts
 │   │       │   └── tool-catalog.contract.test.ts
 │   │       ├── format-helpers-extended.test.ts
@@ -281,6 +288,10 @@ congressgov-mcp-server/
 │   ├── scripts/
 │   │   └── agent-doc-packaging.test.ts
 │   ├── services/
+│   │   ├── committee-membership/
+│   │   │   ├── committee-membership-service.test.ts
+│   │   │   ├── fixtures.ts
+│   │   │   └── parse.test.ts
 │   │   ├── congress-api/
 │   │   │   ├── committee-roster.test.ts
 │   │   │   ├── congress-api-service.test.ts
@@ -300,7 +311,8 @@ congressgov-mcp-server/
 │   │   │   ├── mirror-cli.test.ts
 │   │   │   └── normalize.test.ts
 │   │   ├── govinfo/
-│   │   │   └── govinfo-service.test.ts
+│   │   │   ├── govinfo-service.test.ts
+│   │   │   └── search-query.test.ts
 │   │   ├── senate-lis/
 │   │   │   ├── fixtures/
 │   │   │   │   ├── voteview-2026-11-04/
@@ -315,6 +327,14 @@ congressgov-mcp-server/
 │   │   │   │   │   ├── S119_rollcalls.csv
 │   │   │   │   │   ├── S119_votes.csv
 │   │   │   │   │   └── voteview-404-2026-11-04.html.txt
+│   │   │   │   ├── voteview-2026-12-28/
+│   │   │   │   │   ├── H109_rollcalls.csv
+│   │   │   │   │   ├── H119_members.csv
+│   │   │   │   │   ├── H119_rollcalls.csv
+│   │   │   │   │   ├── H119_votes.csv
+│   │   │   │   │   ├── S119_members.csv
+│   │   │   │   │   ├── S119_rollcalls.csv
+│   │   │   │   │   └── S119_votes.csv
 │   │   │   │   ├── menu-105-1-anchors.xml
 │   │   │   │   ├── menu-106-2-measures.xml
 │   │   │   │   ├── menu-110-1-measures.xml
