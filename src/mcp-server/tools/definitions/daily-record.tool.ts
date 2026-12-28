@@ -7,6 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { formatDailyRecord } from '@/mcp-server/tools/format-helpers.js';
 import {
+  CONGRESS_PAGE_CAP,
   clampCharacterLimit,
   clampPageLimit,
   congressErrorContracts,
@@ -70,9 +71,34 @@ function compareIssueRefs(a: ResolvedIssueRef, b: ResolvedIssueRef): number {
   return a.issueNumber - b.issueNumber;
 }
 
+/**
+ * Check whether an article row's `text[]` format links contain a URL whose
+ * filename stem matches `targetGranuleLower` (case-insensitively), e.g.
+ * `.../modified/CREC-2025-05-21-pt2-PgH2235-2.htm` → `crec-2025-05-21-pt2-pgh2235-2`.
+ */
+function articleMatchesGranuleId(
+  article: Record<string, unknown>,
+  targetGranuleLower: string,
+): boolean {
+  if (!Array.isArray(article.text)) return false;
+  for (const entry of article.text) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawUrl = (entry as { url?: unknown }).url;
+    if (typeof rawUrl !== 'string' || rawUrl.trim() === '') continue;
+    const url = rawUrl.trim();
+    const queryStart = url.search(/[?#]/);
+    const path = queryStart === -1 ? url : url.slice(0, queryStart);
+    const basename = path.slice(path.lastIndexOf('/') + 1);
+    const dot = basename.lastIndexOf('.');
+    const stem = dot > 0 ? basename.slice(0, dot) : basename;
+    if (stem.toLowerCase() === targetGranuleLower) return true;
+  }
+  return false;
+}
+
 export const dailyRecordTool = tool('congressgov_daily_record', {
   title: 'Congress.gov Daily Record',
-  description: `Browse the daily Congressional Record — floor speeches, debates, and legislative text published each day Congress is in session. 'list' returns recent issues, each carrying volumeNumber and issueNumber so it chains directly into 'articles' or 'content'. 'issues' lists the issues in a volume (by volumeNumber) or finds every issue published on a 'date' (YYYY-MM-DD). 'articles' lists an issue's individual speeches and debate sections with their format URLs and 0-based articleIndex (by volumeNumber + issueNumber, or by 'date' when a single issue was published that day); 'content' then reads the article at articleIndex as one bounded character window at a time.`,
+  description: `Browse the daily Congressional Record — floor speeches, debates, and legislative text published each day Congress is in session. 'list' returns recent issues, each carrying volumeNumber and issueNumber so it chains directly into 'articles' or 'content'. 'issues' lists the issues in a volume (by volumeNumber) or finds every issue published on a 'date' (YYYY-MM-DD). 'articles' lists an issue's individual speeches and debate sections with their format URLs and 0-based articleIndex (by volumeNumber + issueNumber, or by 'date' when a single issue was published that day); 'content' then reads the selected article as one bounded character window at a time, addressed by articleIndex (default 0) or by GovInfo granuleId (e.g., CREC-2025-05-21-pt2-PgH2235-2 from congressgov_search_documents).`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   errors: [
     ...congressErrorContracts,
@@ -93,9 +119,9 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
       reason: 'conflicting_identity',
       retryable: false,
       severity: 'notice',
-      when: 'The date parameter was supplied alongside volumeNumber or issueNumber.',
+      when: 'The date parameter was supplied alongside volumeNumber or issueNumber, or both articleIndex and granuleId were supplied for the content operation.',
       recovery:
-        "Pass either date alone, or omit date and pass volumeNumber (plus issueNumber for 'articles' or 'content').",
+        "Pass either date alone or volumeNumber (plus issueNumber for 'articles' or 'content'), and on 'content' pass either articleIndex or granuleId (or omit both to read article 0).",
     },
     {
       code: JsonRpcErrorCode.ValidationError,
@@ -129,9 +155,15 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
       .number()
       .int()
       .min(0)
-      .default(0)
+      .optional()
       .describe(
-        "Which article 'content' reads, 0-based across the issue's whole article sequence; each 'articles' row carries the articleIndex that reads it. Ignored by other operations.",
+        "Which article 'content' reads, 0-based across the issue's whole article sequence; each 'articles' row carries the articleIndex that reads it. Defaults to 0 when neither articleIndex nor granuleId is supplied; cannot be combined with granuleId. Ignored by other operations.",
+      ),
+    granuleId: z
+      .string()
+      .optional()
+      .describe(
+        "GovInfo Congressional Record granule identifier (e.g., 'CREC-2025-05-21-pt2-PgH2235-2' from congressgov_search_documents) selecting one article on 'content' (case-insensitive, matched against published article format URLs). Cannot be combined with articleIndex on 'content', rejected on 'list', and ignored on 'issues' and 'articles'. Blank values are treated as unset.",
       ),
     ...documentFormatInput,
     ...documentWindowInput,
@@ -162,6 +194,7 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
     const api = getCongressApi();
 
     const rawDate = normalizeOptionalString(input.date);
+    const granuleId = normalizeOptionalString(input.granuleId);
     const parsedDate = rawDate === undefined ? undefined : parseCalendarDate(rawDate);
     if (rawDate !== undefined && !parsedDate) {
       throw ctx.fail(
@@ -172,13 +205,16 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
     }
 
     /**
-     * 'list' refuses issueNumber below and 'issues' with date fails
-     * conflicting_identity, so only an 'issues' volume lookup names it ignored.
+     * 'list' refuses issueNumber and granuleId below and 'issues' with date fails
+     * conflicting_identity, so only an 'issues' volume lookup names issueNumber ignored,
+     * and 'issues'/'articles' name granuleId ignored.
      */
     noticeIgnoredInputs(ctx, input.operation, {
       find: input.operation === 'content' ? undefined : input.find,
       issueNumber:
         input.operation === 'issues' && parsedDate === undefined ? input.issueNumber : undefined,
+      granuleId:
+        input.operation === 'issues' || input.operation === 'articles' ? granuleId : undefined,
     });
 
     if (input.operation === 'list') {
@@ -203,6 +239,13 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
           { field: 'issueNumber', operation: input.operation },
         );
       }
+      if (granuleId !== undefined) {
+        throw ctx.fail(
+          'incompatible_identity',
+          "'list' does not use granuleId. Remove granuleId to browse, or use 'content' with date (or volumeNumber and issueNumber) and granuleId.",
+          { field: 'granuleId', operation: input.operation },
+        );
+      }
       const result = await api.listDailyRecord(
         { limit: clampPageLimit(ctx, input.limit), offset: input.offset },
         ctx,
@@ -212,6 +255,23 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
       ctx.enrich.total(result.pagination.count);
       notifyIfNoMatches(ctx, result, 'No Congressional Record issues found.');
       return result;
+    }
+
+    if (
+      input.operation === 'content' &&
+      input.articleIndex !== undefined &&
+      granuleId !== undefined
+    ) {
+      throw ctx.fail(
+        'conflicting_identity',
+        "Do not combine 'articleIndex' with 'granuleId'. Pass either 'articleIndex' or 'granuleId', or omit both to read article 0.",
+        {
+          field: 'granuleId',
+          operation: input.operation,
+          articleIndex: input.articleIndex,
+          granuleId,
+        },
+      );
     }
 
     let volumeNumber: number;
@@ -359,22 +419,65 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
     const dateSuffix = resolvedDate ? ` (${resolvedDate})` : '';
 
     if (input.operation === 'content') {
-      /** One upstream page of exactly the selected article — not the whole issue. */
-      const articles = await api.getDailyArticles(
-        { volumeNumber, issueNumber, limit: 1, offset: input.articleIndex },
-        ctx,
-      );
-      const article = articles.data[0];
-      if (!article) {
-        throw ctx.fail(
-          'document_unavailable',
-          `No article at index ${input.articleIndex} in volume ${volumeNumber}, issue ${issueNumber} — the issue holds ${articles.pagination.count} article(s).`,
-          {
-            ...ctx.recoveryFor('document_unavailable'),
-            articleIndex: input.articleIndex,
-            available: articles.pagination.count,
-          },
+      let article: Record<string, unknown> | undefined;
+      let resolvedIndex: number | undefined;
+
+      if (granuleId !== undefined) {
+        const targetGranuleLower = granuleId.toLowerCase();
+        let walkOffset = 0;
+        let totalArticles = 0;
+        for (;;) {
+          const page = await api.getDailyArticles(
+            { volumeNumber, issueNumber, limit: CONGRESS_PAGE_CAP, offset: walkOffset },
+            ctx,
+          );
+          totalArticles = page.pagination.count;
+          for (let i = 0; i < page.data.length; i++) {
+            const candidate = page.data[i] as Record<string, unknown>;
+            if (articleMatchesGranuleId(candidate, targetGranuleLower)) {
+              article = candidate;
+              resolvedIndex = walkOffset + i;
+              break;
+            }
+          }
+          if (article !== undefined) break;
+          const next = page.pagination.nextOffset;
+          if (next === null || next <= walkOffset || page.data.length === 0) break;
+          walkOffset = next;
+        }
+        if (!article) {
+          throw ctx.fail(
+            'document_unavailable',
+            `No article matching granuleId '${granuleId}' in volume ${volumeNumber}, issue ${issueNumber}${dateSuffix} — checked ${totalArticles} article(s).`,
+            {
+              ...ctx.recoveryFor('document_unavailable'),
+              granuleId,
+              volumeNumber,
+              issueNumber,
+              ...(resolvedDate ? { date: resolvedDate } : {}),
+              available: totalArticles,
+            },
+          );
+        }
+      } else {
+        resolvedIndex = input.articleIndex ?? 0;
+        /** One upstream page of exactly the selected article — not the whole issue. */
+        const articles = await api.getDailyArticles(
+          { volumeNumber, issueNumber, limit: 1, offset: resolvedIndex },
+          ctx,
         );
+        article = articles.data[0];
+        if (!article) {
+          throw ctx.fail(
+            'document_unavailable',
+            `No article at index ${resolvedIndex} in volume ${volumeNumber}, issue ${issueNumber} — the issue holds ${articles.pagination.count} article(s).`,
+            {
+              ...ctx.recoveryFor('document_unavailable'),
+              articleIndex: resolvedIndex,
+              available: articles.pagination.count,
+            },
+          );
+        }
       }
 
       /** Articles carry their format links on `text[]`, not `formats[]`. */
@@ -385,7 +488,7 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
           `This article publishes no '${input.format}' document (looked for ${describeFormat(input.format)}). The Congressional Record publishes Formatted Text and PDF only.`,
           {
             format: input.format,
-            articleIndex: input.articleIndex,
+            ...(granuleId !== undefined ? { granuleId } : { articleIndex: resolvedIndex }),
           },
         );
       }
@@ -403,18 +506,23 @@ export const dailyRecordTool = tool('congressgov_daily_record', {
       const articleTitle =
         typeof article.title === 'string' && article.title.trim() !== ''
           ? article.title
-          : `Volume ${volumeNumber}, issue ${issueNumber}, article ${input.articleIndex}`;
+          : granuleId !== undefined
+            ? `Volume ${volumeNumber}, issue ${issueNumber}, ${granuleId}`
+            : `Volume ${volumeNumber}, issue ${issueNumber}, article ${resolvedIndex}`;
       ctx.log.info('Daily record article content retrieved', {
         volumeNumber,
         issueNumber,
         ...(resolvedDate ? { date: resolvedDate } : {}),
-        articleIndex: input.articleIndex,
+        ...(granuleId !== undefined ? { granuleId } : {}),
+        articleIndex: resolvedIndex,
         format: input.format,
         totalCharacters: document.totalCharacters,
       });
       ctx.enrich.echo(
         documentWindowQuery(
-          `article ${input.articleIndex} of volume ${volumeNumber}, issue ${issueNumber}${dateSuffix}`,
+          granuleId !== undefined
+            ? `granule ${granuleId} of volume ${volumeNumber}, issue ${issueNumber}${dateSuffix}`
+            : `article ${resolvedIndex} of volume ${volumeNumber}, issue ${issueNumber}${dateSuffix}`,
           input.format,
           document,
         ),

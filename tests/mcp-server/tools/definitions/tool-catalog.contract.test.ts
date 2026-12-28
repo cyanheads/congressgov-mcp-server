@@ -48,6 +48,7 @@ const EXPECTED_TITLES = {
   congressgov_crs_reports: 'Congress.gov CRS Reports',
   congressgov_committee_reports: 'Congress.gov Committee Reports',
   congressgov_daily_record: 'Congress.gov Daily Record',
+  congressgov_search_documents: 'Congress.gov Document Search',
   congressgov_search_bills: 'Congress.gov Bill Search',
 } as const;
 
@@ -377,6 +378,45 @@ describe('tool catalog contract', () => {
     expect(Object.fromEntries(tools.map(({ name, title }) => [name, title]))).toEqual(
       EXPECTED_TITLES,
     );
+  });
+
+  it('advertises congressgov_search_documents with cursor pagination and enrichment fields', () => {
+    const advertised = tools.find(({ name }) => name === 'congressgov_search_documents');
+    expect(advertised?.inputSchema?.required).toContain('query');
+    expect(advertised?.inputSchema?.properties?.collections).toBeDefined();
+    expect(advertised?.inputSchema?.properties?.bioguideId).toBeDefined();
+    expect(advertised?.inputSchema?.properties?.cursor).toBeDefined();
+    expect(advertised?.outputSchema?.properties).toEqual(
+      expect.objectContaining({
+        data: expect.any(Object),
+        pagination: expect.objectContaining({
+          properties: expect.objectContaining({
+            count: expect.any(Object),
+            nextCursor: expect.any(Object),
+          }),
+        }),
+        effectiveQuery: expect.any(Object),
+        totalCount: expect.any(Object),
+        notice: expect.any(Object),
+        error: expect.any(Object),
+      }),
+    );
+  });
+
+  it('advertises Voteview enrichmentSource on roll votes and roster dates on committee/member tools', () => {
+    const votes = tools.find(({ name }) => name === rollVotesTool.name);
+    expect(votes?.outputSchema?.properties?.enrichmentSource).toMatchObject({
+      type: 'object',
+      properties: {
+        name: { const: 'Voteview' },
+        url: { type: 'string' },
+        congress: { type: 'integer' },
+      },
+    });
+    const committees = tools.find(({ name }) => name === committeeLookupTool.name);
+    expect(committees?.outputSchema?.properties?.membersAsOf).toBeDefined();
+    const members = tools.find(({ name }) => name === memberLookupTool.name);
+    expect(members?.outputSchema?.properties?.committeesAsOf).toBeDefined();
   });
 
   it('describes committee filter behavior without internal fetch details', () => {

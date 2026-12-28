@@ -1,0 +1,10 @@
+congress,chamber,rollnumber,date,session,clerk_rollnumber,majority_requirement,yea_count,nay_count,nominate_mid_1,nominate_mid_2,nominate_spread_1,nominate_spread_2,nominate_log_likelihood,bill_number,vote_result,vote_desc,vote_question,dtl_desc
+119,House,1,2025-01-03,1,2,1/2,218,216,-0.137,0.991,-0.62,-0.705,-5.282,,Johnson (LA),,Election of the Speaker,
+119,House,140,2025-05-22,1,141,1/2,213,211,0.03,0.124,-0.714,0.124,-0.258,HRES436,Passed,Providing for consideration of the bill (H.R. 1) to provide for reconciliation pursuant to title II of H. Con. Res. 14,On Ordering the Previous Question,
+119,House,141,2025-05-22,1,142,1/2,217,212,-0.124,0.992,-0.626,-0.682,-5.244,HRES436,Passed,Providing for consideration of the bill (H.R. 1) to provide for reconciliation pursuant to title II of H. Con. Res. 14,On Agreeing to the Resolution,
+119,House,143,2025-05-22,1,144,1/2,212,216,0.03,0.122,0.714,-0.127,-0.255,HR1,Failed,One Big Beautiful Act,On Motion to Recommit,
+119,House,144,2025-05-22,1,145,1/2,215,214,-0.159,0.987,-0.576,-0.789,-9.966,HR1,Passed,One Big Beautiful Act,On Passage,
+119,House,455,2026-03-18,2,95,2/3,211,207,0.07,-0.246,-0.666,-0.656,-3.857,HJRES139,Failed,Proposing an amendment to the Constitution of the United States requiring a balanced budget for the Federal Government,On Motion to Suspend the Rules and Pass,
+119,House,456,2026-03-19,2,96,1/2,228,190,-0.254,0.549,-0.632,-0.826,-25.08,HR4638,Passed,BOWOW Act,On Passage,
+119,House,504,2026-04-30,2,144,1/2,210,216,-0.378,0.926,-0.136,-0.261,-182.214,HR7567,Failed,,On Agreeing to the Amendment,
+119,House,743,2026-12-21,2,383,2/3,182,150,0.358,-0.934,-0.239,-0.461,-52.978,HR6504,Failed,Haiti Economic Lift Program Extension Act,On Motion to Suspend the Rules and Concur in the Senate Amendments,

@@ -557,11 +557,14 @@ describe('printed hearings', () => {
       });
       expect(res.isError).toBe(true);
       expect(res.structuredContent).toMatchObject({
-        error: { code, data: { reason } },
+        error: { code, data: { reason, ...(reason === 'rate_limited' ? { retryAfter: 45 } : {}) } },
       });
       expect(contentText(res)).toContain('GovInfo');
       expect(contentText(res)).not.toContain('59593');
-      if (reason === 'rate_limited') expect(contentText(res)).toContain('45');
+      if (reason === 'rate_limited') {
+        expect(contentText(res)).toContain(', Retry-After 45 s');
+        expect(contentText(res)).toContain('(reason rate_limited · retryable · retry after 45 s)');
+      }
     },
   );
 

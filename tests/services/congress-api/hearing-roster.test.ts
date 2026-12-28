@@ -313,7 +313,7 @@ describe('fetchAllHearings', () => {
     );
     const companionErr = rateLimited('GovInfo limited', {
       reason: 'rate_limited',
-      retryAfter: '30',
+      retryAfter: 30,
     });
     await expect(
       fetchAllHearings({ congress: 119 }, createMockContext(), async () => {

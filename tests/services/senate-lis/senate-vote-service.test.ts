@@ -20,6 +20,7 @@ import {
   initSenateVoteService,
   SenateVoteService,
 } from '@/services/senate-lis/senate-vote-service.js';
+import { initVoteviewSource, VoteviewSource } from '@/services/senate-lis/voteview-source.js';
 import { ABORT_REASONS, abortedWith, signalAwareFetch } from '../../helpers/abort-reasons.js';
 import {
   CALL_BUDGET_MS,
@@ -32,6 +33,7 @@ import {
 } from '../../helpers/budget-fixtures.js';
 import {
   CAPTURED_SOURCE_119,
+  captured2026File,
   cutOffResponse,
   heldUntilReleased,
   neverAnswers,
@@ -648,7 +650,7 @@ describe('SenateVoteService', () => {
           '429',
           async () => retryAfterResponse(429, 30),
           JsonRpcErrorCode.RateLimited,
-          { reason: 'rate_limited', retryAfter: '30' },
+          { reason: 'rate_limited', retryAfter: 30 },
         ],
         [
           '404',
@@ -1168,10 +1170,10 @@ describe('SenateVoteService', () => {
     /** A 429 is never retried: it surfaces as Voteview's rate limit, not as Voteview being unavailable. */
     describe('Voteview rate-limiting the fallback', () => {
       const RATE_LIMITED_MESSAGE =
-        "Voteview, which serves Senate votes while the Senate LIS feed can't be read, is rate-limiting this server (HTTP 429, Retry-After 30).";
+        "Voteview, which serves Senate votes while the Senate LIS feed can't be read, is rate-limiting this server (HTTP 429, Retry-After 30 s).";
       const RATE_LIMITED_DATA = {
         reason: 'rate_limited',
-        retryAfter: '30',
+        retryAfter: 30,
         recovery: {
           hint: "Follow Retry-After when supplied, otherwise wait before retrying; House votes (chamber 'house') are unaffected.",
         },
@@ -1211,7 +1213,7 @@ describe('SenateVoteService', () => {
         });
         const content = contentText(result);
         expect(content).toContain(RATE_LIMITED_MESSAGE);
-        expect(content).toContain('(reason rate_limited · retryable · retry after `30`)');
+        expect(content).toContain('(reason rate_limited · retryable · retry after 30 s)');
         expect(content).toContain(RATE_LIMITED_DATA.recovery.hint);
         expect(content).not.toContain('static/data/out');
       });
@@ -1328,12 +1330,285 @@ describe('SenateVoteService', () => {
       expect(router.hits(SENATE_HOST)).toBe(3);
       expect(router.hits(VOTEVIEW_HOST)).toBe(3);
     });
+
+    it('honors Retry-After on a transient 503 from the Senate LIS feed before retrying, and fails fast past remaining budget', async () => {
+      mockFetch
+        .mockResolvedValueOnce(retryAfterResponse(503, 10))
+        .mockResolvedValueOnce(
+          new Response(CLOTURE, { status: 200, headers: { 'content-type': 'application/xml' } }),
+        );
+      const start = Date.now();
+      const call = track(getVote(createMockContext()));
+      await vi.advanceTimersByTimeAsync(CLIENT_TIMEOUT_MS);
+
+      expect(call.state.error).toBeUndefined();
+      expect(call.state.value?.vote.voteNumber).toBe(1);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect((call.state.settledAt as number) - start).toBe(10_000);
+
+      // On congress 100 (before Voteview fallback), a 503 Retry-After exceeding remaining budget fails fast with retryAfter intact.
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValueOnce(retryAfterResponse(503, 30));
+      const pre101Ctx = createMockContext();
+      const pre101Start = Date.now();
+      await vi.advanceTimersByTimeAsync(25_000);
+      const pre101 = track(
+        service.getVote({ congress: 100, session: 1, voteNumber: 1 }, pre101Ctx),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pre101.state.settledAt).toBe(pre101Start + 25_000);
+      expect(pre101.state.error).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'upstream_error', retryAfter: 30 },
+      });
+      expect(mockFetch).toHaveBeenCalledOnce();
+
+      // On congress 119, a LIS 503 Retry-After exceeding remaining budget fails fast after 1 LIS hit and falls back to Voteview immediately.
+      const asked: { at?: number } = {};
+      const baseVoteview = voteviewServing();
+      const router = routeFetch({
+        [SENATE_HOST]: async () => retryAfterResponse(503, 30),
+        [VOTEVIEW_HOST]: (url, init) => {
+          asked.at ??= Date.now();
+          return baseVoteview(url, init);
+        },
+      });
+      vi.stubGlobal('fetch', router.fetch);
+      const fallbackCtx = createMockContext();
+      const fallbackStart = Date.now();
+      await vi.advanceTimersByTimeAsync(25_000);
+      const fallback = track(getVote(fallbackCtx));
+      await vi.advanceTimersByTimeAsync(CLIENT_TIMEOUT_MS);
+      expect(fallback.state.error).toBeUndefined();
+      expect(fallback.state.value?.source).toEqual(CAPTURED_SOURCE_119);
+      expect(router.hits(SENATE_HOST)).toBe(1);
+      expect(asked.at).toBe(fallbackStart + 25_000);
+    });
   });
 
   describe('singleton', () => {
     it('initializes and returns the service', () => {
       expect(() => initSenateVoteService()).not.toThrow();
       expect(() => getSenateVoteService()).not.toThrow();
+    });
+  });
+
+  describe('Senate list bioguideId & againstParty enrichment (issue #165)', () => {
+    const s119Files = {
+      'S119_rollcalls.csv': captured2026File('S119_rollcalls.csv'),
+      'S119_members.csv': captured2026File('S119_members.csv'),
+      'S119_votes.csv': captured2026File('S119_votes.csv'),
+    };
+    const MENU_119_2 = `<?xml version="1.0" encoding="UTF-8"?>
+<vote_summary>
+  <congress>119</congress>
+  <session>2</session>
+  <congress_year>2026</congress_year>
+  <votes>
+    <vote><vote_number>00341</vote_number><vote_date>21-Dec</vote_date><issue>S. 4785</issue><question>On Passage</question><result>Passed</result><vote_tally><yeas>60</yeas><nays>40</nays></vote_tally><title>Lag roll past Voteview latest</title></vote>
+    <vote><vote_number>00340</vote_number><vote_date>20-Dec</vote_date><issue>S. 4784</issue><question>On Cloture</question><result>Rejected</result><vote_tally><yeas>56</yeas><nays>42</nays></vote_tally><title>NDAA Cloture</title></vote>
+    <vote><vote_number>00005</vote_number><vote_date>08-Jan</vote_date><issue>S.J.Res. 98</issue><question>On the Motion to Discharge</question><result>Agreed to</result><vote_tally><yeas>52</yeas><nays>47</nays></vote_tally><title>Venezuela War Powers</title></vote>
+    <vote><vote_number>00002</vote_number><vote_date>06-Jan</vote_date><issue>PN49911</issue><question>On the Nomination</question><result>Confirmed</result><vote_tally><yeas>53</yeas><nays>47</nays></vote_tally><title>Simmons</title></vote>
+    <vote><vote_number>00001</vote_number><vote_date>05-Jan</vote_date><issue>PN121</issue><question>On the Nomination</question><result>Confirmed</result><vote_tally><yeas>50</yeas><nays>35</nays></vote_tally><title>Bass</title></vote>
+  </votes>
+</vote_summary>`;
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+
+    it('enriches LIS-answered list rows with voteCast/partyYeas/partyNays, emits enrichmentSource, and filters againstParty before paging', async () => {
+      const router = routeFetch({
+        [SENATE_HOST]: async () => textResponse(MENU_119_2),
+        [VOTEVIEW_HOST]: voteviewServing(s119Files),
+      });
+      vi.stubGlobal('fetch', router.fetch);
+      const svc = new SenateVoteService();
+
+      const all = await svc.listVotes(
+        {
+          congress: 119,
+          session: 2,
+          order: 'recent',
+          limit: 10,
+          offset: 0,
+          bioguideId: 'M001153',
+        },
+        createMockContext(),
+      );
+      expect(all.source).toBeUndefined();
+      expect(all.enrichmentSource).toMatchObject({
+        name: 'Voteview',
+        congress: 119,
+        latestVote: { session: 2, voteNumber: 340, date: '2026-12-20' },
+      });
+      expect(all.memberListSummary).toMatchObject({
+        memberFound: true,
+        sessionPositionCount: 4,
+        lagCount: 1,
+        unfilteredCount: 5,
+      });
+      expect(all.data[0]).not.toHaveProperty('voteCast'); // roll 341 lag
+      expect(all.data.find((r) => r.voteNumber === 5)).toMatchObject({
+        voteCast: 'Yea',
+        partyYeas: 5,
+        partyNays: 47,
+      });
+      expect(all.data.find((r) => r.voteNumber === 1)).toMatchObject({
+        voteCast: 'Not Voting',
+        partyYeas: 43,
+        partyNays: 1,
+      });
+
+      /** againstParty: true filters before slicing and reuses the cached Voteview congress (0 extra Voteview calls). */
+      const breaks = await svc.listVotes(
+        {
+          congress: 119,
+          session: 2,
+          order: 'recent',
+          limit: 1,
+          offset: 0,
+          bioguideId: 'M001153',
+          againstParty: true,
+        },
+        createMockContext(),
+      );
+      expect(breaks.data.map((r) => r.voteNumber)).toEqual([5]);
+      expect(breaks.pagination).toEqual({ count: 1, nextOffset: null });
+      expect(breaks.memberListSummary?.lagCount).toBe(1);
+      expect(router.hits(VOTEVIEW_HOST)).toBe(3);
+
+      /** Past-end offset on againstParty: true returns count = filtered match count (1), not unfiltered (5). */
+      const pastEnd = await svc.listVotes(
+        {
+          congress: 119,
+          session: 2,
+          order: 'recent',
+          limit: 5,
+          offset: 10,
+          bioguideId: 'M001153',
+          againstParty: true,
+        },
+        createMockContext(),
+      );
+      expect(pastEnd.data).toEqual([]);
+      expect(pastEnd.pagination).toEqual({ count: 1, nextOffset: null });
+      expect(pastEnd.enrichmentSource).toBeUndefined();
+    });
+
+    it('reuses VoteviewCongress on LIS fallback with 0 duplicate fetches and omits enrichmentSource when source is present', async () => {
+      const router = routeFetch({
+        [SENATE_HOST]: async () => textResponse(SENATE_FIREWALL_PAGE, 403),
+        [VOTEVIEW_HOST]: voteviewServing(s119Files),
+      });
+      vi.stubGlobal('fetch', router.fetch);
+      const svc = new SenateVoteService();
+
+      const breaks = await svc.listVotes(
+        {
+          congress: 119,
+          session: 2,
+          order: 'recent',
+          limit: 10,
+          offset: 0,
+          bioguideId: 'M001153',
+          againstParty: true,
+        },
+        createMockContext(),
+      );
+      expect(breaks.data.map((r) => r.voteNumber)).toEqual([5]);
+      expect(breaks.pagination).toEqual({ count: 1, nextOffset: null });
+      expect(breaks.source).toMatchObject({
+        name: 'Voteview',
+        congress: 119,
+        latestVote: { session: 2, voteNumber: 340, date: '2026-12-20' },
+      });
+      expect(breaks.enrichmentSource).toBeUndefined();
+      expect(router.hits(VOTEVIEW_HOST)).toBe(3);
+    });
+
+    it('makes 0 Voteview requests on an empty LIS session and fails closed on Voteview 429', async () => {
+      const emptyXml =
+        '<?xml version="1.0" encoding="UTF-8"?><vote_summary><congress>119</congress><session>2</session><votes></votes></vote_summary>';
+      const emptyRouter = routeFetch({
+        [SENATE_HOST]: async () => textResponse(emptyXml),
+        [VOTEVIEW_HOST]: voteviewServing(s119Files),
+      });
+      vi.stubGlobal('fetch', emptyRouter.fetch);
+      const emptyRes = await new SenateVoteService().listVotes(
+        {
+          congress: 119,
+          session: 2,
+          order: 'recent',
+          limit: 10,
+          offset: 0,
+          bioguideId: 'M001153',
+        },
+        createMockContext(),
+      );
+      expect(emptyRes.data).toEqual([]);
+      expect(emptyRouter.hits(VOTEVIEW_HOST)).toBe(0);
+
+      const rateLimitedRouter = routeFetch({
+        [SENATE_HOST]: async () => textResponse(MENU_119_2),
+        [VOTEVIEW_HOST]: async () => retryAfterResponse(429, 20),
+      });
+      vi.stubGlobal('fetch', rateLimitedRouter.fetch);
+      await expect(
+        new SenateVoteService().listVotes(
+          {
+            congress: 119,
+            session: 2,
+            order: 'recent',
+            limit: 10,
+            offset: 0,
+            bioguideId: 'M001153',
+          },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.RateLimited,
+        data: { reason: 'rate_limited', retryAfter: 20 },
+      });
+    });
+
+    it('shares the VoteviewSource singleton when initVoteviewSource() and initSenateVoteService() are both initialized', async () => {
+      const router = routeFetch({
+        [SENATE_HOST]: async () => textResponse(MENU_119_2),
+        [VOTEVIEW_HOST]: voteviewServing(s119Files),
+      });
+      vi.stubGlobal('fetch', router.fetch);
+      initVoteviewSource();
+      initSenateVoteService();
+
+      await getSenateVoteService().listVotes(
+        {
+          congress: 119,
+          session: 2,
+          order: 'recent',
+          limit: 5,
+          offset: 0,
+          bioguideId: 'M001153',
+        },
+        createMockContext(),
+      );
+      expect(router.hits(VOTEVIEW_HOST)).toBe(3);
+
+      /** A second call via a custom injected VoteviewSource stays isolated. */
+      const custom = new VoteviewSource();
+      await new SenateVoteService(undefined, custom).listVotes(
+        {
+          congress: 119,
+          session: 2,
+          order: 'recent',
+          limit: 5,
+          offset: 0,
+          bioguideId: 'M001153',
+        },
+        createMockContext(),
+      );
+      expect(router.hits(VOTEVIEW_HOST)).toBe(6);
     });
   });
 });

@@ -21,7 +21,7 @@ import {
   requestContextService,
 } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
-import { type BudgetedAttempt, withCallBudget } from '@/services/call-budget.js';
+import { type BudgetedAttempt, readRetryAfter, withCallBudget } from '@/services/call-budget.js';
 import { ordinal } from '@/utils/congress-calendar.js';
 import type {
   AmendmentSubResourceParams,
@@ -358,7 +358,8 @@ function classifyUpstreamError(error: McpError, path: string, timeoutMs: number)
   const meta: Record<string, unknown> = { path };
   if (status !== undefined) meta.status = status;
   if (error.data?.retryable === false) meta.retryable = false;
-  if (typeof error.data?.retryAfter === 'string') meta.retryAfter = error.data.retryAfter;
+  const retryAfter = readRetryAfter(error);
+  if (retryAfter !== undefined) meta.retryAfter = retryAfter;
   const opts = { cause: error };
   const suffix = status !== undefined ? ` (HTTP ${status})` : '';
 

@@ -38,7 +38,7 @@ import {
   fetchWithTimeout,
   requestContextService,
 } from '@cyanheads/mcp-ts-core/utils';
-import { type BudgetedAttempt, withCallBudget } from '@/services/call-budget.js';
+import { type BudgetedAttempt, readRetryAfter, withCallBudget } from '@/services/call-budget.js';
 import { ordinal } from '@/utils/congress-calendar.js';
 import {
   computePartyTotals,
@@ -53,13 +53,25 @@ import type {
   SenateVoteDetail,
   SenateVoteSource,
   SenateVoteSummary,
+  VoteviewEnrichmentSource,
 } from './types.js';
-import { enrichSenateMembers } from './voteview-parse.js';
-import { UNAVAILABLE_RECOVERY, VoteviewSource } from './voteview-source.js';
+import {
+  enrichSenateMembers,
+  isAfterLatestVote,
+  isAgainstParty,
+  latestVoteviewRollCall,
+  voteviewMemberSessionLookup,
+} from './voteview-parse.js';
+import {
+  ENRICHMENT_TIMEOUT_MS,
+  peekVoteviewSource,
+  UNAVAILABLE_RECOVERY,
+  VoteviewSource,
+  voteviewAttribution,
+} from './voteview-source.js';
 
 const DEFAULT_BASE_URL = 'https://www.senate.gov/legislative/LIS';
 const REQUEST_TIMEOUT_MS = 12_000;
-const ENRICHMENT_TIMEOUT_MS = 5_000;
 const MAX_ATTEMPTS = 3;
 const BASE_BACKOFF_MS = 1000;
 
@@ -101,6 +113,8 @@ const UPSTREAM_ERROR_RECOVERY = {
 } as const;
 
 interface ListVotesParams {
+  againstParty?: boolean | undefined;
+  bioguideId?: string | undefined;
   congress: number;
   limit: number;
   offset: number;
@@ -123,12 +137,24 @@ type Pagination = {
   count: number;
   nextOffset: number | null;
 };
-/** `source` is present only when Voteview served the call. */
+
+/** Summary emitted alongside Senate `list` + `bioguideId` so the tool layer can write accurate notices. */
+export type SenateMemberListSummary = {
+  readonly lagCount: number;
+  readonly latestVote?: { session: number; voteNumber: number; date: string };
+  readonly memberFound: boolean;
+  readonly sessionPositionCount: number;
+  readonly unfilteredCount: number;
+};
+
+/** `source` is present only when Voteview served the call; `enrichmentSource` when LIS served and Voteview enriched ≥1 returned row. */
 export type SenateVoteListResult = {
   chamber: 'senate';
   data: SenateVoteSummary[];
   pagination: Pagination;
   source?: SenateVoteSource;
+  enrichmentSource?: VoteviewEnrichmentSource;
+  memberListSummary?: SenateMemberListSummary;
 };
 export type SenateVoteDetailResult = {
   chamber: 'senate';
@@ -170,17 +196,40 @@ function httpStatusOf(error: Error): number | undefined {
 
 export class SenateVoteService {
   private readonly baseUrl: string;
-  private readonly voteview = new VoteviewSource();
+  private readonly customVoteview: VoteviewSource | undefined;
+  private readonly useSharedVoteview: boolean;
+  private localVoteview: VoteviewSource | undefined;
 
-  constructor(baseUrl: string = DEFAULT_BASE_URL) {
+  constructor(
+    baseUrl: string = DEFAULT_BASE_URL,
+    voteview?: VoteviewSource,
+    options?: { sharedVoteview?: boolean },
+  ) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
+    this.customVoteview = voteview;
+    this.useSharedVoteview = options?.sharedVoteview ?? false;
+  }
+
+  private get voteview(): VoteviewSource {
+    if (this.customVoteview) return this.customVoteview;
+    if (this.useSharedVoteview) {
+      const shared = peekVoteviewSource();
+      if (shared) return shared;
+    }
+    this.localVoteview ??= new VoteviewSource();
+    return this.localVoteview;
   }
 
   async listVotes(params: ListVotesParams, ctx?: Context): Promise<SenateVoteListResult> {
     const url = `${this.baseUrl}/roll_call_lists/vote_menu_${params.congress}_${params.session}.xml`;
-    const { votes: all, source } = await this.lisOrVoteview<{
+    const {
+      votes: all,
+      source,
+      congressData: fallbackCongress,
+    } = await this.lisOrVoteview<{
       votes: SenateVoteSummary[];
       source?: SenateVoteSource;
+      congressData?: Awaited<ReturnType<VoteviewSource['fetchCongressData']>>;
     }>(
       params.congress,
       url,
@@ -196,22 +245,102 @@ export class SenateVoteService {
           ),
         ),
       }),
-      () => this.voteview.sessionVotes(params.congress, params.session, ctx, ctx?.signal),
+      () =>
+        this.voteview.sessionVotesWithCongress(params.congress, params.session, ctx, ctx?.signal),
     );
 
     /** Roll number is chronological within a session; sort explicitly so order does
      * not depend on feed ordering. */
-    const sorted = [...all].sort((a, b) =>
+    const sorted = all.toSorted((a, b) =>
       params.order === 'oldest' ? a.voteNumber - b.voteNumber : b.voteNumber - a.voteNumber,
     );
-    const slice = sorted.slice(params.offset, params.offset + params.limit);
+
+    if (!params.bioguideId) {
+      const slice = sorted.slice(params.offset, params.offset + params.limit);
+      const nextOffset =
+        params.offset + slice.length < sorted.length ? params.offset + slice.length : null;
+      return {
+        chamber: 'senate',
+        data: slice,
+        pagination: { count: sorted.length, nextOffset },
+        ...(source ? { source } : {}),
+      };
+    }
+
+    if (sorted.length === 0) {
+      return {
+        chamber: 'senate',
+        data: [],
+        pagination: { count: 0, nextOffset: null },
+        ...(source ? { source } : {}),
+      };
+    }
+
+    const congressData =
+      fallbackCongress ??
+      (await this.voteview.fetchCongressData('senate', params.congress, ctx, ctx?.signal));
+    const lookup = voteviewMemberSessionLookup(congressData, params.bioguideId);
+    const latest = latestVoteviewRollCall(congressData);
+
+    let sessionPositionCount = 0;
+    let sessionLagCount = 0;
+    const annotated = sorted.map((row) => {
+      const pos = lookup.positionFor(params.session, row.voteNumber);
+      const rc = lookup.rollCallFor(params.session, row.voteNumber);
+      const isLag = !rc && isAfterLatestVote(params.session, row.voteNumber, latest);
+      if (isLag) sessionLagCount++;
+      if (pos) sessionPositionCount++;
+      const enrichedRow: SenateVoteSummary = pos
+        ? {
+            ...row,
+            voteCast: pos.voteCast,
+            ...(pos.partyYeas !== undefined ? { partyYeas: pos.partyYeas } : {}),
+            ...(pos.partyNays !== undefined ? { partyNays: pos.partyNays } : {}),
+          }
+        : row;
+      return {
+        row: enrichedRow,
+        enriched: pos !== undefined,
+        against: isAgainstParty(pos),
+        isLag,
+      };
+    });
+
+    const againstParty = params.againstParty === true;
+    const pool = againstParty ? annotated.filter((entry) => entry.against) : annotated;
+    const pageEntries = pool.slice(params.offset, params.offset + params.limit);
+    const slice = pageEntries.map((entry) => entry.row);
     const nextOffset =
-      params.offset + slice.length < sorted.length ? params.offset + slice.length : null;
+      params.offset + slice.length < pool.length ? params.offset + slice.length : null;
+    const lagCount = againstParty
+      ? sessionLagCount
+      : pageEntries.filter((entry) => entry.isLag).length;
+    const enrichmentSource =
+      !source && latest && pageEntries.some((entry) => entry.enriched)
+        ? voteviewAttribution(params.congress, latest)
+        : undefined;
+
     return {
       chamber: 'senate',
       data: slice,
-      pagination: { count: sorted.length, nextOffset },
+      pagination: { count: pool.length, nextOffset },
       ...(source ? { source } : {}),
+      ...(enrichmentSource ? { enrichmentSource } : {}),
+      memberListSummary: {
+        memberFound: lookup.memberFound,
+        sessionPositionCount,
+        lagCount,
+        ...(latest
+          ? {
+              latestVote: {
+                session: latest.session,
+                voteNumber: latest.voteNumber,
+                date: latest.date,
+              },
+            }
+          : {}),
+        unfilteredCount: sorted.length,
+      },
     };
   }
 
@@ -330,11 +459,13 @@ export class SenateVoteService {
         return await fromVoteview();
       } catch (voteviewError) {
         if (!lisCouldNotAnswer(voteviewError)) throw voteviewError;
+        const retryAfter = readRetryAfter(voteviewError);
         throw serviceUnavailable(
           'The Senate LIS feed could not be read, and Voteview, the source this server falls back to, is unavailable too.',
           {
             reason: 'upstream_error',
             recovery: UNAVAILABLE_RECOVERY,
+            ...(retryAfter === undefined ? {} : { retryAfter }),
             ...(voteviewError.data?.retryable === false ? { retryable: false } : {}),
           },
           { cause: voteviewError },
@@ -424,10 +555,12 @@ export class SenateVoteService {
             { cause: error },
           );
         }
+        const retryAfter = readRetryAfter(error);
         throw serviceUnavailable(
           'The Senate.gov LIS feed is temporarily unavailable.',
           {
             ...UPSTREAM_ERROR_RECOVERY,
+            ...(retryAfter === undefined ? {} : { retryAfter }),
             ...(error.data?.retryable === false ? { retryable: false } : {}),
           },
           { cause: error },
@@ -459,8 +592,8 @@ export class SenateVoteService {
 
 let _service: SenateVoteService | undefined;
 
-export function initSenateVoteService(): void {
-  _service = new SenateVoteService();
+export function initSenateVoteService(voteview?: VoteviewSource): void {
+  _service = new SenateVoteService(DEFAULT_BASE_URL, voteview, { sharedVoteview: !voteview });
 }
 
 export function getSenateVoteService(): SenateVoteService {

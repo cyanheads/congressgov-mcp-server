@@ -11,10 +11,16 @@ import { existsSync, readFileSync } from 'node:fs';
 import type { VoteviewFiles } from '@/services/senate-lis/voteview-parse.js';
 
 const CAPTURE_DIR = new URL('./fixtures/voteview-2026-11-04/', import.meta.url);
+const CAPTURE_2026_12_DIR = new URL('./fixtures/voteview-2026-12-28/', import.meta.url);
 
-/** A file from the capture directory, as text. */
+/** A file from the 2026-11-04 capture directory, as text. */
 export function capturedFile(name: string): string {
   return readFileSync(new URL(name, CAPTURE_DIR), 'utf8');
+}
+
+/** A file from the 2026-12-28 capture directory (House + Senate fixtures for #165/#166), as text. */
+export function captured2026File(name: string): string {
+  return readFileSync(new URL(name, CAPTURE_2026_12_DIR), 'utf8');
 }
 
 /**
@@ -103,12 +109,12 @@ export function routeFetch(routes: Readonly<Record<string, Responder>>) {
   };
 }
 
-const VOTEVIEW_FILE_PATH = /^\/static\/data\/out\/(rollcalls|votes|members)\/(S\d+_\1\.csv)$/;
+const VOTEVIEW_FILE_PATH = /^\/static\/data\/out\/(rollcalls|votes|members)\/([HS]\d+_\1\.csv)$/;
 
 /**
- * Voteview as captured: `/static/data/out/{kind}/S{congress}_{kind}.csv` answers
- * with that captured file — or with `files[name]`, which overrides or adds a
- * file — and any other path with Voteview's 404 page.
+ * Voteview as captured: `/static/data/out/{kind}/{H,S}{congress}_{kind}.csv` answers
+ * with `files[name]` when overridden, else the 2026-11-04 capture file, and any
+ * other path with Voteview's 404 page.
  */
 export function voteviewServing(files: Readonly<Record<string, string>> = {}): Responder {
   return async (url) => {

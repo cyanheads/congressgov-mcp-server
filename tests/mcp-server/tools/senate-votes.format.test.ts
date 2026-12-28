@@ -1031,3 +1031,108 @@ describe('formatVotes — the vote that broke a Senate tie', () => {
     expect(render({ chamber: 'senate', vote })).not.toContain('Tie Breaker');
   });
 });
+
+describe('formatVotes — House list characterization and Voteview enrichment (issues #165, #166)', () => {
+  /** Characterization: pin existing House list row rendering before enrichment changes. */
+  it('characterizes pre-change House list row rendering without question, title, or member position', () => {
+    const text = render({
+      data: [
+        {
+          congress: 119,
+          identifier: 11912025145,
+          legislationNumber: '1',
+          legislationType: 'HR',
+          legislationUrl: 'https://www.congress.gov/bill/119/house-bill/1',
+          result: 'Passed',
+          rollCallNumber: 145,
+          sessionNumber: 1,
+          sourceDataURL: 'https://clerk.house.gov/evs/2025/roll145.xml',
+          startDate: '2025-05-22T06:54:00-04:00',
+          updateDate: '2025-06-24T08:41:05-04:00',
+          url: 'https://api.congress.gov/v3/house-vote/119/1/145',
+          voteType: 'Yea-and-Nay',
+        },
+      ],
+      pagination: { count: 362, nextOffset: 1 },
+    });
+    expect(text).toBe(
+      [
+        '**362 results** | next offset: 1',
+        '',
+        '### 1. Roll 145: HR 1 — Passed',
+        '**Congress:** 119 | **Session:** 1 | **Type:** Yea-and-Nay | **Date:** 2025-05-22T06:54:00-04:00 | **ID:** 11912025145 | **Updated:** 2025-06-24T08:41:05-04:00',
+        '**Legislation URL:** https://www.congress.gov/bill/119/house-bill/1',
+        '**URL:** https://api.congress.gov/v3/house-vote/119/1/145',
+        '**Source Data URL:** https://clerk.house.gov/evs/2025/roll145.xml',
+      ].join('\n'),
+    );
+  });
+
+  it('renders House list question, title, voteCast, and party tallies cleanly without raw fall-through', () => {
+    const text = render({
+      data: [
+        {
+          congress: 119,
+          rollCallNumber: 145,
+          sessionNumber: 1,
+          legislationType: 'HR',
+          legislationNumber: '1',
+          result: 'Passed',
+          voteType: 'Yea-and-Nay',
+          question: 'On Passage',
+          title: 'One Big Beautiful Act',
+          voteCast: 'Nay',
+          partyYeas: 215,
+          partyNays: 2,
+        },
+        {
+          congress: 119,
+          rollCallNumber: 383,
+          sessionNumber: 2,
+          result: 'Failed',
+          voteCast: 'Not Voting',
+          partyYeas: 0,
+          partyNays: 0,
+        },
+      ],
+      pagination: { count: 2, nextOffset: null },
+    });
+    expect(text).toContain('**Question:** On Passage');
+    expect(text).toContain('One Big Beautiful Act');
+    expect(text).toContain('**Vote Cast:** Nay | **Party Tally:** 215 Yea, 2 Nay');
+    expect(text).toContain('**Vote Cast:** Not Voting | **Party Tally:** 0 Yea, 0 Nay');
+    expect(text).not.toContain('**question:**');
+    expect(text).not.toContain('**title:**');
+    expect(text).not.toContain('**voteCast:**');
+    expect(text).not.toContain('**partyYeas:**');
+    expect(text).not.toContain('**partyNays:**');
+  });
+
+  it('renders Senate list voteCast and party tallies cleanly without raw fall-through', () => {
+    const text = render({
+      chamber: 'senate',
+      data: [
+        {
+          chamber: 'senate',
+          voteNumber: 5,
+          issue: 'S.J.Res. 98',
+          result: 'Agreed to',
+          question: 'On the Motion to Discharge',
+          voteDate: '08-Jan',
+          voteDateIso: '2026-01-08',
+          yeas: 52,
+          nays: 47,
+          title: 'Venezuela war powers joint resolution',
+          voteCast: 'Yea',
+          partyYeas: 5,
+          partyNays: 47,
+        },
+      ],
+      pagination: { count: 1, nextOffset: null },
+    });
+    expect(text).toContain('**Vote Cast:** Yea | **Party Tally:** 5 Yea, 47 Nay');
+    expect(text).not.toContain('**voteCast:**');
+    expect(text).not.toContain('**partyYeas:**');
+    expect(text).not.toContain('**partyNays:**');
+  });
+});

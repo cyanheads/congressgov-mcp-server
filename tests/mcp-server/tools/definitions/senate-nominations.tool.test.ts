@@ -951,7 +951,7 @@ describe('citation scan timing', () => {
     const perCall = timeShape((chars) => `Record Vote Number: ${'9'.repeat(chars)}`, 320_000);
     expect(perCall).toHaveLength(7);
     expect(ratio(perCall)).toBeLessThan(256);
-  });
+  }, 0);
 
   it.each([
     ['a repeated opener with no number', (chars: number) => 'Record Vote No: '.repeat(chars / 16)],
@@ -961,9 +961,13 @@ describe('citation scan timing', () => {
     ],
     ['one long line ending in a break', (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`],
     ['breaks throughout', (chars: number) => '  \r\n'.repeat(chars / 4)],
-  ])('stays linear on %s', (_label, build) => {
-    const perCall = timeShape(build, 80_000);
-    expect(perCall).toHaveLength(5);
-    expect(ratio(perCall)).toBeLessThan(64);
-  });
+  ])(
+    'stays linear on %s',
+    (_label, build) => {
+      const perCall = timeShape(build, 80_000);
+      expect(perCall).toHaveLength(5);
+      expect(ratio(perCall)).toBeLessThan(64);
+    },
+    0,
+  );
 });

@@ -16,6 +16,9 @@
 
 import type { AmendmentType, BillType } from '@/services/congress-api/types.js';
 
+/** Chamber published in Voteview's per-congress CSV files (`H` / `S` prefix). */
+export type VoteviewChamber = 'house' | 'senate';
+
 /**
  * Parsed, tool-ready legislative identifiers derived from a Senate vote's raw
  * measure fields. Absent when the vote does not name a single bill, amendment,
@@ -89,6 +92,12 @@ export type SenateVoteSummary = SenateVoteIdentifiers & {
    * Voteview publishes one measure per roll call, so a Voteview row never carries it.
    */
   matters?: SenateVoteMenuMatter[];
+  /** Member's recorded position on this roll call when `list` is called with `bioguideId` (from Voteview). */
+  voteCast?: string;
+  /** Yea votes cast by chamber members sharing this member's active Voteview `party_code` on this roll call (formal party, not caucus). */
+  partyYeas?: number;
+  /** Nay votes cast by chamber members sharing this member's active Voteview `party_code` on this roll call (formal party, not caucus). */
+  partyNays?: number;
 };
 
 /** Associated legislative document attached to a Senate vote (bill, nomination, amendment). */
@@ -242,18 +251,30 @@ export type SenateScoreSource = {
 };
 
 /**
- * Where a Senate response came from when the LIS feed could not be read and
- * Voteview's per-congress files served it instead. Absent on LIS responses.
+ * Voteview attribution carrying the newest roll call Voteview has published for
+ * the congress. Shared by Senate LIS-fallback `source` and `list` `enrichmentSource`.
  */
-export type SenateVoteSource = {
+export type VoteviewAttribution = {
   name: 'Voteview';
   url: string;
   congress: number;
-  /** Voteview's newest Senate roll call for `congress`; while that congress sits, later votes are not in it yet. */
+  /** Voteview's newest roll call for this chamber and `congress`; while that congress sits, later votes are not in it yet. */
   latestVote: { session: number; voteNumber: number; date: string };
   /** The citation Voteview asks its users to give. */
   citation: string;
 };
+
+/**
+ * Where a Senate response came from when the LIS feed could not be read and
+ * Voteview's per-congress files served it instead. Absent on LIS responses.
+ */
+export type SenateVoteSource = VoteviewAttribution;
+
+/**
+ * Attribution for Voteview-enriched `list` rows (House `question`/`title`, or
+ * either chamber's `voteCast`/`partyYeas`/`partyNays`) when `source` is absent.
+ */
+export type VoteviewEnrichmentSource = VoteviewAttribution;
 
 /** Parsed individual-vote payload: the vote record plus its full member roster. */
 export type ParsedRollCallVote = {

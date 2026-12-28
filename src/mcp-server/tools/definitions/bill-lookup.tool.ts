@@ -4,6 +4,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 
 import { formatBills } from '@/mcp-server/tools/format-helpers.js';
 import { recordedRollVote, recordedRollVoteSchema } from '@/mcp-server/tools/roll-vote-pointer.js';
@@ -77,6 +78,38 @@ const SUB_RESOURCE_MAP: Record<string, string> = {
   related: 'relatedbills',
 };
 
+const BILL_VERSION_CODE_RE = /^[a-z][a-z0-9]*$/;
+
+/**
+ * Extract the GPO bill text version code (`ih`, `rh`, `enr`, `eas2`, …) from a
+ * bill `/text` format URL basename (`BILLS-{congress}{billType}{billNumber}{code}[_uslm].{ext}`),
+ * or `undefined` when the URL does not carry one (such as a Public Law `PLAW-*` link).
+ */
+function extractBillVersionCodeFromUrl(url: string, prefix: string): string | undefined {
+  const queryStart = url.search(/[?#]/);
+  const path = queryStart === -1 ? url : url.slice(0, queryStart);
+  const basename = path.slice(path.lastIndexOf('/') + 1).toLowerCase();
+  const dot = basename.indexOf('.');
+  let stem = dot === -1 ? basename : basename.slice(0, dot);
+  if (stem.endsWith('_uslm')) stem = stem.slice(0, -5);
+  if (!stem.startsWith(prefix)) return;
+  const code = stem.slice(prefix.length);
+  return BILL_VERSION_CODE_RE.test(code) ? code : undefined;
+}
+
+/** Extract the bill text version code from a `/text` row's `formats[]` list. */
+function extractRowVersionCode(row: Record<string, unknown>, prefix: string): string | undefined {
+  if (!Array.isArray(row.formats)) return;
+  for (const entry of row.formats) {
+    if (!entry || typeof entry !== 'object') continue;
+    const url = (entry as { url?: unknown }).url;
+    if (typeof url !== 'string' || url.trim() === '') continue;
+    const code = extractBillVersionCodeFromUrl(url.trim(), prefix);
+    if (code !== undefined) return code;
+  }
+  return;
+}
+
 /** The bill envelope with `rollVote` and `textVersionIndex` declared on its rows. */
 const billOutput = listOrDetail(
   { bill: 'record', content: 'record' },
@@ -101,7 +134,7 @@ const billOutput = listOrDetail(
 
 export const billLookupTool = tool('congressgov_bill_lookup', {
   title: 'Congress.gov Bill Lookup',
-  description: `Browse and retrieve U.S. legislative bill data from Congress.gov. Discover bills by filtering on congress, bill type, and date range — there is no keyword search. Use 'list' to browse (requires congress, defaults to most-recently-updated first), 'get' for full bill detail (sponsor, policy area, CBO estimates, law info), or drill into a specific bill with 'actions', 'amendments', 'cosponsors', 'committees', 'subjects', 'summaries', 'text', 'titles', or 'related' (each requires congress + billType + billNumber). 'text' lists the published versions and their format URLs; 'content' then reads one version's actual text, a bounded character window at a time (default ${DEFAULT_CONTENT_CHARACTERS} characters). 'summaries' takes an optional versionCode selector and returns each row's text a bounded character window at a time (default ${DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS} characters per row when versionCode is omitted, ${DEFAULT_SUMMARY_TEXT_CHARACTERS} when versionCode is supplied) — a row past the window carries textTotalCharacters/textTruncated/textNextOffset, and characterOffset reads on from there. An 'actions' row that records a roll call vote carries rollVote — the chamber, congress, session, and voteNumber congressgov_roll_votes takes to return that vote and each member's position. An 'amendments' row's type and number, with congress, are the amendmentType and amendmentNumber congressgov_amendment_lookup takes to return that amendment's sponsor, actions, cosponsors, and text.`,
+  description: `Browse and retrieve U.S. legislative bill data from Congress.gov. Discover bills by filtering on congress, bill type, and date range — there is no keyword search on this endpoint (use congressgov_search_documents for full-text search). Use 'list' to browse (requires congress, defaults to most-recently-updated first), 'get' for full bill detail (sponsor, policy area, CBO estimates, law info), or drill into a specific bill with 'actions', 'amendments', 'cosponsors', 'committees', 'subjects', 'summaries', 'text', 'titles', or 'related' (each requires congress + billType + billNumber). 'text' lists the published versions and their format URLs; 'content' then reads one version's actual text, a bounded character window at a time (default ${DEFAULT_CONTENT_CHARACTERS} characters), selected by textVersionIndex (0-based position from 'text', default 0) or textVersionCode (case-insensitive GPO version code such as 'rh' or 'enr' from congressgov_search_documents). 'summaries' takes an optional versionCode selector and returns each row's text a bounded character window at a time (default ${DEFAULT_BILL_SUMMARIES_TEXT_CHARACTERS} characters per row when versionCode is omitted, ${DEFAULT_SUMMARY_TEXT_CHARACTERS} when versionCode is supplied) — a row past the window carries textTotalCharacters/textTruncated/textNextOffset, and characterOffset reads on from there. An 'actions' row that records a roll call vote carries rollVote — the chamber, congress, session, and voteNumber congressgov_roll_votes takes to return that vote and each member's position. An 'amendments' row's type and number, with congress, are the amendmentType and amendmentNumber congressgov_amendment_lookup takes to return that amendment's sponsor, actions, cosponsors, and text.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   errors: [
     ...congressErrorContracts,
@@ -109,6 +142,15 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
     ...identityErrorContracts,
     missingIdentityErrorContract,
     invalidDateRangeErrorContract,
+    {
+      code: JsonRpcErrorCode.ValidationError,
+      reason: 'conflicting_identity',
+      retryable: false,
+      severity: 'notice',
+      when: 'Both textVersionIndex and textVersionCode were supplied for the content operation.',
+      recovery:
+        "Pass either textVersionIndex or textVersionCode on 'content', or omit both to read text version 0.",
+    },
   ],
   inputAliases: { type: 'billType', number: 'billNumber' },
   input: z.object({
@@ -144,9 +186,15 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
       .number()
       .int()
       .min(0)
-      .default(0)
+      .optional()
       .describe(
-        "Which text version 'content' reads: the version's 0-based position in the rows 'text' returns, counted across pages. Dated versions run newest first, but an enrolled bill's undated Enrolled Bill version is 0 and an enacted bill's Public Law version is last, so read 'text' first: each row carries the textVersionIndex that reads it. Ignored by other operations.",
+        "Which text version 'content' reads: the version's 0-based position in the rows 'text' returns, counted across pages. Defaults to 0 when neither textVersionIndex nor textVersionCode is supplied; cannot be combined with textVersionCode. Dated versions run newest first, but an enrolled bill's undated Enrolled Bill version is 0 and an enacted bill's Public Law version is last, so read 'text' first: each row carries the textVersionIndex that reads it. Ignored by other operations.",
+      ),
+    textVersionCode: z
+      .string()
+      .optional()
+      .describe(
+        "Which bill text version 'content' reads by GPO version code (case-insensitive, e.g., 'ih', 'rh', 'eh', 'pcs', 'enr' from congressgov_search_documents). Distinct from summaries's numeric versionCode. Cannot be combined with textVersionIndex; blank values are treated as unset. Ignored by other operations.",
       ),
     versionCode: z
       .string()
@@ -172,10 +220,12 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
 
   async handler(input, ctx) {
     const api = getCongressApi();
+    const textVersionCode = normalizeOptionalString(input.textVersionCode)?.toLowerCase();
     noticeIgnoredInputs(ctx, input.operation, {
       find: input.operation === 'content' ? undefined : input.find,
       versionCode:
         input.operation === 'summaries' ? undefined : normalizeOptionalString(input.versionCode),
+      textVersionCode: input.operation === 'content' ? undefined : textVersionCode,
     });
     const fromDateTime = validateIsoDateTime(
       normalizeOptionalString(input.fromDateTime),
@@ -258,37 +308,99 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
     }
 
     if (input.operation === 'content') {
-      /** One upstream page of exactly the selected version — not the whole list. */
-      const versions = await api.getBillSubResource(
-        {
-          congress: input.congress,
-          billType: input.billType,
-          billNumber,
-          subResource: 'text',
-          limit: 1,
-          offset: input.textVersionIndex,
-        },
-        ctx,
-      );
-      /**
-       * `pagination.count` decides the range, not the presence of a row: for an
-       * enacted bill the endpoint appends the "Public Law" version to every page,
-       * so an out-of-range offset comes back holding that row instead of empty.
-       * Selecting `data[0]` alone would serve the Public Law text for any index
-       * past the end — a different document than the caller asked for.
-       */
-      const version =
-        input.textVersionIndex < versions.pagination.count ? versions.data[0] : undefined;
-      if (!version) {
+      if (input.textVersionIndex !== undefined && textVersionCode !== undefined) {
         throw ctx.fail(
-          'document_unavailable',
-          `No text version at index ${input.textVersionIndex} for ${input.billType.toUpperCase()} ${billNumber} — Congress.gov publishes ${versions.pagination.count} version(s) for this bill.`,
+          'conflicting_identity',
+          "Do not combine 'textVersionIndex' with 'textVersionCode'. Pass either 'textVersionIndex' or 'textVersionCode', or omit both to read text version 0.",
           {
-            ...ctx.recoveryFor('document_unavailable'),
+            field: 'textVersionCode',
+            operation: input.operation,
             textVersionIndex: input.textVersionIndex,
-            available: versions.pagination.count,
+            textVersionCode,
           },
         );
+      }
+
+      const billLabel = `${input.billType.toUpperCase()} ${billNumber}`;
+      let version: Record<string, unknown> | undefined;
+      let resolvedIndex: number | undefined;
+
+      if (textVersionCode !== undefined) {
+        /** One `/text?limit=250` call resolves the version by `formats[].url` basename. */
+        const versions = await api.getBillSubResource(
+          {
+            congress: input.congress,
+            billType: input.billType,
+            billNumber,
+            subResource: 'text',
+            limit: CONGRESS_PAGE_CAP,
+            offset: 0,
+          },
+          ctx,
+        );
+        const prefix = `bills-${input.congress}${input.billType.toLowerCase()}${billNumber}`;
+        const availableCodes: string[] = [];
+        const seenCodes = new Set<string>();
+        for (const row of versions.data) {
+          const code = extractRowVersionCode(row, prefix);
+          if (code === undefined) continue;
+          if (!seenCodes.has(code)) {
+            seenCodes.add(code);
+            availableCodes.push(code);
+          }
+          if (version === undefined && code === textVersionCode) {
+            version = row;
+          }
+        }
+        if (!version) {
+          const codesSummary =
+            availableCodes.length > 0
+              ? `published version codes: ${availableCodes.join(', ')}.`
+              : `Congress.gov publishes ${versions.pagination.count} version(s) with no matching bill version codes.`;
+          throw ctx.fail(
+            'document_unavailable',
+            `No text version with code '${textVersionCode}' for ${billLabel} — ${codesSummary}`,
+            {
+              ...ctx.recoveryFor('document_unavailable'),
+              textVersionCode,
+              availableCodes,
+              available: versions.pagination.count,
+            },
+          );
+        }
+      } else {
+        resolvedIndex = input.textVersionIndex ?? 0;
+        /** One upstream page of exactly the selected version — not the whole list. */
+        const versions = await api.getBillSubResource(
+          {
+            congress: input.congress,
+            billType: input.billType,
+            billNumber,
+            subResource: 'text',
+            limit: 1,
+            offset: resolvedIndex,
+          },
+          ctx,
+        );
+        /**
+         * `pagination.count` decides the range, not the presence of a row: for an
+         * enacted bill the endpoint appends the "Public Law" version to every page,
+         * so an out-of-range offset comes back holding that row instead of empty.
+         * Selecting `data[0]` alone would serve the Public Law text for any index
+         * past the end — a different document than the caller asked for.
+         */
+        version = resolvedIndex < versions.pagination.count ? versions.data[0] : undefined;
+        if (!version) {
+          throw ctx.fail(
+            'document_unavailable',
+            `No text version at index ${resolvedIndex} for ${billLabel} — Congress.gov publishes ${versions.pagination.count} version(s) for this bill.`,
+            {
+              ...ctx.recoveryFor('document_unavailable'),
+              textVersionIndex: resolvedIndex,
+              available: versions.pagination.count,
+            },
+          );
+        }
       }
 
       const url = selectDocumentUrl(version.formats, input.format);
@@ -299,7 +411,9 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
           {
             ...ctx.recoveryFor('format_unavailable'),
             format: input.format,
-            textVersionIndex: input.textVersionIndex,
+            ...(textVersionCode !== undefined
+              ? { textVersionCode }
+              : { textVersionIndex: resolvedIndex }),
           },
         );
       }
@@ -322,13 +436,15 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
         congress: input.congress,
         billType: input.billType,
         billNumber,
-        textVersionIndex: input.textVersionIndex,
+        ...(textVersionCode !== undefined
+          ? { textVersionCode }
+          : { textVersionIndex: resolvedIndex }),
         format: input.format,
         totalCharacters: document.totalCharacters,
       });
       ctx.enrich.echo(
         documentWindowQuery(
-          `${versionType} of ${input.billType.toUpperCase()} ${billNumber} (${ordinal(input.congress)} Congress)`,
+          `${versionType} of ${billLabel} (${ordinal(input.congress)} Congress)`,
           input.format,
           document,
         ),
@@ -339,7 +455,7 @@ export const billLookupTool = tool('congressgov_bill_lookup', {
           ...document,
           format: input.format,
           sourceUrl: url,
-          documentTitle: `${input.billType.toUpperCase()} ${billNumber} — ${versionType}`,
+          documentTitle: `${billLabel} — ${versionType}`,
         },
       };
     }

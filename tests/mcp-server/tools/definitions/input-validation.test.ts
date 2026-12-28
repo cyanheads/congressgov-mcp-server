@@ -14,6 +14,16 @@ vi.mock('@/services/congress-api/congress-api-service.js', () => ({
   initCongressApi: vi.fn(),
 }));
 
+vi.mock('@/services/senate-lis/voteview-source.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/services/senate-lis/voteview-source.js')>();
+  return { ...actual, getVoteviewSource: vi.fn() };
+});
+
+vi.mock('@/services/committee-membership/committee-membership-service.js', () => ({
+  getCommitteeMembership: vi.fn(),
+  isOperationalRosterError: vi.fn(() => false),
+}));
+
 import { amendmentLookupTool } from '@/mcp-server/tools/definitions/amendment-lookup.tool.js';
 import { billLookupTool } from '@/mcp-server/tools/definitions/bill-lookup.tool.js';
 import { billSummariesTool } from '@/mcp-server/tools/definitions/bill-summaries.tool.js';
@@ -26,9 +36,12 @@ import { hearingsTool } from '@/mcp-server/tools/definitions/hearings.tool.js';
 import { memberLookupTool } from '@/mcp-server/tools/definitions/member-lookup.tool.js';
 import { rollVotesTool } from '@/mcp-server/tools/definitions/roll-votes.tool.js';
 import { searchBillsTool } from '@/mcp-server/tools/definitions/search-bills.tool.js';
+import { searchDocumentsTool } from '@/mcp-server/tools/definitions/search-documents.tool.js';
 import { senateNominationsTool } from '@/mcp-server/tools/definitions/senate-nominations.tool.js';
 import { anyLetterCase } from '@/mcp-server/tools/tool-helpers.js';
+import { getCommitteeMembership } from '@/services/committee-membership/committee-membership-service.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
+import { getVoteviewSource } from '@/services/senate-lis/voteview-source.js';
 
 const mockApi = {
   listBills: vi.fn(),
@@ -63,6 +76,23 @@ const mockApi = {
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getCongressApi).mockReturnValue(mockApi as any);
+  vi.mocked(getVoteviewSource).mockReturnValue({
+    fetchRollcalls: vi.fn().mockResolvedValue({
+      chamber: 'house',
+      congress: 119,
+      rollCalls: [],
+      retainedBytes: 0,
+    }),
+    fetchCongressData: vi.fn(),
+  } as any);
+  vi.mocked(getCommitteeMembership).mockReturnValue({
+    getCommitteeMembers: vi.fn().mockResolvedValue({ members: [], asOf: undefined }),
+    getMemberCommittees: vi.fn().mockResolvedValue({
+      found: false,
+      committees: [],
+      asOf: undefined,
+    }),
+  } as any);
 });
 
 // ── Zod schema-level validation (parse-time rejections) ───────────────────────
@@ -779,7 +809,7 @@ describe('error contracts', () => {
   ]);
   const EXPECTED_REFUSAL_SUBSETS: Record<keyof typeof contractTools, readonly string[]> = {
     amendment_lookup: ['missing_identity', 'invalid_date_range'],
-    bill_lookup: ['missing_identity', 'invalid_date_range'],
+    bill_lookup: ['missing_identity', 'invalid_date_range', 'conflicting_identity'],
     bill_summaries: ['missing_scope', 'invalid_date_range'],
     committee_lookup: [
       'missing_identity',
@@ -799,7 +829,7 @@ describe('error contracts', () => {
     enacted_laws: ['missing_identity', 'conflicting_identity'],
     hearings: ['missing_identity', 'invalid_filter'],
     member_lookup: ['missing_identity', 'missing_scope', 'invalid_filter'],
-    roll_votes: ['missing_identity'],
+    roll_votes: ['missing_identity', 'missing_scope'],
     senate_nominations: ['missing_identity', 'invalid_date_range'],
   };
 
@@ -862,6 +892,26 @@ describe('error contracts', () => {
     expect((searchBillsTool.errors ?? []).map((entry) => entry.reason)).toEqual(['invalid_query']);
   });
 
+  it('declares congressgov_search_documents caller-input refusals at notice and upstream failures at error', () => {
+    const entries = searchDocumentsTool.errors ?? [];
+    expect(entries.map((entry) => entry.reason)).toEqual([
+      'invalid_query',
+      'invalid_cursor',
+      'invalid_date_range',
+      'rate_limited',
+      'api_key_rejected',
+      'upstream_timeout',
+      'upstream_error',
+    ]);
+    const noticeReasons = new Set(['invalid_query', 'invalid_cursor', 'invalid_date_range']);
+    for (const entry of entries) {
+      const severity = 'severity' in entry ? entry.severity : undefined;
+      expect(severity, `search_documents.${entry.reason}`).toBe(
+        noticeReasons.has(entry.reason) ? 'notice' : undefined,
+      );
+    }
+  });
+
   it.each([
     ['amendment_lookup', amendmentLookupTool],
     ['bill_lookup', billLookupTool],
@@ -917,6 +967,7 @@ describe('strict tool inputs', () => {
     enacted_laws: [enactedLawsTool, { operation: 'list', congress: 118 }],
     member_lookup: [memberLookupTool, { operation: 'list' }],
     roll_votes: [rollVotesTool, { operation: 'list', chamber: 'house', congress: 118, session: 1 }],
+    search_documents: [searchDocumentsTool, { query: 'semiconductors' }],
     senate_nominations: [senateNominationsTool, { operation: 'list', congress: 118 }],
   } as const satisfies Record<string, readonly [{ input: z.ZodType }, Record<string, unknown>]>;
 

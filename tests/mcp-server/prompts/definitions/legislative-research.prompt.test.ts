@@ -1,11 +1,10 @@
 /**
- * @fileoverview Tests for congressgov_legislative_research — the discovery plan
- * is configuration-aware, so both mirror states are pinned: with the mirror on,
- * topical discovery routes through congressgov_search_bills; with it off (the
- * default), the prompt says topical discovery is impossible and asks for a seed
- * identifier instead of pointing at browse-only tools.
+ * @fileoverview Tests for congressgov_legislative_research — topical discovery
+ * always routes through always-registered `congressgov_search_documents`, while
+ * `congressgov_search_bills` (local bill-title/summary FTS) is named only when
+ * `CONGRESS_MIRROR_ENABLED=true`.
  *
- * Resolves cyanheads/congressgov-mcp-server#52.
+ * Resolves cyanheads/congressgov-mcp-server#52 and #164.
  *
  * @module tests/mcp-server/prompts/definitions/legislative-research.prompt.test
  */
@@ -33,6 +32,7 @@ function toolsNamed(text: string): string[] {
 
 /** Registered in every configuration. */
 const ALWAYS_REGISTERED = [
+  'congressgov_amendment_lookup',
   'congressgov_bill_lookup',
   'congressgov_bill_summaries',
   'congressgov_committee_lookup',
@@ -40,8 +40,10 @@ const ALWAYS_REGISTERED = [
   'congressgov_crs_reports',
   'congressgov_daily_record',
   'congressgov_enacted_laws',
+  'congressgov_hearings',
   'congressgov_member_lookup',
   'congressgov_roll_votes',
+  'congressgov_search_documents',
   'congressgov_senate_nominations',
 ];
 
@@ -125,27 +127,35 @@ describe('legislativeResearchPrompt — shared shape', () => {
 });
 
 describe('legislativeResearchPrompt — mirror enabled', () => {
-  it('routes topical bill discovery through congressgov_search_bills', async () => {
+  it('routes topical discovery through congressgov_search_documents and congressgov_search_bills', async () => {
     const text = await renderWithMirror(true, { topic: 'semiconductor export controls' });
+    expect(text).toContain('congressgov_search_documents');
     expect(text).toContain('congressgov_search_bills');
-    const searchIndex = text.indexOf('congressgov_search_bills');
+    const docsIndex = text.indexOf('congressgov_search_documents');
+    const billsIndex = text.indexOf('congressgov_search_bills');
     const lookupIndex = text.indexOf('congressgov_bill_lookup');
-    expect(searchIndex).toBeGreaterThan(-1);
-    expect(lookupIndex).toBeGreaterThan(searchIndex);
+    expect(docsIndex).toBeGreaterThan(-1);
+    expect(billsIndex).toBeGreaterThan(-1);
+    expect(lookupIndex).toBeGreaterThan(docsIndex);
   });
 
-  it('chains the search hit identifiers into the detail tools', async () => {
+  it('chains the search hit identifiers into the detail and content tools', async () => {
     const text = await renderWithMirror(true, { topic: 'AI regulation' });
     expect(text).toContain('congressgov_bill_lookup');
+    expect(text).toContain('textVersionCode');
+    expect(text).toContain('granuleId');
     expect(text).toContain('billNumber');
     expect(text).toContain('bioguideId');
   });
 
-  it("states the mirror's coverage boundary rather than overclaiming", async () => {
+  it('states coverage boundaries (CRS reports not indexed by either search tool)', async () => {
     const text = await renderWithMirror(true, { topic: 'AI regulation' });
     expect(text).toMatch(/title/i);
     expect(text).toMatch(/summar/i);
     expect(text).toMatch(/Congressional Record/i);
+    expect(text).toMatch(/CRS reports are not indexed/i);
+    expect(text).toContain('use fewer or broader keywords when it is empty');
+    expect(text).toContain('results carry no snippets');
   });
 
   it('names only registered tools', async () => {
@@ -161,17 +171,22 @@ describe('legislativeResearchPrompt — mirror disabled', () => {
     expect(text).not.toContain('congressgov_search_bills');
   });
 
-  it('states plainly that topical discovery is not possible here', async () => {
+  it('routes topical discovery through always-on congressgov_search_documents', async () => {
     const text = await renderWithMirror(false, { topic: 'rural hospital cybersecurity' });
-    expect(text).toMatch(/keyword search/i);
-    expect(text).toMatch(/cannot (search|discover)|no (registered )?tool[^.]*accepts/i);
+    expect(text).toContain('congressgov_search_documents');
+    expect(text).toContain('BILLS');
+    expect(text).toContain('CREC');
+    expect(text).toContain('CRPT');
+    expect(text).toContain('CHRG');
+    expect(text).not.toMatch(/cannot search by topic/i);
   });
 
-  it('asks for a seed identifier instead of a browse-only scan', async () => {
+  it('chains parsed document identifiers into content tools and notes CRS/summary boundary', async () => {
     const text = await renderWithMirror(false, { topic: 'AI regulation' });
-    expect(text).toMatch(/bioguideId/);
-    expect(text).toMatch(/billNumber|bill type/i);
-    expect(text).toMatch(/committee/i);
+    expect(text).toContain('textVersionCode');
+    expect(text).toContain('granuleId');
+    expect(text).toContain('bioguideId');
+    expect(text).toMatch(/CRS reports and bill summaries are not indexed/i);
   });
 
   it('names only registered tools', async () => {
@@ -182,7 +197,6 @@ describe('legislativeResearchPrompt — mirror disabled', () => {
 
   it('routes every named tool through an operation it actually accepts', async () => {
     const text = await renderWithMirror(false, { topic: 'AI regulation' });
-    /** crs_reports has no topical filter — only `get` by report id is executable. */
     if (text.includes('congressgov_crs_reports')) {
       expect(text).toMatch(/congressgov_crs_reports[^.]*(get|report id)/i);
     }
@@ -192,6 +206,5 @@ describe('legislativeResearchPrompt — mirror disabled', () => {
     const text = await renderWithMirror(false, { topic: 'AI regulation' });
     expect(text).not.toMatch(/no member name search/i);
     expect(text).toMatch(/congressgov_member_lookup[^.]*operation='list'[^.]*filter/i);
-    expect(text).toMatch(/a member — name or bioguideId/i);
   });
 });

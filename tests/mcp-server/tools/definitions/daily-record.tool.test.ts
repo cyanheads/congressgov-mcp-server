@@ -887,10 +887,25 @@ describe('dailyRecordTool', () => {
       expect(noServiceCalls()).toBe(true);
     });
 
-    it("rejects a blank issueNumber on 'list' at the schema, not as an identity", async () => {
-      const result = await runToolContract(dailyRecordTool, { operation: 'list', issueNumber: '' });
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({
+    it("treats blank issueNumber on 'list' as unset and rejects whitespace-only issueNumber as invalid_arguments (#139)", async () => {
+      const page = {
+        data: [{ volumeNumber: '169', issueNumber: '206' }],
+        pagination: { count: 5913, nextOffset: 1 },
+      };
+      mockApi.listDailyRecord.mockResolvedValue(page);
+      const blank = await runToolContract(dailyRecordTool, { operation: 'list', issueNumber: '' });
+      expect(blank.isError).not.toBe(true);
+      expect(blank.structuredContent).toMatchObject(page);
+      expect(blank.structuredContent).not.toHaveProperty('notice');
+      expect(mockApi.listDailyRecord).toHaveBeenCalledTimes(1);
+
+      mockApi.listDailyRecord.mockClear();
+      const whitespace = await runToolContract(dailyRecordTool, {
+        operation: 'list',
+        issueNumber: '   ',
+      });
+      expect(whitespace.isError).toBe(true);
+      expect(whitespace.structuredContent).toMatchObject({
         error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
       });
       expect(noServiceCalls()).toBe(true);
@@ -983,6 +998,421 @@ describe('dailyRecordTool', () => {
         error: { data: { reason: 'conflicting_identity', field: 'date', issueNumber: '206' } },
       });
       expect(noServiceCalls()).toBe(true);
+    });
+  });
+
+  describe('content default articleIndex characterization', () => {
+    it("reads article index 0 in a limit=1 call when 'content' omits articleIndex", async () => {
+      const docUrl =
+        'https://www.congress.gov/119/crec/2025/05/21/171/86/modified/CREC-2025-05-21-pt1-PgD517-2.htm';
+      mockApi.getDailyArticles.mockResolvedValue({
+        data: [
+          {
+            title: 'Daily Digest/COMMITTEE MEETINGS',
+            text: [{ type: 'Formatted Text', url: docUrl }],
+          },
+        ],
+        pagination: { count: 238, nextOffset: 1 },
+      });
+      const { initCongressDocuments } = await import(
+        '@/services/congress-documents/congress-documents-service.js'
+      );
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (rawUrl: string | URL) => {
+          expect(String(rawUrl)).toBe(docUrl);
+          return new Response('<pre>Committee meeting schedule.</pre>', {
+            headers: { 'content-type': 'text/html' },
+          });
+        }),
+      );
+      initCongressDocuments();
+
+      try {
+        const result = await runToolContract(dailyRecordTool, {
+          operation: 'content',
+          volumeNumber: 171,
+          issueNumber: 86,
+        });
+        expect(result.isError).not.toBe(true);
+        expect(mockApi.getDailyArticles).toHaveBeenCalledWith(
+          { volumeNumber: 171, issueNumber: 86, limit: 1, offset: 0 },
+          expect.anything(),
+        );
+        expect(result.structuredContent).toMatchObject({
+          content: {
+            sourceUrl: docUrl,
+            documentTitle: 'Daily Digest/COMMITTEE MEETINGS',
+            text: 'Committee meeting schedule.',
+          },
+          effectiveQuery: expect.stringContaining('article 0 of volume 171, issue 86'),
+        });
+        expect(renderedText(result)).toContain('Committee meeting schedule.');
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
+  // ── #164: daily_record content granuleId selection ──
+
+  describe('granuleId support (#164)', () => {
+    const fetchMock = vi.fn();
+
+    const jsonOk = (body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    beforeEach(async () => {
+      fetchMock.mockReset();
+      fetchMock.mockRejectedValue(new Error('unmocked fetch'));
+      vi.stubGlobal('fetch', fetchMock);
+      const actual = await vi.importActual<
+        typeof import('@/services/congress-api/congress-api-service.js')
+      >('@/services/congress-api/congress-api-service.js');
+      vi.mocked(getCongressApi).mockReturnValue(new actual.CongressApiService());
+      const { initCongressDocuments } = await import(
+        '@/services/congress-documents/congress-documents-service.js'
+      );
+      initCongressDocuments();
+    });
+
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('rejects granuleId on list as incompatible_identity with 0 upstream requests', async () => {
+      const result = await runToolContract(dailyRecordTool, {
+        operation: 'list',
+        granuleId: 'CREC-2025-05-21-pt2-PgH2235-2',
+      });
+      expect(result.isError).toBe(true);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'incompatible_identity',
+            field: 'granuleId',
+            operation: 'list',
+            retryable: false,
+          },
+        },
+      });
+      expect(renderedText(result)).toContain('granuleId');
+    });
+
+    it('treats blank or whitespace-only granuleId as unset on list', async () => {
+      for (const blank of ['', '   ']) {
+        fetchMock.mockResolvedValueOnce(
+          jsonOk({ dailyCongressionalRecord: [], pagination: { count: 0 } }),
+        );
+        const result = await runToolContract(dailyRecordTool, {
+          operation: 'list',
+          granuleId: blank,
+        });
+        expect(result.isError, JSON.stringify(blank)).not.toBe(true);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['issues', 'articles'] as const)(
+      "notices granuleId ignored on '%s' on both surfaces",
+      async (operation) => {
+        fetchMock.mockResolvedValueOnce(
+          jsonOk(
+            operation === 'issues'
+              ? { dailyCongressionalRecord: [{ issueNumber: '86' }], pagination: { count: 1 } }
+              : {
+                  articles: [
+                    { name: 'House Section', sectionArticles: [{ title: 'Floor Debate' }] },
+                  ],
+                  pagination: { count: 1 },
+                },
+          ),
+        );
+        const result = await runToolContract(dailyRecordTool, {
+          operation,
+          volumeNumber: 171,
+          ...(operation === 'articles' ? { issueNumber: 86 } : {}),
+          granuleId: 'CREC-2025-05-21-pt2-PgH2235-2',
+        });
+        const expectedNotice = `'${operation}' does not use granuleId, so it was ignored.`;
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({ notice: expectedNotice });
+        expect(renderedText(result)).toContain(expectedNotice);
+      },
+    );
+
+    it('fails conflicting_identity with 0 requests when both articleIndex and granuleId are supplied on content', async () => {
+      const result = await runToolContract(dailyRecordTool, {
+        operation: 'content',
+        date: '2025-05-21',
+        articleIndex: 0,
+        granuleId: 'CREC-2025-05-21-pt2-PgH2235-2',
+      });
+      expect(result.isError).toBe(true);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'conflicting_identity',
+            retryable: false,
+            field: 'granuleId',
+            articleIndex: 0,
+            granuleId: 'CREC-2025-05-21-pt2-PgH2235-2',
+          },
+        },
+      });
+      expect(renderedText(result)).toContain('articleIndex');
+      expect(renderedText(result)).toContain('granuleId');
+    });
+
+    it('resolves granuleId by date across multiple getDailyArticles pages (past page 1), case-insensitively, using metadata URL only', async () => {
+      const targetUrl =
+        'https://www.congress.gov/119/crec/2025/05/21/171/86/modified/CREC-2025-05-21-pt2-PgH2235-2.htm';
+      const requested: string[] = [];
+
+      fetchMock.mockImplementation(async (raw: string | URL | Request) => {
+        const url = new URL(raw instanceof Request ? raw.url : String(raw));
+        requested.push(url.pathname + url.search);
+        if (url.pathname === '/v3/congressional-record') {
+          return jsonOk({
+            Results: {
+              Issues: [
+                {
+                  Congress: '119',
+                  Issue: '86',
+                  PublishDate: '2025-05-21',
+                  Session: '1',
+                  Volume: '171',
+                },
+              ],
+            },
+            Status: { Code: '200', Message: 'success' },
+          });
+        }
+        if (url.pathname === '/v3/daily-congressional-record/171/86/articles') {
+          const offset = Number(url.searchParams.get('offset') ?? '0');
+          expect(url.searchParams.get('limit')).toBe('250');
+          if (offset === 0) {
+            return jsonOk({
+              articles: [
+                {
+                  name: 'Daily Digest',
+                  sectionArticles: Array.from({ length: 250 }, (_, i) => ({
+                    title: `Digest item ${i}`,
+                    text: [
+                      {
+                        type: 'Formatted Text',
+                        url: `https://www.congress.gov/119/crec/2025/05/21/171/86/modified/CREC-2025-05-21-pt1-PgD${i + 1}.htm`,
+                      },
+                    ],
+                  })),
+                },
+              ],
+              pagination: { count: 252, next: 'https://api.congress.gov/v3/next' },
+            });
+          }
+          if (offset === 250) {
+            return jsonOk({
+              articles: [
+                {
+                  name: 'House Section',
+                  sectionArticles: [
+                    {
+                      title: 'OTHER DEBATE',
+                      text: [
+                        {
+                          type: 'Formatted Text',
+                          url: 'https://www.congress.gov/119/crec/2025/05/21/171/86/modified/CREC-2025-05-21-pt2-PgH2234.htm',
+                        },
+                      ],
+                    },
+                    {
+                      title: 'ONE BIG BEAUTIFUL BILL ACT',
+                      text: [
+                        { type: 'Formatted Text', url: targetUrl },
+                        {
+                          type: 'PDF',
+                          url: 'https://www.congress.gov/119/crec/2025/05/21/171/86/CREC-2025-05-21-pt2-PgH2235-2.pdf',
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+              pagination: { count: 252 },
+            });
+          }
+        }
+        if (url.href === targetUrl) {
+          return new Response(
+            '<pre>Floor debate text on political subdivision thereof may enforce artificial intelligence.</pre>',
+            { headers: { 'content-type': 'text/html' } },
+          );
+        }
+        throw new Error(`unmocked fetch: ${url.toString()}`);
+      });
+
+      const result = await runToolContract(dailyRecordTool, {
+        operation: 'content',
+        date: '2025-05-21',
+        granuleId: '  crec-2025-05-21-pt2-pgh2235-2  ',
+      });
+
+      expect(result.isError).not.toBe(true);
+      expect(requested).toHaveLength(4);
+      expect(result.structuredContent).toMatchObject({
+        content: {
+          sourceUrl: targetUrl,
+          documentTitle: 'ONE BIG BEAUTIFUL BILL ACT',
+          text: expect.stringContaining('political subdivision thereof may enforce'),
+        },
+        effectiveQuery: expect.stringContaining('crec-2025-05-21-pt2-pgh2235-2'),
+      });
+      expect(renderedText(result)).toContain('ONE BIG BEAUTIFUL BILL ACT');
+      expect(renderedText(result)).toContain('political subdivision thereof may enforce');
+    });
+
+    it('preserves ambiguous_date on transition days when granuleId is supplied with date', async () => {
+      fetchMock.mockResolvedValueOnce(
+        jsonOk({
+          Results: {
+            Issues: [
+              {
+                Congress: '118',
+                Issue: '1',
+                PublishDate: '2023-01-03',
+                Session: '1',
+                Volume: '169',
+              },
+              {
+                Congress: '117',
+                Issue: '204',
+                PublishDate: '2023-01-03',
+                Session: '2',
+                Volume: '168',
+              },
+            ],
+          },
+          Status: { Code: '200', Message: 'success' },
+        }),
+      );
+
+      const result = await runToolContract(dailyRecordTool, {
+        operation: 'content',
+        date: '2023-01-03',
+        granuleId: 'CREC-2023-01-03-pt1-PgH1',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'ambiguous_date',
+            issues: [
+              { volumeNumber: 168, issueNumber: '204' },
+              { volumeNumber: 169, issueNumber: '1' },
+            ],
+          },
+        },
+      });
+    });
+
+    it('fails document_unavailable naming the issue and granuleId when no article matches (never constructing a URL)', async () => {
+      fetchMock.mockResolvedValueOnce(
+        jsonOk({
+          articles: [
+            {
+              name: 'House Section',
+              sectionArticles: [
+                {
+                  title: 'Other Article',
+                  text: [
+                    {
+                      type: 'Formatted Text',
+                      url: 'https://www.congress.gov/119/crec/2025/05/21/171/86/modified/CREC-2025-05-21-pt1-PgH1.htm',
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+          pagination: { count: 1 },
+        }),
+      );
+
+      const result = await runToolContract(dailyRecordTool, {
+        operation: 'content',
+        volumeNumber: 171,
+        issueNumber: 86,
+        granuleId: 'CREC-2025-05-21-pt2-PgH9999',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          message: expect.stringContaining('CREC-2025-05-21-pt2-PgH9999'),
+          data: {
+            reason: 'document_unavailable',
+            granuleId: 'CREC-2025-05-21-pt2-PgH9999',
+            volumeNumber: 171,
+            issueNumber: 86,
+          },
+        },
+      });
+      expect(renderedText(result)).toContain('volume 171, issue 86');
+    });
+
+    it('fails format_unavailable when a matched granuleId lacks the requested format', async () => {
+      fetchMock.mockResolvedValueOnce(
+        jsonOk({
+          articles: [
+            {
+              name: 'House Section',
+              sectionArticles: [
+                {
+                  title: 'PDF Only Debate',
+                  text: [
+                    {
+                      type: 'PDF',
+                      url: 'https://www.congress.gov/119/crec/2025/05/21/171/86/CREC-2025-05-21-pt2-PgH2235-2.pdf',
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+          pagination: { count: 1 },
+        }),
+      );
+
+      const result = await runToolContract(dailyRecordTool, {
+        operation: 'content',
+        volumeNumber: 171,
+        issueNumber: 86,
+        granuleId: 'CREC-2025-05-21-pt2-PgH2235-2',
+        format: 'xml',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: {
+            reason: 'format_unavailable',
+            format: 'xml',
+            granuleId: 'CREC-2025-05-21-pt2-PgH2235-2',
+          },
+        },
+      });
     });
   });
 });

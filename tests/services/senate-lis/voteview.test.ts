@@ -15,17 +15,26 @@ import { parseRollCallVote } from '@/services/senate-lis/parse.js';
 import type { SenateMemberVote } from '@/services/senate-lis/types.js';
 import {
   enrichSenateMembers,
+  isAfterLatestVote,
+  isAgainstParty,
+  isSpeakerElectionRollCall,
   latestVoteviewRollCall,
   matchVoteviewSenator,
   parseVoteviewCongress,
   parseVoteviewMembers,
+  parseVoteviewRollcalls,
   type VoteviewCongress,
   type VoteviewFiles,
   type VoteviewMembers,
+  voteviewMemberSessionLookup,
+  voteviewRollCallLookup,
   voteviewRollCallVote,
   voteviewSessionVotes,
 } from '@/services/senate-lis/voteview-parse.js';
 import {
+  getVoteviewSource,
+  initVoteviewSource,
+  peekVoteviewSource,
   VOTEVIEW_CITATION,
   VOTEVIEW_URL,
   VoteviewSource,
@@ -39,6 +48,7 @@ import {
 import {
   CAPTURED_SOURCE_119,
   type CapturedCongress,
+  captured2026File,
   capturedCongress,
   capturedFile,
   cutOffResponse,
@@ -499,10 +509,12 @@ describe('VoteviewSource', () => {
 
   it('evicts the least recently used congress once its byte bound is passed', async () => {
     const size = (congress: CapturedCongress) => parsed(congress).retainedBytes;
+    /** `BoundedCache` charges `200 + 2 * key.length` bookkeeping bytes per entry (`c:senate:119`). */
+    const entryOverhead = 200 + 2 * 'c:senate:119'.length;
     /** Room for the 118th and 119th; the 101st takes no more than the 119th it displaces. */
     expect(size(101)).toBeLessThanOrEqual(size(119));
     const router = serve(voteviewServing());
-    const source = new VoteviewSource(size(118) + size(119));
+    const source = new VoteviewSource(size(118) + size(119) + 2 * entryOverhead);
     const read = (congress: CapturedCongress) =>
       source.sessionVotes(congress, 2, createMockContext(), undefined);
     const filesOf = (congress: number) =>
@@ -757,8 +769,14 @@ describe('VoteviewSource', () => {
       [
         'naming its Retry-After',
         async () => retryAfterResponse(429, 30),
-        `${RATE_LIMITED_PREFIX} (HTTP 429, Retry-After 30).`,
-        { retryAfter: '30' },
+        `${RATE_LIMITED_PREFIX} (HTTP 429, Retry-After 30 s).`,
+        { retryAfter: 30 },
+      ],
+      [
+        'naming Retry-After 0 s',
+        async () => retryAfterResponse(429, 0),
+        `${RATE_LIMITED_PREFIX} (HTTP 429, Retry-After 0 s).`,
+        { retryAfter: 0 },
       ],
       [
         'with no Retry-After to name',
@@ -1236,7 +1254,7 @@ describe('VoteviewSource', () => {
         '429 with Retry-After',
         async () => retryAfterResponse(429, 45),
         JsonRpcErrorCode.RateLimited,
-        { reason: 'rate_limited', retryAfter: '45' },
+        { reason: 'rate_limited', retryAfter: 45 },
         1,
         'Retry-After',
       ],
@@ -1286,6 +1304,9 @@ describe('VoteviewSource', () => {
         expect(error.code).toBe(code);
         expect(error.message).toContain('members file');
         expect(error.message).not.toContain('static/data/out');
+        if ('retryAfter' in data) {
+          expect(error.message).toContain(`, Retry-After ${String(data.retryAfter)} s`);
+        }
         expect(error.data).toMatchObject(data);
         expect((error.data?.recovery as { hint: string } | undefined)?.hint).toContain(hintToken);
         expect(router.requests).toHaveLength(expectedHits);
@@ -1306,6 +1327,53 @@ describe('VoteviewSource', () => {
       expect(error.message).toContain('Senate members file');
       expect(error.data).toMatchObject({ reason: 'upstream_timeout', budgetMs: CALL_BUDGET_MS });
       expect((error.data?.recovery as { hint: string } | undefined)?.hint).toContain('stateCode');
+    });
+
+    it('honors Retry-After on transient 503 during congress and members loads and preserves retryAfter on fast-fail', async () => {
+      useFakeClock();
+      const base = voteviewServing();
+      let memberHits = 0;
+      serve((url, init) => {
+        if (url.pathname.endsWith('S119_members.csv') && memberHits++ === 0) {
+          return Promise.resolve(retryAfterResponse(503, 10));
+        }
+        return base(url, init);
+      });
+      const memberStart = Date.now();
+      const memberCall = track(new VoteviewSource().members(119, createMockContext(), undefined));
+      await vi.runAllTimersAsync();
+      expect(memberCall.state.error).toBeUndefined();
+      expect(memberHits).toBe(2);
+      expect((memberCall.state.settledAt as number) - memberStart).toBe(10_000);
+
+      // Full congress load honors 503 Retry-After on rollcalls as well.
+      let rollcallHits = 0;
+      serve((url, init) => {
+        if (url.pathname.endsWith('S119_rollcalls.csv') && rollcallHits++ === 0) {
+          return Promise.resolve(retryAfterResponse(503, 12));
+        }
+        return base(url, init);
+      });
+      const congressStart = Date.now();
+      const congressCall = track(
+        new VoteviewSource().sessionVotes(119, 2, createMockContext(), undefined),
+      );
+      await vi.runAllTimersAsync();
+      expect(congressCall.state.error).toBeUndefined();
+      expect(rollcallHits).toBe(2);
+      expect((congressCall.state.settledAt as number) - congressStart).toBe(12_000);
+
+      // 503 with Retry-After > 30 s maxDelayMs fails fast after 1 attempt with retryAfter preserved through toCrosswalkError.
+      const fastFailRouter = serve(async () => retryAfterResponse(503, 45));
+      const fastFailStart = Date.now();
+      const fastFail = track(new VoteviewSource().members(119, createMockContext(), undefined));
+      await vi.runAllTimersAsync();
+      expect(fastFailRouter.requests).toHaveLength(1);
+      expect(fastFail.state.settledAt).toBe(fastFailStart);
+      expect(fastFail.state.error).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'upstream_error', retryAfter: 45 },
+      });
     });
   });
 });
@@ -1936,4 +2004,305 @@ describe('parseVoteviewMembers, matchVoteviewSenator, and enrichSenateMembers (i
       expect(fullSpanRatio, `${label} 64x ratio`).toBeLessThan(256);
     }
   }, 0);
+});
+
+describe('multi-chamber parsing, party tallies, and member-session lookup (issues #165, #166)', () => {
+  const house119Files = (): VoteviewFiles => ({
+    rollcalls: captured2026File('H119_rollcalls.csv'),
+    members: captured2026File('H119_members.csv'),
+    votes: captured2026File('H119_votes.csv'),
+  });
+  const senate119Files = (): VoteviewFiles => ({
+    rollcalls: captured2026File('S119_rollcalls.csv'),
+    members: captured2026File('S119_members.csv'),
+    votes: captured2026File('S119_votes.csv'),
+  });
+
+  it('parses standalone House rollcalls (119th & 109th), omitting blank vote_desc', () => {
+    const h119 = parseVoteviewRollcalls(119, captured2026File('H119_rollcalls.csv'), 'house');
+    expect(h119.chamber).toBe('house');
+    expect(h119.rollCalls).toHaveLength(9);
+    expect(latestVoteviewRollCall(h119)).toMatchObject({
+      session: 2,
+      voteNumber: 383,
+      date: '2026-12-21',
+    });
+    expect(voteviewRollCallLookup(h119, 1, 145)).toMatchObject({
+      question: 'On Passage',
+      description: 'One Big Beautiful Act',
+    });
+    expect(voteviewRollCallLookup(h119, 1, 144)).toMatchObject({
+      question: 'On Motion to Recommit',
+      description: 'One Big Beautiful Act',
+    });
+    const amend144 = voteviewRollCallLookup(h119, 2, 144);
+    expect(amend144?.question).toBe('On Agreeing to the Amendment');
+    expect(amend144).not.toHaveProperty('description');
+
+    const h109 = parseVoteviewRollcalls(109, captured2026File('H109_rollcalls.csv'), 'house');
+    expect(h109.rollCalls).toHaveLength(4);
+    const speaker109 = voteviewRollCallLookup(h109, 1, 2);
+    expect(speaker109?.question).toBe('Election of the Speaker');
+    expect(isSpeakerElectionRollCall(speaker109!)).toBe(true);
+    expect(speaker109).not.toHaveProperty('description');
+  });
+
+  it('discards raw votes.csv text from retainedBytes and drops President rows in House data', () => {
+    const files = house119Files();
+    const data = parseVoteviewCongress(119, files, 'house');
+    expect(data.chamber).toBe('house');
+    /** President row (`icpsr 99912`, `chamber === 'President'`) is excluded from senators and tallies. */
+    expect(data.senators.some((s) => s.name?.startsWith('TRUMP'))).toBe(false);
+    /** `votes.csv` is discarded on parse; duplicating President vote rows adds 0 retained bytes. */
+    const hugeVotes =
+      files.votes +
+      '\n' +
+      Array.from({ length: 5000 }, () => '119,House,144,99912,1,99.8').join('\n');
+    const withHugeVotes = parseVoteviewCongress(119, { ...files, votes: hugeVotes }, 'house');
+    expect(withHugeVotes.retainedBytes).toBe(data.retainedBytes);
+  });
+
+  it('resolves House party switcher K000401 per roll, omits Election of the Speaker, and handles formal party 328', () => {
+    const data = parseVoteviewCongress(119, house119Files(), 'house');
+    const lookup = voteviewMemberSessionLookup(data, 'k000401');
+    expect(lookup.memberFound).toBe(true);
+
+    /** Election of the Speaker (session 1 roll 2): rollCallFor resolves metadata, positionFor omits position. */
+    expect(lookup.rollCallFor(1, 2)?.question).toBe('Election of the Speaker');
+    expect(lookup.positionFor(1, 2)).toBeUndefined();
+    expect(isAgainstParty(lookup.positionFor(1, 2))).toBe(false);
+
+    /** Before switch (session 2 roll 95): icpsr 22336, Republican (200) -> 210 Yea, 0 Nay. */
+    expect(lookup.positionFor(2, 95)).toEqual({ voteCast: 'Yea', partyYeas: 210, partyNays: 0 });
+    expect(isAgainstParty(lookup.positionFor(2, 95))).toBe(false);
+
+    /** After switch (session 2 roll 96): icpsr 92336, Independent (328) -> 1 Yea, 0 Nay. */
+    expect(lookup.positionFor(2, 96)).toEqual({ voteCast: 'Yea', partyYeas: 1, partyNays: 0 });
+    expect(isAgainstParty(lookup.positionFor(2, 96))).toBe(false);
+
+    /** Not Voting as sole Independent (session 2 roll 383): 0 Yea, 0 Nay. */
+    expect(lookup.positionFor(2, 383)).toEqual({
+      voteCast: 'Not Voting',
+      partyYeas: 0,
+      partyNays: 0,
+    });
+    expect(isAgainstParty(lookup.positionFor(2, 383))).toBe(false);
+
+    /** Senate member M001153 is absent from House roster -> memberFound: false. */
+    expect(voteviewMemberSessionLookup(data, 'M001153').memberFound).toBe(false);
+  });
+
+  it('excludes exact party ties (Senate 119/1 roll 498, 21-21 D) and Present/Not Voting, and tallies formal Independents separately', () => {
+    const data = parseVoteviewCongress(119, senate119Files(), 'senate');
+
+    /** Senate 119/1 roll 498: Democrats tied 21-21 -> neither Yea nor Nay Democrat is againstParty. */
+    const durbin = voteviewMemberSessionLookup(data, 'D000563');
+    const schumer = voteviewMemberSessionLookup(data, 'S000148');
+    expect(durbin.positionFor(1, 498)).toEqual({ voteCast: 'Yea', partyYeas: 21, partyNays: 21 });
+    expect(schumer.positionFor(1, 498)).toEqual({ voteCast: 'Nay', partyYeas: 21, partyNays: 21 });
+    expect(isAgainstParty(durbin.positionFor(1, 498))).toBe(false);
+    expect(isAgainstParty(schumer.positionFor(1, 498))).toBe(false);
+
+    /** Murkowski M001153: session 2 roll 5 (Yea vs 5-47 R -> againstParty), roll 1 (Not Voting -> false). */
+    const murkowski = voteviewMemberSessionLookup(data, 'M001153');
+    expect(murkowski.positionFor(2, 5)).toEqual({ voteCast: 'Yea', partyYeas: 5, partyNays: 47 });
+    expect(isAgainstParty(murkowski.positionFor(2, 5))).toBe(true);
+    expect(murkowski.positionFor(2, 1)).toEqual({
+      voteCast: 'Not Voting',
+      partyYeas: 43,
+      partyNays: 1,
+    });
+    expect(isAgainstParty(murkowski.positionFor(2, 1))).toBe(false);
+
+    /** Formal party 328 (Independent): King K000383 is tallied with Independents, not Democrats. */
+    const king = voteviewMemberSessionLookup(data, 'K000383');
+    const kingRoll498 = king.positionFor(1, 498);
+    expect(kingRoll498?.voteCast).toBeDefined();
+    expect((kingRoll498?.partyYeas ?? 0) + (kingRoll498?.partyNays ?? 0)).toBeLessThanOrEqual(2);
+  });
+
+  it('handles float party_code strings (200.0) and omits party tallies when party_code is blank', () => {
+    const data = parseVoteviewCongress(
+      120,
+      {
+        members: [
+          'congress,chamber,icpsr,state_abbrev,party_code,bioname,bioguide_id,nominate_dim1,nominate_dim2',
+          '120,House,1,AL,200.0,"ALPHA, A",A000001,,',
+          '120,House,2,AL,200,"BETA, B",B000002,,',
+          '120,House,3,AL,200.0,"GAMMA, G",G000003,,',
+          '120,House,4,AL,,"NOPARTY, N",N000004,,',
+        ].join('\n'),
+        rollcalls: [
+          'congress,chamber,rollnumber,date,session,clerk_rollnumber,majority_requirement,yea_count,nay_count,bill_number,vote_result,vote_desc,vote_question',
+          '120,House,1,2027-01-10,1,1,1/2,3,1,HR1,Passed,Test bill,On Passage',
+        ].join('\n'),
+        votes: [
+          'congress,chamber,rollnumber,icpsr,cast_code',
+          '120,House,1,1,6',
+          '120,House,1,2,1',
+          '120,House,1,3,1',
+          '120,House,1,4,1',
+        ].join('\n'),
+      },
+      'house',
+    );
+    const alpha = voteviewMemberSessionLookup(data, 'A000001');
+    expect(alpha.positionFor(1, 1)).toEqual({ voteCast: 'Nay', partyYeas: 2, partyNays: 1 });
+    expect(isAgainstParty(alpha.positionFor(1, 1))).toBe(true);
+
+    const noParty = voteviewMemberSessionLookup(data, 'N000004');
+    expect(noParty.positionFor(1, 1)).toEqual({ voteCast: 'Yea' });
+    expect(isAgainstParty(noParty.positionFor(1, 1))).toBe(false);
+    expect(isAfterLatestVote(1, 2, latestVoteviewRollCall(data))).toBe(true);
+    expect(isAfterLatestVote(1, 1, latestVoteviewRollCall(data))).toBe(false);
+  });
+});
+
+describe('VoteviewSource — multi-chamber BoundedCache sharing & singleton (issues #165, #166)', () => {
+  const houseFiles = {
+    'H119_rollcalls.csv': captured2026File('H119_rollcalls.csv'),
+    'H119_members.csv': captured2026File('H119_members.csv'),
+    'H119_votes.csv': captured2026File('H119_votes.csv'),
+  };
+
+  function serve(voteview: Responder) {
+    const router = routeFetch({ [VOTEVIEW_HOST]: voteview });
+    vi.stubGlobal('fetch', router.fetch);
+    return router;
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('fetches only H{congress}_rollcalls.csv for fetchRollcalls and reuses it in fetchCongressData (0 duplicate fetches)', async () => {
+    const router = serve(voteviewServing(houseFiles));
+    const source = new VoteviewSource();
+
+    const rc = await source.fetchRollcalls('house', 119, createMockContext(), undefined);
+    expect(rc.rollCalls).toHaveLength(9);
+    expect(router.requests.map((u) => u.pathname)).toEqual([
+      '/static/data/out/rollcalls/H119_rollcalls.csv',
+    ]);
+
+    /** Follow-up full congress load fetches ONLY members + votes (2 extra requests, 3 total). */
+    const full = await source.fetchCongressData('house', 119, createMockContext(), undefined);
+    expect(full.rollCalls).toHaveLength(9);
+    expect(router.requests).toHaveLength(3);
+    expect(router.requests.map((u) => u.pathname).sort()).toEqual([
+      '/static/data/out/members/H119_members.csv',
+      '/static/data/out/rollcalls/H119_rollcalls.csv',
+      '/static/data/out/votes/H119_votes.csv',
+    ]);
+  });
+
+  it('serves fetchRollcalls from cached fetchCongressData with 0 extra fetches and keeps House/Senate keys isolated', async () => {
+    const router = serve(voteviewServing(houseFiles));
+    const source = new VoteviewSource();
+
+    await source.fetchCongressData('house', 119, createMockContext(), undefined);
+    expect(router.requests).toHaveLength(3);
+
+    const rc = await source.fetchRollcalls('house', 119, createMockContext(), undefined);
+    expect(rc.rollCalls).toHaveLength(9);
+    expect(router.requests).toHaveLength(3);
+
+    /** Senate 119 uses its own key and does not collide with House 119. */
+    const senate = await source.sessionVotes(119, 2, createMockContext(), undefined);
+    expect(senate.votes.map((v) => v.voteNumber)).toEqual([254, 255, 256]);
+    expect(router.requests).toHaveLength(6);
+  });
+
+  it('shares an in-flight House rollcalls load between maxWaitMs waiter and concurrent fetchCongressData', async () => {
+    useFakeClock();
+    const serving = voteviewServing(houseFiles);
+    const heldRollcalls = heldUntilReleased(serving);
+    const router = serve((url, init) =>
+      url.pathname.endsWith('/H119_rollcalls.csv')
+        ? heldRollcalls.responder(url, init)
+        : serving(url, init),
+    );
+    const source = new VoteviewSource();
+
+    const optional = source
+      .fetchRollcalls('house', 119, createMockContext(), undefined, { maxWaitMs: 5_000 })
+      .catch((error: unknown) => error);
+    const full = source.fetchCongressData('house', 119, createMockContext(), undefined);
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(await optional).toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      data: { reason: 'upstream_timeout' },
+    });
+    expect(heldRollcalls.signals[0]?.aborted).toBe(false);
+
+    heldRollcalls.release();
+    expect((await full).rollCalls).toHaveLength(9);
+    expect(router.requests).toHaveLength(3);
+  });
+
+  it.each([
+    [
+      '429 with Retry-After',
+      async () => retryAfterResponse(429, 30),
+      JsonRpcErrorCode.RateLimited,
+      { reason: 'rate_limited', retryAfter: 30 },
+      'Retry-After 30 s',
+    ],
+    [
+      '404 (unpublished congress)',
+      voteviewServing({}),
+      JsonRpcErrorCode.ServiceUnavailable,
+      { reason: 'upstream_error', retryable: false },
+      'HTTP 404',
+    ],
+    [
+      'malformed CSV',
+      voteviewServing({
+        ...houseFiles,
+        'H120_rollcalls.csv': SENATE_FIREWALL_PAGE,
+        'H120_members.csv': houseFiles['H119_members.csv'],
+        'H120_votes.csv': houseFiles['H119_votes.csv'],
+      }),
+      JsonRpcErrorCode.ServiceUnavailable,
+      { reason: 'upstream_error', retryable: false },
+      'not in the format',
+    ],
+  ] as const)(
+    'maps %s on fetchCongressData(house) to fail-closed member-list wording without LIS text',
+    async (_label, responder, code, data, messageToken) => {
+      useFakeClock();
+      serve(responder);
+      const pending = new VoteviewSource()
+        .fetchCongressData('house', 120, createMockContext(), undefined)
+        .catch((error: unknown) => error as McpError);
+      await vi.runAllTimersAsync();
+      const err = (await pending) as McpError;
+      expect(err).toBeInstanceOf(McpError);
+      expect(err.code).toBe(code);
+      expect(err.data).toMatchObject(data);
+      expect(err.message).toContain(messageToken);
+      expect(err.message).not.toContain('LIS');
+      expect(err.message).not.toContain('static/data/out');
+    },
+  );
+
+  it('fails fast on non-404/408/425/429 4xx responses (e.g. HTTP 403) with retryable: false and 1 request', async () => {
+    const router = serve(async () => textResponse('Forbidden', 403));
+    const source = new VoteviewSource();
+    await expect(
+      source.fetchRollcalls('house', 119, createMockContext(), undefined),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'upstream_error', retryable: false },
+    });
+    expect(router.requests).toHaveLength(1);
+  });
+
+  it('exposes initVoteviewSource, getVoteviewSource, and peekVoteviewSource singleton lifecycle', () => {
+    initVoteviewSource();
+    expect(peekVoteviewSource()).toBeInstanceOf(VoteviewSource);
+    expect(getVoteviewSource()).toBe(peekVoteviewSource());
+  });
 });

@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   type BudgetedAttempt,
   type CallBudgetOptions,
+  readRetryAfter,
   withCallBudget,
 } from '@/services/call-budget.js';
 import { CALL_BUDGET_MS, track, useFakeClock } from '../helpers/budget-fixtures.js';
@@ -274,7 +275,7 @@ describe('withCallBudget', () => {
       const call = createMockContext();
       await vi.advanceTimersByTimeAsync(25_000);
       const fn = vi.fn(async () => {
-        throw unavailable({ retryAfter: '30' });
+        throw unavailable({ retryAfter: 30 });
       });
       const result = track(withCallBudget(fn, options({ call })));
       await vi.advanceTimersByTimeAsync(0);
@@ -282,7 +283,7 @@ describe('withCallBudget', () => {
       expect(result.state.settledAt).toBe(start + 25_000);
       expect(result.state.error).toMatchObject({
         code: JsonRpcErrorCode.ServiceUnavailable,
-        data: { reason: 'upstream_error', retryAfter: '30' },
+        data: { reason: 'upstream_error', retryAfter: 30 },
       });
       expect(fn).toHaveBeenCalledOnce();
     });
@@ -291,7 +292,7 @@ describe('withCallBudget', () => {
       let attempts = 0;
       const result = track(
         withCallBudget(async () => {
-          if (attempts++ === 0) throw unavailable({ retryAfter: '30' });
+          if (attempts++ === 0) throw unavailable({ retryAfter: 30 });
           return 'ok';
         }, options()),
       );
@@ -361,7 +362,7 @@ describe('withCallBudget', () => {
         withCallBudget(
           async (attempt) => {
             given.push(attempt);
-            throw unavailable({ retryAfter: '30' });
+            throw unavailable({ retryAfter: 30 });
           },
           options({ call: undefined }),
         ),
@@ -380,5 +381,30 @@ describe('withCallBudget', () => {
         data: { reason: 'upstream_error', retryAttempts: 3 },
       });
     });
+  });
+});
+
+describe('readRetryAfter', () => {
+  it.each([
+    ['zero', 0, 0],
+    ['positive whole seconds', 30, 30],
+    ['negative', -1, undefined],
+    ['NaN', Number.NaN, undefined],
+    ['Infinity', Number.POSITIVE_INFINITY, undefined],
+    ['-Infinity', Number.NEGATIVE_INFINITY, undefined],
+    ['string', '30', undefined],
+    ['undefined', undefined, undefined],
+  ] as const)('reads %s as %s', (_label, retryAfter, expected) => {
+    const err = serviceUnavailable(
+      'Upstream error',
+      retryAfter === undefined ? {} : { retryAfter },
+    );
+    expect(readRetryAfter(err)).toBe(expected);
+  });
+
+  it('returns undefined for non-McpError values', () => {
+    expect(readRetryAfter(new Error('boom'))).toBeUndefined();
+    expect(readRetryAfter({ data: { retryAfter: 30 } })).toBeUndefined();
+    expect(readRetryAfter(null)).toBeUndefined();
   });
 });

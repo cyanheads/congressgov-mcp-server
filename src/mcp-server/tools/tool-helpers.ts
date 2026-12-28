@@ -703,7 +703,7 @@ export const congressErrorContracts = [
     reason: 'rate_limited',
     thrownBy: 'service',
     retryable: true,
-    when: 'A process-local attempt budget or the shared upstream credential/IP quota was reached; upstream hourly limits vary and DEMO_KEY also has a daily quota. On a Senate vote reading Voteview (fallback or members file) or a filtered congressgov_hearings list reading GovInfo (separate quota), HTTP 429 is reported the same way.',
+    when: 'A process-local attempt budget or the shared upstream credential/IP quota was reached; upstream hourly limits vary and DEMO_KEY also has a daily quota. On a congressgov_roll_votes call reading Voteview (Senate fallback, Senate members file, or list with bioguideId in either chamber) or a filtered congressgov_hearings list reading GovInfo (separate quota), HTTP 429 is reported the same way.',
     recovery:
       'Follow Retry-After when supplied; otherwise wait and reduce request frequency. This process cannot account for other clients sharing the key or demo IP.',
   },
@@ -730,7 +730,7 @@ export const congressErrorContracts = [
     reason: 'upstream_error',
     thrownBy: 'service',
     retryable: true,
-    when: 'Congress.gov returned an unexpected error (5xx or another non-2xx status) or could not be reached, a Senate vote or bioguideId-filtered roster could not be read from Senate LIS or Voteview (before the 101st Congress there is no fallback, and there a senate.gov HTTP 403 refusal carries retryable: false), or a filtered congressgov_hearings list could not read GovInfo.',
+    when: 'Congress.gov returned an unexpected error (5xx or another non-2xx status) or could not be reached, a Senate vote or bioguideId-filtered roll-call list or roster could not be read from Senate LIS or Voteview (before the 101st Congress there is no fallback, and there a senate.gov HTTP 403 refusal carries retryable: false), or a filtered congressgov_hearings list could not read GovInfo.',
     recovery:
       'Retry after a short delay; if the failure persists the Congress.gov service may be temporarily degraded.',
   },

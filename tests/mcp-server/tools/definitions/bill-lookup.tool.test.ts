@@ -1508,4 +1508,405 @@ describe("billLookupTool — 'text' rows carry the index 'content' reads", () =>
     });
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("reads textVersionIndex 0 in one limit=1 lookup when 'content' omits textVersionIndex", async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request) => {
+        const parsed = new URL(input instanceof Request ? input.url : String(input));
+        requestedUrls.push(parsed.pathname + parsed.search);
+        return fetchStub(input);
+      }),
+    );
+    initCongressDocuments();
+
+    const result = await runToolContract(billLookupTool, {
+      operation: 'content',
+      congress: 119,
+      billType: 'hr',
+      billNumber: 1,
+    });
+
+    expect(result.isError).not.toBe(true);
+    expect(requestedUrls[0]).toContain('/v3/bill/119/hr/1/text?');
+    expect(requestedUrls[0]).toContain('limit=1');
+    expect(requestedUrls[0]).toContain('offset=0');
+    expect(result.structuredContent).toMatchObject({
+      content: {
+        sourceUrl: ENACTED_PAGED[0]!.formats[0]!.url,
+        documentTitle: 'HR 1 — Enrolled Bill',
+      },
+    });
+    const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+    expect(text).toContain('HR 1 — Enrolled Bill');
+  });
+});
+
+// ── #164: bill_lookup content textVersionCode selection ──
+
+describe("billLookupTool — 'content' textVersionCode (#164)", () => {
+  /** Real 119th H.R. 1 `/text` rows (captured in fixture 27_cg_bill_119_hr_1_text.json). */
+  const HR1_TEXT_VERSIONS = [
+    {
+      date: null,
+      type: 'Enrolled Bill',
+      formats: [
+        {
+          type: 'Formatted Text',
+          url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1enr.htm',
+        },
+        { type: 'PDF', url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1enr.pdf' },
+        {
+          type: 'United States Legislative Markup',
+          url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1enr_uslm.xml',
+        },
+        {
+          type: 'Formatted XML',
+          url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1enr.xml',
+        },
+      ],
+    },
+    {
+      date: '2025-07-01T04:00:00Z',
+      type: 'Engrossed Amendment Senate',
+      formats: [
+        {
+          type: 'Formatted Text',
+          url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1eas.htm',
+        },
+        { type: 'PDF', url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1eas.pdf' },
+      ],
+    },
+    {
+      date: '2025-06-28T04:00:00Z',
+      type: 'Placed on Calendar Senate',
+      formats: [
+        {
+          type: 'Formatted Text',
+          url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1pcs.htm',
+        },
+        {
+          type: 'Formatted XML',
+          url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1pcs.xml',
+        },
+      ],
+    },
+    {
+      date: '2025-05-22T04:00:00Z',
+      type: 'Engrossed in House',
+      formats: [
+        {
+          type: 'Formatted Text',
+          url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1eh.htm',
+        },
+      ],
+    },
+    {
+      date: '2025-05-20T04:00:00Z',
+      type: 'Reported in House',
+      formats: [
+        {
+          type: 'Formatted Text',
+          url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1rh.htm',
+        },
+        { type: 'PDF', url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1rh.pdf' },
+        { type: 'Formatted XML', url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1rh.xml' },
+      ],
+    },
+    {
+      date: '2025-07-05T03:59:59Z',
+      type: 'Public Law',
+      formats: [
+        {
+          type: 'Formatted Text',
+          url: 'https://www.congress.gov/119/plaws/publ21/PLAW-119publ21.htm',
+        },
+      ],
+    },
+  ];
+
+  const fetchMock = vi.fn();
+
+  beforeEach(async () => {
+    fetchMock.mockReset();
+    const actual = await vi.importActual<
+      typeof import('@/services/congress-api/congress-api-service.js')
+    >('@/services/congress-api/congress-api-service.js');
+    vi.mocked(getCongressApi).mockReturnValue(new actual.CongressApiService());
+    vi.stubGlobal('fetch', fetchMock);
+    initCongressDocuments();
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  const renderText = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+
+  it('resolves case-insensitive trimmed textVersionCode in one /text?limit=250 call and supports find', async () => {
+    const requestedUrls: string[] = [];
+    fetchMock.mockImplementation(async (raw: string | URL | Request) => {
+      const url = new URL(raw instanceof Request ? raw.url : String(raw));
+      requestedUrls.push(url.toString());
+      if (url.pathname === '/v3/bill/119/hr/1/text') {
+        return new Response(
+          JSON.stringify({ textVersions: HR1_TEXT_VERSIONS, pagination: { count: 6 } }),
+          { headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.href === 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1rh.htm') {
+        return new Response(
+          '<pre>SEC. 43201. No State or political subdivision thereof may enforce any law regulating artificial intelligence models.</pre>',
+          { headers: { 'content-type': 'text/html' } },
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const result = await runToolContract(billLookupTool, {
+      operation: 'content',
+      congress: 119,
+      billType: 'HR',
+      billNumber: '1',
+      textVersionCode: '  RH  ',
+      find: 'political subdivision thereof may enforce',
+    });
+
+    expect(result.isError).not.toBe(true);
+    expect(requestedUrls).toHaveLength(2);
+    expect(requestedUrls[0]).toContain('/v3/bill/119/hr/1/text?');
+    expect(requestedUrls[0]).toContain('limit=250');
+    expect(requestedUrls[0]).toContain('offset=0');
+    expect(result.structuredContent).toMatchObject({
+      content: {
+        sourceUrl: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1rh.htm',
+        documentTitle: 'HR 1 — Reported in House',
+        found: true,
+        text: expect.stringContaining('political subdivision thereof may enforce'),
+      },
+    });
+    const rendered = renderText(result);
+    expect(rendered).toContain('HR 1 — Reported in House');
+    expect(rendered).toContain('political subdivision thereof may enforce');
+  });
+
+  it('matches _uslm.xml basenames and avoids prefix collisions (hr1 vs hr10)', async () => {
+    const rows = [
+      {
+        date: '2025-05-01T00:00:00Z',
+        type: 'Wrong Bill Prefix',
+        formats: [
+          {
+            type: 'Formatted Text',
+            url: 'https://www.congress.gov/119/bills/hr10/BILLS-119hr10ih.htm',
+          },
+        ],
+      },
+      {
+        date: null,
+        type: 'Enrolled Bill',
+        formats: [
+          {
+            type: 'United States Legislative Markup',
+            url: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1enr_uslm.xml',
+          },
+        ],
+      },
+    ];
+    fetchMock.mockImplementation(async (raw: string | URL | Request) => {
+      const url = new URL(raw instanceof Request ? raw.url : String(raw));
+      if (url.pathname === '/v3/bill/119/hr/1/text') {
+        return new Response(JSON.stringify({ textVersions: rows, pagination: { count: 2 } }), {
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.href === 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1enr_uslm.xml') {
+        return new Response('<bill><title>Enrolled USLM</title></bill>', {
+          headers: { 'content-type': 'application/xml' },
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const hit = await runToolContract(billLookupTool, {
+      operation: 'content',
+      congress: 119,
+      billType: 'hr',
+      billNumber: 1,
+      textVersionCode: 'enr',
+      format: 'xml',
+    });
+    expect(hit.isError).not.toBe(true);
+    expect(hit.structuredContent).toMatchObject({
+      content: {
+        sourceUrl: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1enr_uslm.xml',
+        format: 'xml',
+      },
+    });
+
+    const miss = await runToolContract(billLookupTool, {
+      operation: 'content',
+      congress: 119,
+      billType: 'hr',
+      billNumber: 1,
+      textVersionCode: '0ih',
+    });
+    expect(miss.isError).toBe(true);
+    expect(miss.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'document_unavailable', availableCodes: ['enr'] },
+      },
+    });
+  });
+
+  it('fails conflicting_identity with 0 requests when both textVersionIndex and textVersionCode are supplied on content', async () => {
+    const result = await runToolContract(billLookupTool, {
+      operation: 'content',
+      congress: 119,
+      billType: 'hr',
+      billNumber: 1,
+      textVersionIndex: 0,
+      textVersionCode: 'rh',
+    });
+    expect(result.isError).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'conflicting_identity',
+          retryable: false,
+          field: 'textVersionCode',
+          textVersionIndex: 0,
+          textVersionCode: 'rh',
+        },
+      },
+    });
+    expect(renderText(result)).toContain('textVersionIndex');
+    expect(renderText(result)).toContain('textVersionCode');
+    const declared = billLookupTool.errors?.find((e) => e.reason === 'conflicting_identity');
+    expect(declared && 'severity' in declared ? declared.severity : undefined).toBe('notice');
+  });
+
+  it('treats blank or whitespace textVersionCode as unset alongside textVersionIndex on content', async () => {
+    fetchMock.mockImplementation(async (raw: string | URL | Request) => {
+      const url = new URL(raw instanceof Request ? raw.url : String(raw));
+      if (url.pathname === '/v3/bill/119/hr/1/text') {
+        return new Response(
+          JSON.stringify({ textVersions: [HR1_TEXT_VERSIONS[4]], pagination: { count: 6 } }),
+          { headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('<pre>Reported in House text</pre>', {
+        headers: { 'content-type': 'text/html' },
+      });
+    });
+
+    for (const blank of ['', '   ']) {
+      const result = await runToolContract(billLookupTool, {
+        operation: 'content',
+        congress: 119,
+        billType: 'hr',
+        billNumber: 1,
+        textVersionIndex: 4,
+        textVersionCode: blank,
+      });
+      expect(result.isError, JSON.stringify(blank)).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        content: { sourceUrl: 'https://www.congress.gov/119/bills/hr1/BILLS-119hr1rh.htm' },
+      });
+    }
+  });
+
+  it('fails document_unavailable naming available version codes when textVersionCode does not match (never falling back to index 0)', async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ textVersions: HR1_TEXT_VERSIONS, pagination: { count: 6 } }), {
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    const result = await runToolContract(billLookupTool, {
+      operation: 'content',
+      congress: 119,
+      billType: 'hr',
+      billNumber: 1,
+      textVersionCode: 'ih',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        message: expect.stringContaining('enr, eas, pcs, eh, rh'),
+        data: {
+          reason: 'document_unavailable',
+          textVersionCode: 'ih',
+          availableCodes: ['enr', 'eas', 'pcs', 'eh', 'rh'],
+        },
+      },
+    });
+    expect(renderText(result)).toContain('enr, eas, pcs, eh, rh');
+  });
+
+  it('fails format_unavailable when the matched textVersionCode lacks the requested format', async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ textVersions: HR1_TEXT_VERSIONS, pagination: { count: 6 } }), {
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    const result = await runToolContract(billLookupTool, {
+      operation: 'content',
+      congress: 119,
+      billType: 'hr',
+      billNumber: 1,
+      textVersionCode: 'eas',
+      format: 'xml',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'format_unavailable', format: 'xml', textVersionCode: 'eas' },
+      },
+    });
+  });
+
+  it.each(['list', 'get', 'summaries', 'text'] as const)(
+    "notices textVersionCode ignored on '%s' on both surfaces (distinct from versionCode)",
+    async (operation) => {
+      fetchMock.mockImplementation(async (raw: string | URL | Request) => {
+        const url = new URL(raw instanceof Request ? raw.url : String(raw));
+        if (url.pathname === '/v3/bill/119/hr/1') {
+          return new Response(JSON.stringify({ bill: { title: 'One Big Beautiful Bill Act' } }), {
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            bills: [{ number: '1', type: 'HR', title: 'One Big Beautiful Bill Act' }],
+            summaries: [{ versionCode: '00', text: '<p>Summary.</p>' }],
+            textVersions: HR1_TEXT_VERSIONS,
+            pagination: { count: 1 },
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        );
+      });
+
+      const result = await runToolContract(billLookupTool, {
+        operation,
+        congress: 119,
+        ...(operation === 'list' ? {} : { billType: 'hr', billNumber: 1 }),
+        textVersionCode: 'rh',
+      });
+      const expectedNotice = `'${operation}' does not use textVersionCode, so it was ignored.`;
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({ notice: expectedNotice });
+      expect(renderText(result)).toContain(expectedNotice);
+    },
+  );
 });

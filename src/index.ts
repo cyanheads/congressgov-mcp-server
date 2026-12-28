@@ -34,7 +34,9 @@ import { hearingsTool } from '@/mcp-server/tools/definitions/hearings.tool.js';
 import { memberLookupTool } from '@/mcp-server/tools/definitions/member-lookup.tool.js';
 import { rollVotesTool } from '@/mcp-server/tools/definitions/roll-votes.tool.js';
 import { searchBillsTool } from '@/mcp-server/tools/definitions/search-bills.tool.js';
+import { searchDocumentsTool } from '@/mcp-server/tools/definitions/search-documents.tool.js';
 import { senateNominationsTool } from '@/mcp-server/tools/definitions/senate-nominations.tool.js';
+import { initCommitteeMembership } from '@/services/committee-membership/committee-membership-service.js';
 import { initCongressApi } from '@/services/congress-api/congress-api-service.js';
 import { initCongressDocuments } from '@/services/congress-documents/congress-documents-service.js';
 import {
@@ -43,6 +45,7 @@ import {
 } from '@/services/congress-mirror/congress-mirror-service.js';
 import { initGovInfo } from '@/services/govinfo/govinfo-service.js';
 import { initSenateVoteService } from '@/services/senate-lis/senate-vote-service.js';
+import { initVoteviewSource } from '@/services/senate-lis/voteview-source.js';
 
 const REPO_ROOT = 'https://github.com/cyanheads/congressgov-mcp-server';
 const refreshController = new AbortController();
@@ -105,6 +108,7 @@ await createApp({
     withSource(crsReportsTool, 'tools', 'crs-reports.tool.ts'),
     withSource(committeeReportsTool, 'tools', 'committee-reports.tool.ts'),
     withSource(dailyRecordTool, 'tools', 'daily-record.tool.ts'),
+    withSource(searchDocumentsTool, 'tools', 'search-documents.tool.ts'),
     withSource(searchBillsTool, 'tools', 'search-bills.tool.ts'),
   ],
   resources: [
@@ -118,7 +122,7 @@ await createApp({
     withSource(billAnalysisPrompt, 'prompts', 'bill-analysis.prompt.ts'),
     withSource(legislativeResearchPrompt, 'prompts', 'legislative-research.prompt.ts'),
   ],
-  instructions: `Use the congressgov_* tools to access U.S. legislative data via the Congress.gov API v3: bills, amendments, enacted laws, members, committees, roll call votes, presidential nominations, printed hearings, CRS reports, and the daily Congressional Record. The Congress.gov API itself has no keyword search — browse by congress number, bill/report type, date range, chamber, state, and district. An optional local FTS mirror adds congressgov_search_bills (keyword search over bill titles and summaries) when CONGRESS_MIRROR_ENABLED is set; it is off by default, and the tool is not offered at all unless that flag is set. Bills are addressed by congress + billType + billNumber (e.g. 118/hr/1234), amendments by congress + amendmentType + amendmentNumber (e.g. 118/hamdt/255), members by bioguideId, committees by the systemCode a congressgov_committee_lookup 'list' row carries (hsju00, or a historical code such as n79043125). congressgov_roll_votes serves both chambers via its 'chamber' parameter — House votes come from the Congress.gov API, Senate votes from the Senate's official LIS feed, or Voteview's published vote files when that feed can't be read. congressgov_roll_votes Senate 'members' rows also accept bioguideId filtering and carry optional DW-NOMINATE scores from Voteview's members file. congressgov_hearings 'list' enriches rows with optional title and dateIssued from GovInfo (api.govinfo.gov) when available (dateIssued is not always a hearing date; call 'get' for hearing dates and committees) and accepts optional 'filter' on title words. congressgov_member_lookup 'list' accepts optional 'filter' on member names, and congressgov_daily_record 'list' returns recent issues while 'issues', 'articles', and 'content' also accept 'date' (YYYY-MM-DD).`,
+  instructions: `Use the congressgov_* tools to access U.S. legislative data via the Congress.gov API v3: bills, amendments, enacted laws, members, committees, roll call votes, presidential nominations, printed hearings, CRS reports, and the daily Congressional Record. The Congress.gov API itself has no keyword search — browse its domain tools by congress number, bill/report type, date range, chamber, state, and district, or use congressgov_search_documents (always available, powered by GovInfo) for full-text search across bill texts (BILLS), daily Congressional Record floor debates and speeches (CREC), committee reports (CRPT), and printed hearings (CHRG), with parsed chaining identifiers (textVersionCode for congressgov_bill_lookup 'content', granuleId + date for congressgov_daily_record 'content', reportType/reportNumber/part for congressgov_committee_reports 'content', and chamber/jacketNumber for congressgov_hearings 'content'). An optional local FTS mirror adds congressgov_search_bills (keyword search over bill titles and CRS summaries) when CONGRESS_MIRROR_ENABLED is set; it is off by default, and the tool is not offered at all unless that flag is set. Bills are addressed by congress + billType + billNumber (e.g. 118/hr/1234), amendments by congress + amendmentType + amendmentNumber (e.g. 118/hamdt/255), members by bioguideId, committees by the systemCode a congressgov_committee_lookup 'list' row carries (hsju00, or a historical code such as n79043125). congressgov_committee_lookup 'get' attaches current committee rosters (members + membersAsOf) for current committees and congressgov_member_lookup 'get' attaches current committee assignments (committees + committeesAsOf) for currently serving members from the official House Clerk and Senate XML rosters. congressgov_roll_votes serves both chambers via its 'chamber' parameter — House votes come from the Congress.gov API (with optional question/title enrichment on 'list' from Voteview), Senate votes from the Senate's official LIS feed, or Voteview's published vote files when that feed can't be read. congressgov_roll_votes 'list' accepts optional bioguideId (attaching per-roll voteCast, partyYeas, and partyNays from Voteview) and againstParty (party-break filtering) in both chambers; Senate 'members' rows also accept bioguideId filtering and carry optional DW-NOMINATE scores from Voteview's members file. congressgov_hearings 'list' enriches rows with optional title and dateIssued from GovInfo (api.govinfo.gov) when available (dateIssued is not always a hearing date; call 'get' for hearing dates and committees) and accepts optional 'filter' on title words. congressgov_member_lookup 'list' accepts optional 'filter' on member names, and congressgov_daily_record 'list' returns recent issues while 'issues', 'articles', and 'content' also accept 'date' (YYYY-MM-DD) and 'content' also accepts 'granuleId'.`,
   landing: {
     repoRoot: REPO_ROOT,
     tagline: 'U.S. legislative data (bills, votes, members, committees) via MCP.',
@@ -126,7 +130,9 @@ await createApp({
   },
   async setup(core) {
     initCongressApi();
+    initVoteviewSource();
     initSenateVoteService();
+    initCommitteeMembership();
     initCongressDocuments();
     initGovInfo();
 

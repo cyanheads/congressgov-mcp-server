@@ -25,6 +25,7 @@ import {
   listEnrichment,
   listOrDetail,
   missingIdentityErrorContract,
+  missingScopeErrorContract,
   normalizeOptionalString,
   noticeIgnoredInputs,
   notifyIfNoMatches,
@@ -32,23 +33,33 @@ import {
 } from '@/mcp-server/tools/tool-helpers.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 import { SENATE_VOTE_COVERAGE } from '@/services/senate-lis/parse.js';
-import { getSenateVoteService } from '@/services/senate-lis/senate-vote-service.js';
-import type { SenateScoreSource, SenateVoteSource } from '@/services/senate-lis/types.js';
-import { VOTEVIEW_CITATION, VOTEVIEW_URL } from '@/services/senate-lis/voteview-source.js';
+import {
+  getSenateVoteService,
+  type SenateMemberListSummary,
+} from '@/services/senate-lis/senate-vote-service.js';
+import type {
+  SenateScoreSource,
+  SenateVoteSource,
+  VoteviewEnrichmentSource,
+} from '@/services/senate-lis/types.js';
+import {
+  isAfterLatestVote,
+  isAgainstParty,
+  latestVoteviewRollCall,
+  type VoteviewRollcalls,
+  voteviewMemberSessionLookup,
+  voteviewRollCallLookup,
+} from '@/services/senate-lis/voteview-parse.js';
+import {
+  ENRICHMENT_TIMEOUT_MS,
+  getVoteviewSource,
+  VOTEVIEW_CITATION,
+  VOTEVIEW_URL,
+  voteviewAttribution,
+} from '@/services/senate-lis/voteview-source.js';
 import { currentCongressNumber, ordinal } from '@/utils/congress-calendar.js';
 
 const ChamberEnum = anyLetterCase(z.enum(['house', 'senate']));
-
-/**
- * An optional `members` filter matching `pattern`. A form-based client submits a
- * blank instead of omitting the field, so '' is accepted and read as unset.
- */
-function memberFilterField(pattern: RegExp, valueDescription: string, description: string) {
-  return z
-    .union([z.literal(''), z.string().regex(pattern).describe(valueDescription)])
-    .optional()
-    .describe(description);
-}
 
 const MEMBER_FILTER_FIELDS = ['bioguideId', 'stateCode', 'party'] as const;
 type MemberFilterField = (typeof MEMBER_FILTER_FIELDS)[number];
@@ -131,6 +142,34 @@ function renderSenateScoreSource(scoreSource: SenateScoreSource | undefined): st
   return `**Score source:** DW-NOMINATE scores from Voteview (${scoreSource.url}). Cite as: ${scoreSource.citation}`;
 }
 
+const voteviewEnrichmentSourceSchema = z
+  .object({
+    name: z.literal('Voteview').describe('The enrichment source: Voteview (UCLA).'),
+    url: z.string().describe("Voteview's home page."),
+    congress: z.number().int().positive().describe('Congress the latest vote belongs to.'),
+    latestVote: z
+      .object({
+        session: z.number().int().describe('Session of the latest vote.'),
+        voteNumber: z.number().int().describe('Roll call number of the latest vote.'),
+        date: z.string().describe('Date of the latest vote, YYYY-MM-DD.'),
+      })
+      .describe(
+        "Voteview's newest roll call for this chamber and congress. Votes taken after it are not in Voteview yet.",
+      ),
+    citation: z.string().describe('The citation Voteview asks its users to give.'),
+  })
+  .optional()
+  .describe(
+    "Present on 'list' whenever at least one returned row carries Voteview-enriched fields (House question/title or either chamber's voteCast/partyYeas/partyNays) and 'source' is absent. Absent on Senate Voteview-fallback calls (where 'source' already attributes Voteview), empty or un-enriched pages, and when Voteview could not be read.",
+  );
+
+function renderEnrichmentSource(source: VoteviewEnrichmentSource | undefined): string {
+  if (!source) return '';
+  const { latestVote } = source;
+  const later = source.congress >= currentCongressNumber() ? '; later votes are not in it yet' : '';
+  return `**Enrichment source:** Voteview (${source.url}) provided vote questions, titles, or member positions. Its latest vote for the ${ordinal(source.congress)} Congress is session ${latestVote.session} vote ${latestVote.voteNumber} (${latestVote.date})${later}. Cite as: ${source.citation}`;
+}
+
 const VOTE_RECORD_DESCRIPTION =
   'Vote record for `get` and `members` (question, result, party totals, member positions); absent for `list`.';
 
@@ -156,9 +195,18 @@ const rollVotesOutput = listOrDetail({ vote: 'record' }, VOTE_RECORD_DESCRIPTION
 
 export const rollVotesTool = tool('congressgov_roll_votes', {
   title: 'Congress.gov Roll Votes',
-  description: `Retrieve U.S. congressional roll call votes and individual member voting positions for either chamber. Set 'chamber' to 'house' (default, from the Congress.gov API — ${HOUSE_VOTE_COVERAGE}) or 'senate' (from the Senate's official LIS feed — ${SENATE_VOTE_COVERAGE}). When the LIS feed can't be read (senate.gov refuses automated requests), Senate calls are answered from Voteview's published vote files instead, and 'source' names Voteview and its latest vote; a later vote is not found until Voteview adds it. Use 'list' to find votes by congress and session (newest first by default), 'get' for vote details (question, result, tallies, party breakdown, associated bill/nomination/amendment), or 'members' for how each member voted. 'members' narrows the roster by bioguideId, stateCode, and party in either chamber before paging, so one member's or one delegation's position takes one call. A bill action that records a roll call carries rollVote in congressgov_bill_lookup 'actions' — pass its chamber, congress, session, and voteNumber here. A House vote on an amendment carries amendmentType and amendmentNumber; pass them, with congress, to congressgov_amendment_lookup for the amendment's sponsor, actions, cosponsors, and text. Senate votes also carry parsed lowercase billType and positive integer billNumber on bill, resolution, and amendment votes (ready for congressgov_bill_lookup), plus amendmentType and amendmentNumber (for congressgov_amendment_lookup) or nominationNumber (e.g. 'PN12-24', for congressgov_senate_nominations) when served by the Senate LIS feed; Voteview fallback emits only billType and billNumber, and treaties and votes that name no measure (such as a motion to adjourn) omit all five. Served by the LIS feed, a Senate vote on several matters at once (an en bloc vote, or a motion on several amendments) names none of them at the top level and lists each in 'matters' with that matter's own identifiers (on 'list', an en bloc row with no question or result of its own takes the one all its matters share). Voteview publishes one measure per roll call and marks no en bloc vote, so a Voteview-served vote never carries 'matters' (its absence there does not mean the vote decided one matter), and on a vote that decided several, its issue, billType, and billNumber name only one. Senate 'members' rows also carry bioguideId and optional DW-NOMINATE scores (nominateDim1 and nominateDim2) from Voteview's members file (with 'scoreSource' attributed whenever at least one returned row carries a score); nominateDim1 runs liberal (negative) to conservative (positive), and both dimensions are career-wide estimates per party tenure (not single-Congress scores) that shift as votes are added.`,
+  description: `Retrieve U.S. congressional roll call votes and individual member voting positions for either chamber. Set 'chamber' to 'house' (default, from the Congress.gov API — ${HOUSE_VOTE_COVERAGE}) or 'senate' (from the Senate's official LIS feed — ${SENATE_VOTE_COVERAGE}). When the LIS feed can't be read (senate.gov refuses automated requests), Senate calls are answered from Voteview's published vote files instead, and 'source' names Voteview and its latest vote; a later vote is not found until Voteview adds it. Use 'list' to find votes by congress and session (newest first by default), 'get' for vote details (question, result, tallies, party breakdown, associated bill/nomination/amendment), or 'members' for how each member voted. House 'list' rows also carry optional 'question' and 'title' from Voteview's per-congress roll calls file (omitting blank strings and quorum calls; degrading with a notice if Voteview is unavailable). In both chambers, 'list' accepts optional 'bioguideId' to attach each roll's 'voteCast', 'partyYeas', and 'partyNays' from Voteview (party tallies count chamber members sharing the member's active Voteview party_code on each roll — formal party such as Independent rather than caucus; Election of the Speaker ballots and votes newer than Voteview's latest omit position fields) and optional 'againstParty: true' (requiring bioguideId) to return only votes where the member voted Yea against a Nay party majority or Nay against a Yea party majority (excluding Present, Not Voting, exact ties, quorum calls, Election of the Speaker ballots, and lag rows). 'enrichmentSource' attributes Voteview on 'list' whenever at least one returned row carries Voteview-enriched fields and 'source' is absent. 'members' narrows the roster by bioguideId, stateCode, and party in either chamber before paging, so one member's or one delegation's position takes one call. A bill action that records a roll call carries rollVote in congressgov_bill_lookup 'actions' — pass its chamber, congress, session, and voteNumber here. A House vote on an amendment carries amendmentType and amendmentNumber; pass them, with congress, to congressgov_amendment_lookup for the amendment's sponsor, actions, cosponsors, and text. Senate votes also carry parsed lowercase billType and positive integer billNumber on bill, resolution, and amendment votes (ready for congressgov_bill_lookup), plus amendmentType and amendmentNumber (for congressgov_amendment_lookup) or nominationNumber (e.g. 'PN12-24', for congressgov_senate_nominations) when served by the Senate LIS feed; Voteview fallback emits only billType and billNumber, and treaties and votes that name no measure (such as a motion to adjourn) omit all five. Served by the LIS feed, a Senate vote on several matters at once (an en bloc vote, or a motion on several amendments) names none of them at the top level and lists each in 'matters' with that matter's own identifiers (on 'list', an en bloc row with no question or result of its own takes the one all its matters share). Voteview publishes one measure per roll call and marks no en bloc vote, so a Voteview-served vote never carries 'matters' (its absence there does not mean the vote decided one matter), and on a vote that decided several, its issue, billType, and billNumber name only one. Senate 'members' rows also carry bioguideId and optional DW-NOMINATE scores (nominateDim1 and nominateDim2) from Voteview's members file (with 'scoreSource' attributed whenever at least one returned row carries a score); nominateDim1 runs liberal (negative) to conservative (positive), and both dimensions are career-wide estimates per party tenure (not single-Congress scores) that shift as votes are added.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  errors: [...congressErrorContracts, ...identityErrorContracts, missingIdentityErrorContract],
+  errors: [
+    ...congressErrorContracts,
+    ...identityErrorContracts,
+    missingIdentityErrorContract,
+    missingScopeErrorContract,
+  ],
+  inputAliases: {
+    rollCallNumber: 'voteNumber',
+    rollNumber: 'voteNumber',
+  },
   input: z.object({
     operation: z.enum(['list', 'get', 'members']).describe('Which data to retrieve.'),
     /** `prefault`, not `default`: the advertised input schema drops a `default` over a preprocess. */
@@ -180,21 +228,33 @@ export const rollVotesTool = tool('congressgov_roll_votes', {
       .positive()
       .optional()
       .describe("Roll call vote number. Required for 'get' and 'members'."),
-    bioguideId: memberFilterField(
-      /^[A-Za-z]\d{6}$/,
-      'A bioguide ID: one letter and six digits.',
-      "For 'members': return only the position of the member with this bioguide ID (e.g. 'J000298' or 'T000476', as congressgov_member_lookup returns it), in any letter case. Works on both chambers (Senate positions are matched against Voteview's members file; if Voteview is unavailable, filter by stateCode instead). Ignored by 'list' and 'get'.",
-    ),
-    stateCode: memberFilterField(
-      /^[A-Za-z]{2}$/,
-      'A two-letter state or territory code.',
-      "For 'members': return only the positions of one state's or territory's members, by two-letter code (e.g. 'WA'), in any letter case. Ignored by 'list' and 'get'.",
-    ),
-    party: memberFilterField(
-      /^[A-Za-z]{1,2}$/,
-      'A one- or two-letter party code.',
-      "For 'members': return only the positions of one party, by the code the roster carries (e.g. 'D', 'R', 'I'), in any letter case. Combined filters must all match; they apply before limit and offset, and pagination.count counts the matching positions. Ignored by 'list' and 'get'.",
-    ),
+    bioguideId: z
+      .string()
+      .regex(/^[A-Za-z]\d{6}$/)
+      .optional()
+      .describe(
+        "Member bioguide ID (e.g. 'J000298' or 'T000476', as congressgov_member_lookup returns it), in any letter case. On 'list' (both chambers), attaches each roll's voteCast, partyYeas, and partyNays from Voteview (party tallies count chamber members sharing the member's active Voteview party_code on each roll — formal party such as Independent rather than caucus; omitted on Election of the Speaker ballots and votes newer than Voteview's latest) and enables againstParty. On 'members' (both chambers), returns only this member's position (Senate positions match against Voteview's members file; if Voteview is unavailable, filter by stateCode instead). Ignored by 'get'.",
+      ),
+    againstParty: z
+      .boolean()
+      .optional()
+      .describe(
+        "For 'list' with bioguideId: when true, return only roll calls where the member voted Yea against a Nay formal-party majority or Nay against a Yea formal-party majority (excludes Present, Not Voting, exact party ties, quorum calls, Election of the Speaker ballots, and votes newer than Voteview's latest). Requires bioguideId; ignored by 'get' and 'members'.",
+      ),
+    stateCode: z
+      .string()
+      .regex(/^[A-Za-z]{2}$/)
+      .optional()
+      .describe(
+        "For 'members': return only the positions of one state's or territory's members, by two-letter code (e.g. 'WA'), in any letter case. Ignored by 'list' and 'get'.",
+      ),
+    party: z
+      .string()
+      .regex(/^[A-Za-z]{1,2}$/)
+      .optional()
+      .describe(
+        "For 'members': return only the positions of one party, by the code the roster carries (e.g. 'D', 'R', 'I'), in any letter case. Combined filters must all match; they apply before limit and offset, and pagination.count counts the matching positions. Ignored by 'list' and 'get'.",
+      ),
     order: z
       .enum(['recent', 'oldest'])
       .default('recent')
@@ -209,44 +269,113 @@ export const rollVotesTool = tool('congressgov_roll_votes', {
     ...listEnrichment,
     source: senateSourceSchema,
     scoreSource: senateScoreSourceSchema,
+    enrichmentSource: voteviewEnrichmentSourceSchema,
   },
   enrichmentTrailer: {
     source: { render: renderSenateSource },
     scoreSource: { render: renderSenateScoreSource },
+    enrichmentSource: { render: renderEnrichmentSource },
   },
   format: formatVotes,
 
   async handler(input, ctx) {
-    if (input.operation === 'list' && input.voteNumber !== undefined) {
-      throw ctx.fail(
-        'incompatible_identity',
-        "'list' does not use voteNumber. Remove voteNumber to browse, or use 'get' or 'members' with congress, session, and voteNumber.",
-        { field: 'voteNumber', operation: input.operation },
-      );
-    }
-    const memberFilter = memberFilterOf(input);
-    if (input.operation !== 'members') {
+    const bioguideId = normalizeOptionalString(input.bioguideId)?.toUpperCase();
+    const againstParty = input.againstParty === true;
+
+    if (input.operation === 'list') {
+      if (input.voteNumber !== undefined) {
+        throw ctx.fail(
+          'incompatible_identity',
+          "'list' does not use voteNumber. Remove voteNumber to browse, or use 'get' or 'members' with congress, session, and voteNumber.",
+          { field: 'voteNumber', operation: input.operation },
+        );
+      }
+      if (againstParty && !bioguideId) {
+        throw ctx.fail(
+          'missing_scope',
+          "'againstParty: true' requires bioguideId so the server knows which member's party breaks to find. Pass a bioguideId (from congressgov_member_lookup), or omit againstParty.",
+          { field: 'againstParty', requiredField: 'bioguideId', operation: input.operation },
+        );
+      }
+      noticeIgnoredInputs(ctx, input.operation, {
+        stateCode: input.stateCode,
+        party: input.party,
+      });
+    } else if (input.operation === 'get') {
       noticeIgnoredInputs(ctx, input.operation, {
         bioguideId: input.bioguideId,
         stateCode: input.stateCode,
         party: input.party,
+        againstParty: input.againstParty,
+      });
+    } else {
+      noticeIgnoredInputs(ctx, input.operation, {
+        againstParty: input.againstParty,
       });
     }
+
+    const memberFilter = memberFilterOf(input);
     if (input.chamber === 'senate') {
-      return handleSenateVotes(input, memberFilter, ctx);
+      return handleSenateVotes({ ...input, bioguideId, againstParty }, memberFilter, ctx);
     }
 
     if (input.operation === 'list') {
       const limit = clampPageLimit(ctx, input.limit);
-      const result = await listHouseVotesInRollOrder({ ...input, limit }, ctx);
+      const {
+        enrichmentSource,
+        degradedNotice,
+        lagCount,
+        latestVote,
+        memberListSummary,
+        unfilteredCount,
+        ...result
+      } = await listHouseVotesInRollOrder(
+        {
+          congress: input.congress,
+          session: input.session,
+          order: input.order,
+          limit,
+          offset: input.offset,
+          bioguideId,
+          againstParty,
+        },
+        ctx,
+      );
+      if (enrichmentSource) ctx.enrich({ enrichmentSource });
       ctx.enrich.echo(
         buildEffectiveQuery('roll call votes', {
           congress: input.congress,
           session: input.session,
+          ...(bioguideId ? { bioguideId } : {}),
+          ...(againstParty ? { againstParty: true } : {}),
         }),
       );
       ctx.enrich.total(result.pagination.count);
-      notifyIfNoMatches(ctx, result, HOUSE_NO_VOTES_NOTICE);
+      if (degradedNotice) addNotice(ctx, degradedNotice);
+      if (memberListSummary && bioguideId) {
+        notifyMemberListNotices(ctx, {
+          chamber: 'house',
+          congress: input.congress,
+          session: input.session,
+          bioguideId,
+          againstParty,
+          matchedCount: result.pagination.count,
+          ...memberListSummary,
+        });
+      } else if (lagCount > 0) {
+        addNotice(
+          ctx,
+          formatLagNotice({
+            chamber: 'house',
+            congress: input.congress,
+            lagCount,
+            latestVote,
+            againstParty: false,
+            withPositions: false,
+          }),
+        );
+      }
+      if (unfilteredCount === 0) notifyIfNoMatches(ctx, result, HOUSE_NO_VOTES_NOTICE);
       return result;
     }
 
@@ -354,6 +483,8 @@ type SenateVoteInput = {
   congress: number;
   session: number;
   voteNumber?: number | undefined;
+  bioguideId?: string | undefined;
+  againstParty: boolean;
   order: 'recent' | 'oldest';
   limit: number;
   offset: number;
@@ -387,32 +518,48 @@ async function handleSenateVotes(
   const senate = getSenateVoteService();
 
   if (input.operation === 'list') {
-    const result = discloseSource(
+    const { enrichmentSource, memberListSummary, ...withSource } = await senate.listVotes(
+      {
+        congress: input.congress,
+        session: input.session,
+        order: input.order,
+        limit: clampPageLimit(ctx, input.limit),
+        offset: input.offset,
+        ...(input.bioguideId ? { bioguideId: input.bioguideId } : {}),
+        ...(input.againstParty ? { againstParty: true } : {}),
+      },
       ctx,
-      await senate.listVotes(
-        {
-          congress: input.congress,
-          session: input.session,
-          order: input.order,
-          limit: clampPageLimit(ctx, input.limit),
-          offset: input.offset,
-        },
-        ctx,
-      ),
     );
+    const result = discloseSource(ctx, withSource);
+    if (enrichmentSource) ctx.enrich({ enrichmentSource });
     ctx.log.info('Senate votes listed', { congress: input.congress, session: input.session });
     ctx.enrich.echo(
       buildEffectiveQuery('Senate roll call votes', {
         congress: input.congress,
         session: input.session,
+        ...(input.bioguideId ? { bioguideId: input.bioguideId } : {}),
+        ...(input.againstParty ? { againstParty: true } : {}),
       }),
     );
     ctx.enrich.total(result.pagination.count);
-    notifyIfNoMatches(
-      ctx,
-      result,
-      `No Senate votes found. Verify the congress and session — ${SENATE_VOTE_COVERAGE}.`,
-    );
+    if (memberListSummary && input.bioguideId) {
+      notifyMemberListNotices(ctx, {
+        chamber: 'senate',
+        congress: input.congress,
+        session: input.session,
+        bioguideId: input.bioguideId,
+        againstParty: input.againstParty,
+        matchedCount: result.pagination.count,
+        ...memberListSummary,
+      });
+    }
+    if (!memberListSummary || memberListSummary.unfilteredCount === 0) {
+      notifyIfNoMatches(
+        ctx,
+        result,
+        `No Senate votes found. Verify the congress and session — ${SENATE_VOTE_COVERAGE}.`,
+      );
+    }
     return result;
   }
 
@@ -564,14 +711,128 @@ function notifyNoPositions(
 /** The most rows /house-vote/{congress}/{session} returns per request. */
 const HOUSE_VOTE_PAGE_SIZE = 250;
 
+function isQuorumRow(row: Record<string, unknown>): boolean {
+  return typeof row.voteType === 'string' && row.voteType.trim().toLowerCase() === 'quorum';
+}
+
+function degradedHouseRollcallsNotice(error: McpError): string {
+  switch (error.data?.reason) {
+    case 'rate_limited':
+      return 'House vote questions and titles from Voteview were unavailable because Voteview rate-limited the request; returning Congress.gov rows without question or title.';
+    case 'upstream_timeout':
+      return 'House vote questions and titles from Voteview did not arrive in time; returning Congress.gov rows without question or title.';
+    default:
+      return 'House vote questions and titles from Voteview were unavailable; returning Congress.gov rows without question or title.';
+  }
+}
+
+function formatLagNotice(opts: {
+  chamber: 'house' | 'senate';
+  congress: number;
+  lagCount: number;
+  latestVote?: { session: number; voteNumber: number; date: string } | undefined;
+  againstParty: boolean;
+  withPositions: boolean;
+}): string {
+  const chamberName = opts.chamber === 'house' ? 'House' : 'Senate';
+  const scope = opts.againstParty ? 'session' : 'returned';
+  const noun = opts.lagCount === 1 ? 'roll' : 'rolls';
+  const verb = opts.lagCount === 1 ? 'is' : 'are';
+  const detail = opts.againstParty
+    ? 'could not be checked against party majority'
+    : opts.withPositions
+      ? opts.chamber === 'house'
+        ? `${verb} returned without question, title, or member position`
+        : `${verb} returned without member position`
+      : `${verb} returned without question or title`;
+  if (!opts.latestVote) {
+    return `Voteview has no ${chamberName} votes for the ${ordinal(opts.congress)} Congress yet, so ${opts.lagCount} ${scope} ${noun} ${detail}.`;
+  }
+  const { session, voteNumber, date } = opts.latestVote;
+  const postdate = opts.lagCount === 1 ? 'postdates' : 'postdate';
+  return `${opts.lagCount} ${scope} ${noun} ${postdate} Voteview's latest ${chamberName} vote for the ${ordinal(opts.congress)} Congress (session ${session} vote ${voteNumber}, ${date}) and ${detail}.`;
+}
+
+function notifyMemberListNotices(
+  ctx: Context,
+  opts: {
+    chamber: 'house' | 'senate';
+    congress: number;
+    session: number;
+    bioguideId: string;
+    againstParty: boolean;
+    matchedCount: number;
+    memberFound: boolean;
+    sessionPositionCount: number;
+    lagCount: number;
+    latestVote?: { session: number; voteNumber: number; date: string } | undefined;
+  },
+): void {
+  const chamberName = opts.chamber === 'house' ? 'House' : 'Senate';
+  if (!opts.memberFound) {
+    addNotice(
+      ctx,
+      `Member ${opts.bioguideId} does not appear in Voteview's ${chamberName} roster for the ${ordinal(opts.congress)} Congress (check the chamber, congress, and bioguideId), so no member positions could be attached.`,
+    );
+    if (!opts.againstParty && opts.lagCount > 0) {
+      addNotice(
+        ctx,
+        formatLagNotice({
+          chamber: opts.chamber,
+          congress: opts.congress,
+          lagCount: opts.lagCount,
+          latestVote: opts.latestVote,
+          againstParty: false,
+          withPositions: true,
+        }),
+      );
+    }
+    return;
+  }
+  if (opts.sessionPositionCount === 0) {
+    addNotice(
+      ctx,
+      `Member ${opts.bioguideId} has no recorded ${chamberName} positions in Voteview for the ${ordinal(opts.congress)} Congress, session ${opts.session}.`,
+    );
+  } else if (opts.againstParty && opts.matchedCount === 0) {
+    addNotice(
+      ctx,
+      `Member ${opts.bioguideId} had 0 ${chamberName} votes against their party majority across ${opts.sessionPositionCount} recorded ${opts.sessionPositionCount === 1 ? 'position' : 'positions'} in the ${ordinal(opts.congress)} Congress, session ${opts.session}.`,
+    );
+  }
+  if (opts.lagCount > 0) {
+    addNotice(
+      ctx,
+      formatLagNotice({
+        chamber: opts.chamber,
+        congress: opts.congress,
+        lagCount: opts.lagCount,
+        latestVote: opts.latestVote,
+        againstParty: opts.againstParty,
+        withPositions: true,
+      }),
+    );
+  }
+}
+
+function rollKeyOf(row: Record<string, unknown>, fallbackSession: number) {
+  const rollNum = Number(row.rollCallNumber);
+  const rowSession = row.sessionNumber !== undefined ? Number(row.sessionNumber) : fallbackSession;
+  if (!Number.isSafeInteger(rollNum) || rollNum <= 0 || !Number.isSafeInteger(rowSession)) {
+    return;
+  }
+  return { session: rowSession, voteNumber: rollNum };
+}
+
 /**
  * One page of a House session's votes in roll call order — `recent` descending,
  * `oldest` ascending. Roll numbers follow vote time within a session, the order the
  * Senate branch pages too. /house-vote/{congress}/{session} ignores `sort` and
  * serves rows in neither roll, date, nor update order (Congress.gov re-touches old
  * votes in batches), so the whole session is read — the first page, then the rest
- * in parallel, one request per 250 votes — sorted, and sliced at the caller's
- * offset.
+ * in parallel, one request per 250 votes — sorted, enriched from Voteview
+ * concurrently with the remaining pages, optionally filtered by `againstParty`
+ * before slicing, and sliced at the caller's offset.
  */
 async function listHouseVotesInRollOrder(
   params: {
@@ -580,34 +841,245 @@ async function listHouseVotesInRollOrder(
     order: 'recent' | 'oldest';
     limit: number;
     offset: number;
+    bioguideId?: string | undefined;
+    againstParty: boolean;
   },
   ctx: Context,
-) {
+): Promise<{
+  data: Array<Record<string, unknown>>;
+  pagination: { count: number; nextOffset: number | null };
+  enrichmentSource?: VoteviewEnrichmentSource;
+  degradedNotice?: string;
+  lagCount: number;
+  latestVote?: { session: number; voteNumber: number; date: string };
+  memberListSummary?: SenateMemberListSummary;
+  unfilteredCount: number;
+  [key: string]: unknown;
+}> {
   const api = getCongressApi();
   const session = { congress: params.congress, session: params.session };
   const first = await api.listVotes({ ...session, limit: HOUSE_VOTE_PAGE_SIZE, offset: 0 }, ctx);
   const total = first.pagination.count;
-  if (total === 0 || params.offset >= total) {
-    return { data: [], pagination: { count: total, nextOffset: null } };
+  if (total === 0) {
+    return {
+      data: [],
+      pagination: { count: 0, nextOffset: null },
+      lagCount: 0,
+      unfilteredCount: 0,
+    };
+  }
+  if (!params.againstParty && params.offset >= total) {
+    return {
+      data: [],
+      pagination: { count: total, nextOffset: null },
+      lagCount: 0,
+      unfilteredCount: total,
+    };
   }
 
+  const voteview = getVoteviewSource();
   const remainingPages = Math.ceil(total / HOUSE_VOTE_PAGE_SIZE) - 1;
-  const pages = await Promise.all(
-    Array.from({ length: remainingPages }, (_, i) =>
-      api.listVotes(
-        { ...session, limit: HOUSE_VOTE_PAGE_SIZE, offset: (i + 1) * HOUSE_VOTE_PAGE_SIZE },
-        ctx,
+  const voteviewCancel = new AbortController();
+  const voteviewSignal = ctx.signal
+    ? AbortSignal.any([ctx.signal, voteviewCancel.signal])
+    : voteviewCancel.signal;
+
+  const fetchRemainingPages = () =>
+    Promise.all(
+      Array.from({ length: remainingPages }, (_, i) =>
+        api.listVotes(
+          { ...session, limit: HOUSE_VOTE_PAGE_SIZE, offset: (i + 1) * HOUSE_VOTE_PAGE_SIZE },
+          ctx,
+        ),
       ),
-    ),
-  );
+    );
+
   const direction = params.order === 'recent' ? -1 : 1;
+
+  if (params.bioguideId) {
+    const pagesPromise = fetchRemainingPages();
+    const congressPromise = voteview.fetchCongressData(
+      'house',
+      params.congress,
+      ctx,
+      voteviewSignal,
+    );
+    /** Keep either side from surfacing an unhandled rejection if its sibling fails first. */
+    pagesPromise.catch(() => undefined);
+    congressPromise.catch(() => undefined);
+    let pages: Awaited<typeof pagesPromise>;
+    let congressData: Awaited<typeof congressPromise>;
+    try {
+      [pages, congressData] = await Promise.all([pagesPromise, congressPromise]);
+    } catch (error) {
+      voteviewCancel.abort();
+      throw error;
+    }
+
+    const all = [...first.data, ...pages.flatMap((p) => p.data)].sort(
+      (a, b) => direction * (Number(a.rollCallNumber) - Number(b.rollCallNumber)),
+    );
+    const lookup = voteviewMemberSessionLookup(congressData, params.bioguideId);
+    const latest = latestVoteviewRollCall(congressData);
+
+    let sessionPositionCount = 0;
+    let sessionLagCount = 0;
+    const annotated = all.map((row) => {
+      const key = rollKeyOf(row, params.session);
+      const rc = key ? lookup.rollCallFor(key.session, key.voteNumber) : undefined;
+      const pos = key ? lookup.positionFor(key.session, key.voteNumber) : undefined;
+      const isLag =
+        key !== undefined &&
+        !rc &&
+        !isQuorumRow(row) &&
+        isAfterLatestVote(key.session, key.voteNumber, latest);
+      if (isLag) sessionLagCount++;
+      if (pos) sessionPositionCount++;
+
+      const enriched = Boolean(rc?.question || rc?.description || pos);
+      const enrichedRow: Record<string, unknown> = enriched
+        ? {
+            ...row,
+            ...(rc?.question ? { question: rc.question } : {}),
+            ...(rc?.description ? { title: rc.description } : {}),
+            ...(pos ? { voteCast: pos.voteCast } : {}),
+            ...(pos?.partyYeas !== undefined ? { partyYeas: pos.partyYeas } : {}),
+            ...(pos?.partyNays !== undefined ? { partyNays: pos.partyNays } : {}),
+          }
+        : row;
+      return {
+        row: enrichedRow,
+        enriched,
+        against: isAgainstParty(pos),
+        isLag,
+      };
+    });
+
+    const pool = params.againstParty ? annotated.filter((entry) => entry.against) : annotated;
+    const pageEntries = pool.slice(params.offset, params.offset + params.limit);
+    const slice = pageEntries.map((entry) => entry.row);
+    const nextOffset =
+      params.offset + slice.length < pool.length ? params.offset + slice.length : null;
+    const lagCount = params.againstParty
+      ? sessionLagCount
+      : pageEntries.filter((entry) => entry.isLag).length;
+    const enrichmentSource =
+      latest && pageEntries.some((entry) => entry.enriched)
+        ? voteviewAttribution(params.congress, latest)
+        : undefined;
+
+    ctx.log.info('Votes listed', {
+      ...session,
+      order: params.order,
+      total: pool.length,
+      returned: slice.length,
+      offset: params.offset,
+      upstreamRequests: 1 + remainingPages,
+    });
+    return {
+      ...first,
+      data: slice,
+      pagination: { count: pool.length, nextOffset },
+      ...(enrichmentSource ? { enrichmentSource } : {}),
+      lagCount,
+      memberListSummary: {
+        memberFound: lookup.memberFound,
+        sessionPositionCount,
+        lagCount,
+        ...(latest
+          ? {
+              latestVote: {
+                session: latest.session,
+                voteNumber: latest.voteNumber,
+                date: latest.date,
+              },
+            }
+          : {}),
+        unfilteredCount: all.length,
+      },
+      unfilteredCount: all.length,
+    };
+  }
+
+  /** Optional `#166` rollcalls enrichment runs concurrently with remaining Congress.gov pages. */
+  const rollcallsPromise = voteview.fetchRollcalls('house', params.congress, ctx, voteviewSignal, {
+    maxWaitMs: ENRICHMENT_TIMEOUT_MS,
+  });
+  rollcallsPromise.catch(() => undefined);
+
+  let pages: Awaited<ReturnType<typeof fetchRemainingPages>>;
+  try {
+    pages = await fetchRemainingPages();
+  } catch (error) {
+    voteviewCancel.abort();
+    throw error;
+  }
+
+  let rollcalls: VoteviewRollcalls | undefined;
+  let degradedNotice: string | undefined;
+  try {
+    rollcalls = await rollcallsPromise;
+  } catch (error) {
+    if (
+      ctx.signal?.aborted ||
+      (error instanceof McpError && error.code === JsonRpcErrorCode.RequestCancelled)
+    ) {
+      throw error;
+    }
+    if (!(error instanceof McpError)) throw error;
+    ctx.log.warning('Voteview House roll call enrichment degraded', {
+      congress: params.congress,
+      reason: error.data?.reason,
+    });
+    degradedNotice = degradedHouseRollcallsNotice(error);
+  }
+
   const all = [...first.data, ...pages.flatMap((p) => p.data)].sort(
     (a, b) => direction * (Number(a.rollCallNumber) - Number(b.rollCallNumber)),
   );
-
-  const slice = all.slice(params.offset, params.offset + params.limit);
+  const rawSlice = all.slice(params.offset, params.offset + params.limit);
   const nextOffset =
-    params.offset + slice.length < all.length ? params.offset + slice.length : null;
+    params.offset + rawSlice.length < all.length ? params.offset + rawSlice.length : null;
+
+  let slice = rawSlice;
+  let lagCount = 0;
+  let latestVote: { session: number; voteNumber: number; date: string } | undefined;
+  let enrichmentSource: VoteviewEnrichmentSource | undefined;
+
+  if (rollcalls) {
+    const latest = latestVoteviewRollCall(rollcalls);
+    if (latest) {
+      latestVote = { session: latest.session, voteNumber: latest.voteNumber, date: latest.date };
+    }
+    let enrichedCount = 0;
+    slice = rawSlice.map((row) => {
+      const key = rollKeyOf(row, params.session);
+      const rc = key ? voteviewRollCallLookup(rollcalls, key.session, key.voteNumber) : undefined;
+      if (rc) {
+        if (rc.question || rc.description) {
+          enrichedCount++;
+          return {
+            ...row,
+            ...(rc.question ? { question: rc.question } : {}),
+            ...(rc.description ? { title: rc.description } : {}),
+          };
+        }
+        return row;
+      }
+      if (
+        key !== undefined &&
+        !isQuorumRow(row) &&
+        isAfterLatestVote(key.session, key.voteNumber, latest)
+      ) {
+        lagCount++;
+      }
+      return row;
+    });
+    if (enrichedCount > 0 && latest) {
+      enrichmentSource = voteviewAttribution(params.congress, latest);
+    }
+  }
+
   ctx.log.info('Votes listed', {
     ...session,
     order: params.order,
@@ -616,5 +1088,14 @@ async function listHouseVotesInRollOrder(
     offset: params.offset,
     upstreamRequests: 1 + remainingPages,
   });
-  return { ...first, data: slice, pagination: { count: all.length, nextOffset } };
+  return {
+    ...first,
+    data: slice,
+    pagination: { count: all.length, nextOffset },
+    ...(enrichmentSource ? { enrichmentSource } : {}),
+    ...(degradedNotice ? { degradedNotice } : {}),
+    lagCount,
+    ...(latestVote ? { latestVote } : {}),
+    unfilteredCount: all.length,
+  };
 }

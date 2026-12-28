@@ -390,7 +390,7 @@ describe('CongressApiService', () => {
       expect(result.structuredContent).toMatchObject({
         error: {
           code: JsonRpcErrorCode.RateLimited,
-          data: { reason: 'rate_limited', retryAfter: '42' },
+          data: { reason: 'rate_limited', retryAfter: 42 },
         },
       });
       const rendered = result.content
@@ -398,6 +398,7 @@ describe('CongressApiService', () => {
         .join('\n');
       expect(rendered).toContain('shared');
       expect(rendered).toContain('Retry-After');
+      expect(rendered).toContain('retry after 42 s');
       expect(rendered).not.toContain('5,000');
     });
     it('preserves in-flight caller cancellation without retrying', async () => {
@@ -919,7 +920,7 @@ describe('CongressApiService', () => {
         }),
       });
       await expect(service.getCurrentCongress()).rejects.toMatchObject({
-        data: { reason: 'rate_limited', retryAfter: '42' },
+        data: { reason: 'rate_limited', retryAfter: 42 },
       });
       await expect(service.getCurrentCongress()).rejects.toMatchObject({
         data: { hourlyLimit: 10 },
@@ -933,6 +934,38 @@ describe('CongressApiService', () => {
       now++;
       await service.getCurrentCongress();
       expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('preserves numeric Retry-After 0 and omits invalid Retry-After headers on 429', async () => {
+      initCongressApi();
+      mockFetch.mockResolvedValueOnce({
+        ...errorResponse(429, 'Too Many Requests'),
+        headers: new Headers({ 'retry-after': '0' }),
+      });
+      const zeroResult = await runToolContract(billLookupTool, {
+        operation: 'list',
+        congress: 118,
+      });
+      expect(zeroResult.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.RateLimited,
+          data: { reason: 'rate_limited', retryAfter: 0 },
+        },
+      });
+      const zeroText = zeroResult.content
+        .map((block) => ('text' in block ? block.text : ''))
+        .join('\n');
+      expect(zeroText).toContain('retry after 0 s');
+
+      for (const bad of ['-5', 'NaN', 'Infinity']) {
+        mockFetch.mockResolvedValueOnce({
+          ...errorResponse(429, 'Too Many Requests'),
+          headers: new Headers({ 'retry-after': bad }),
+        });
+        const err = (await service.getCurrentCongress().catch((e: unknown) => e)) as McpError;
+        expect(err.code, bad).toBe(JsonRpcErrorCode.RateLimited);
+        expect(err.data, bad).not.toHaveProperty('retryAfter');
+      }
     });
   });
 

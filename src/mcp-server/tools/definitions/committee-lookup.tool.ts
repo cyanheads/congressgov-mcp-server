@@ -30,6 +30,12 @@ import {
   validateIsoDateTime,
 } from '@/mcp-server/tools/tool-helpers.js';
 import {
+  getCommitteeMembership,
+  isOperationalRosterError,
+} from '@/services/committee-membership/committee-membership-service.js';
+import { compareRosterMembers } from '@/services/committee-membership/parse.js';
+import type { RosterChamber } from '@/services/committee-membership/types.js';
+import {
   fetchAllCommittees,
   findRosterRow,
   inferChamberFromCode,
@@ -189,9 +195,38 @@ const COMMITTEE_CODE_SHAPE = /^[a-z]{2,6}\d{2}$/i;
 /** `chamber` in any letter case: committee rows carry 'House', 'Senate', 'Joint', and the advertised enum stays lowercase. */
 const ChamberEnum = anyLetterCase(z.enum(['house', 'senate', 'joint']));
 
+const membersAsOfSchema = z
+  .object({
+    house: z
+      .string()
+      .optional()
+      .describe(
+        'House Clerk MemberData.xml publish date (YYYY-MM-DD) when House members are included.',
+      ),
+    senate: z
+      .string()
+      .optional()
+      .describe(
+        'Senate cvc_member_data.xml last-update date (YYYY-MM-DD) when Senate members are included.',
+      ),
+  })
+  .optional()
+  .describe(
+    "Publication date(s) (YYYY-MM-DD) of the official chamber XML roster(s) backing committee.members on 'get'. Absent when members are not returned.",
+  );
+
+function renderMembersAsOf(asOf: { house?: string; senate?: string } | undefined): string {
+  if (!asOf) return '';
+  const parts = [
+    asOf.house ? `House ${asOf.house}` : undefined,
+    asOf.senate ? `Senate ${asOf.senate}` : undefined,
+  ].filter(Boolean);
+  return parts.length > 0 ? `**Members as of:** ${parts.join(', ')}` : '';
+}
+
 export const committeeLookupTool = tool('congressgov_committee_lookup', {
   title: 'Congress.gov Committee Lookup',
-  description: `Browse congressional committees and their legislation, reports, and nominations. Use 'list' (with optional 'filter' for name→code resolution) to discover committee codes — the systemCode on each row, such as 'hsju00' or the historical 'n79043125' — then 'get' or drill into 'bills', 'reports', or 'nominations' ('nominations' is Senate-only). 'get' and sub-resources only need committeeCode: the chamber is read from the code's prefix, or from the committee roster when the prefix names no chamber or one that does not hold the code; pass chamber explicitly to override. 'bills' and 'reports' take fromDateTime/toDateTime, a window on the dates Congress.gov updated each row: a row with any update inside the window matches, so a window returns rows added in it plus older rows touched in it. Congress.gov lists a committee's bills roughly from least to most recently updated; 'bills' defaults to order='recent', which reverses that list, and order='oldest' keeps it. Upstream omits bill titles from the 'bills' sub-resource — rows carry only {congress, type, number, actionDate, relationshipType, updateDate, url}; chain 'congressgov_bill_lookup get' per row to retrieve titles and policy area.`,
+  description: `Browse congressional committees and their legislation, reports, and nominations. Use 'list' (with optional 'filter' for name→code resolution) to discover committee codes — the systemCode on each row, such as 'hsju00' or the historical 'n79043125' — then 'get' or drill into 'bills', 'reports', or 'nominations' ('nominations' is Senate-only). 'get' for current committees also attaches 'committee.members' (bioguideId, name, party, state, chamber, optional rank/role) and 'membersAsOf' from official House Clerk and Senate XML rosters for current House committees/subcommittees, full Senate committees, and full Joint committees; historical committees omit members, and current Senate or Joint subcommittees omit members with a scope notice (official chamber XML rosters do not publish Senate or Joint subcommittees). 'get' and sub-resources only need committeeCode: the chamber is read from the code's prefix, or from the committee roster when the prefix names no chamber or one that does not hold the code; pass chamber explicitly to override. 'bills' and 'reports' take fromDateTime/toDateTime, a window on the dates Congress.gov updated each row: a row with any update inside the window matches, so a window returns rows added in it plus older rows touched in it. Congress.gov lists a committee's bills roughly from least to most recently updated; 'bills' defaults to order='recent', which reverses that list, and order='oldest' keeps it. Upstream omits bill titles from the 'bills' sub-resource — rows carry only {congress, type, number, actionDate, relationshipType, updateDate, url}; chain 'congressgov_bill_lookup get' per row to retrieve titles and policy area.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   errors: [
     ...congressErrorContracts,
@@ -265,9 +300,15 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
   }),
   output: listOrDetail(
     { committee: 'record' },
-    'Committee record for `get` (name, chamber, subcommittees, history, sub-resource counts); absent for `list` and sub-resources.',
+    'Committee record for `get` (name, chamber, subcommittees, history, sub-resource counts, and optional current `members` roster); absent for `list` and sub-resources.',
   ),
-  enrichment: listEnrichment,
+  enrichment: {
+    ...listEnrichment,
+    membersAsOf: membersAsOfSchema,
+  },
+  enrichmentTrailer: {
+    membersAsOf: { render: renderMembersAsOf },
+  },
   format: formatCommittees,
 
   async handler(input, ctx) {
@@ -457,13 +498,15 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
     }
 
     /** Run `read` in `chamber`, or, for a direct code with no `chamber`, in whichever chamber holds it. */
-    const readIn = async <T>(read: (inChamber: Chamber) => Promise<T>): Promise<T> => {
-      if (!fromPrefix) return read(chamber);
+    const readIn = async <T>(
+      read: (inChamber: Chamber) => Promise<T>,
+    ): Promise<{ value: T; chamber: Chamber }> => {
+      if (!fromPrefix) return { value: await read(chamber), chamber };
       const committee = await readCommittee(committeeCode, read, ctx);
       if (committee.chamber !== chamber) {
         noticeListedChamber(ctx, committeeCode, committee.chamber, chamber);
       }
-      return committee.value;
+      return committee;
     };
     const windowed = windowApplies && (fromDateTime !== undefined || toDateTime !== undefined);
     const noneFound = (noun: string) =>
@@ -472,10 +515,12 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
         : `No ${noun} found for committee ${committeeCode}.`;
 
     if (input.operation === 'get') {
-      const result =
-        resolvedDetail ??
-        (await readIn((inChamber) => api.getCommittee(inChamber, committeeCode, ctx)));
-      ctx.log.info('Committee retrieved', { committeeCode });
+      const { value: detailResult, chamber: detailChamber } =
+        resolvedDetail !== undefined
+          ? { value: resolvedDetail, chamber }
+          : await readIn((inChamber) => api.getCommittee(inChamber, committeeCode, ctx));
+      const result = await enrichCommitteeDetail(detailResult, detailChamber, committeeCode, ctx);
+      ctx.log.info('Committee retrieved', { committeeCode, chamber: detailChamber });
       ctx.enrich.echo(`committee ${committeeCode}`);
       ctx.enrich.total(1);
       return result;
@@ -483,7 +528,7 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
 
     const limit = clampPageLimit(ctx, input.limit);
     if (input.operation === 'bills' && input.order === 'recent') {
-      const recentResult = await readIn((inChamber) =>
+      const { value: recentResult } = await readIn((inChamber) =>
         fetchCommitteeBillsRecent(
           {
             chamber: inChamber,
@@ -504,7 +549,7 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
     }
 
     const subResource = input.operation;
-    const result = await readIn((inChamber) =>
+    const { value: result } = await readIn((inChamber) =>
       api.getCommitteeSubResource(
         {
           chamber: inChamber,
@@ -527,6 +572,198 @@ export const committeeLookupTool = tool('congressgov_committee_lookup', {
 
 type CommitteeDetail = Awaited<ReturnType<ReturnType<typeof getCongressApi>['getCommittee']>>;
 type NamedCommittee = ApiRecord & { name: string; systemCode: string };
+
+function isSubcommitteeRecord(committee: ApiRecord): boolean {
+  return (
+    (typeof committee.type === 'string' && committee.type.toLowerCase() === 'subcommittee') ||
+    committee.parent != null
+  );
+}
+
+function degradedRosterClause(chamber: RosterChamber, error: McpError): string {
+  const feed =
+    chamber === 'house'
+      ? 'The House Clerk committee roster XML'
+      : 'The Senate committee roster XML';
+  if (error.code === JsonRpcErrorCode.Timeout) return `${feed} did not arrive in time`;
+  if (chamber === 'senate' && (error.data?.status === 403 || error.data?.refused === true)) {
+    return 'senate.gov refused the request for its committee roster XML';
+  }
+  return `${feed} was unavailable`;
+}
+
+function asOperationalRosterError(error: unknown, signal: AbortSignal | undefined): McpError {
+  if (isOperationalRosterError(error, signal)) return error;
+  if (error instanceof McpError && error.code === JsonRpcErrorCode.RequestCancelled) {
+    throw error;
+  }
+  if (signal?.aborted) {
+    throw requestCancelled('The committee roster lookup was cancelled.', undefined, {
+      cause: error,
+    });
+  }
+  throw error;
+}
+
+/**
+ * Optionally enrich a current committee detail record with `members` and
+ * `membersAsOf` from official chamber XML feeds. Historical committees make
+ * zero XML requests; current Senate or Joint subcommittees make zero XML
+ * requests and emit a scope notice; full Joint committees read both feeds
+ * concurrently and return partial results with an accurate notice when one feed
+ * fails or omits the committee. Only caller cancellation and programmer errors
+ * propagate.
+ */
+async function enrichCommitteeDetail(
+  detail: CommitteeDetail,
+  chamber: Chamber,
+  fallbackCode: string,
+  ctx: Context,
+): Promise<CommitteeDetail> {
+  const raw = detail.committee;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return detail;
+  const committee = raw as ApiRecord;
+  if (committee.isCurrent !== true) return detail;
+
+  if ((chamber === 'senate' || chamber === 'joint') && isSubcommitteeRecord(committee)) {
+    addNotice(
+      ctx,
+      chamber === 'senate'
+        ? 'Committee member rosters are not available for Senate subcommittees; official Senate XML rosters cover full committees only.'
+        : 'Committee member rosters are not available for Joint subcommittees; official House Clerk and Senate XML rosters cover full joint committees only.',
+    );
+    return detail;
+  }
+
+  const systemCode = (
+    typeof committee.systemCode === 'string' && committee.systemCode.trim()
+      ? committee.systemCode.trim()
+      : fallbackCode
+  ).toLowerCase();
+  const membership = getCommitteeMembership();
+
+  if (chamber === 'house' || chamber === 'senate') {
+    try {
+      const { members, asOf } = await membership.getCommitteeMembers(chamber, systemCode, ctx);
+      if (members && members.length > 0) {
+        if (asOf !== undefined) {
+          ctx.enrich({ membersAsOf: chamber === 'house' ? { house: asOf } : { senate: asOf } });
+        }
+        return { ...detail, committee: { ...committee, members } };
+      }
+      addNotice(
+        ctx,
+        `Committee ${systemCode} was not found in the current ${chamber === 'house' ? 'House Clerk' : 'Senate'} committee roster, so member assignments were omitted.`,
+      );
+      return detail;
+    } catch (error) {
+      const operational = asOperationalRosterError(error, ctx.signal);
+      ctx.log.warning('Committee roster enrichment degraded', {
+        chamber,
+        systemCode,
+        reason: operational.data?.reason,
+      });
+      addNotice(
+        ctx,
+        `${degradedRosterClause(chamber, operational)}, so committee members were omitted.`,
+      );
+      return detail;
+    }
+  }
+
+  const [houseSettled, senateSettled] = await Promise.allSettled([
+    membership.getCommitteeMembers('house', systemCode, ctx),
+    membership.getCommitteeMembers('senate', systemCode, ctx),
+  ]);
+
+  const houseErr =
+    houseSettled.status === 'rejected'
+      ? asOperationalRosterError(houseSettled.reason, ctx.signal)
+      : undefined;
+  const senateErr =
+    senateSettled.status === 'rejected'
+      ? asOperationalRosterError(senateSettled.reason, ctx.signal)
+      : undefined;
+  if (ctx.signal?.aborted) throw requestCancelled('The committee roster lookup was cancelled.');
+
+  if (houseErr) {
+    ctx.log.warning('House committee roster enrichment degraded on joint committee', {
+      systemCode,
+      reason: houseErr.data?.reason,
+    });
+  }
+  if (senateErr) {
+    ctx.log.warning('Senate committee roster enrichment degraded on joint committee', {
+      systemCode,
+      reason: senateErr.data?.reason,
+    });
+  }
+
+  const houseMembers =
+    houseSettled.status === 'fulfilled' && houseSettled.value.members?.length
+      ? houseSettled.value.members
+      : undefined;
+  const senateMembers =
+    senateSettled.status === 'fulfilled' && senateSettled.value.members?.length
+      ? senateSettled.value.members
+      : undefined;
+
+  const combined = [...(houseMembers ?? []), ...(senateMembers ?? [])].sort(compareRosterMembers);
+  if (combined.length > 0) {
+    const houseAsOf =
+      houseMembers && houseSettled.status === 'fulfilled' ? houseSettled.value.asOf : undefined;
+    const senateAsOf =
+      senateMembers && senateSettled.status === 'fulfilled' ? senateSettled.value.asOf : undefined;
+    if (houseAsOf !== undefined || senateAsOf !== undefined) {
+      ctx.enrich({
+        membersAsOf: {
+          ...(houseAsOf !== undefined ? { house: houseAsOf } : {}),
+          ...(senateAsOf !== undefined ? { senate: senateAsOf } : {}),
+        },
+      });
+    }
+    if (houseErr) {
+      addNotice(ctx, `${degradedRosterClause('house', houseErr)}; returning Senate members only.`);
+    } else if (!houseMembers) {
+      addNotice(
+        ctx,
+        `Committee ${systemCode} is not listed in the current House Clerk committee roster; returning Senate members only.`,
+      );
+    }
+    if (senateErr) {
+      addNotice(ctx, `${degradedRosterClause('senate', senateErr)}; returning House members only.`);
+    } else if (!senateMembers) {
+      addNotice(
+        ctx,
+        `Committee ${systemCode} is not listed in the current Senate committee roster; returning House members only.`,
+      );
+    }
+    return { ...detail, committee: { ...committee, members: combined } };
+  }
+
+  if (houseErr && senateErr) {
+    addNotice(
+      ctx,
+      'House Clerk and Senate committee roster XML feeds were unavailable, so committee members were omitted.',
+    );
+  } else if (houseErr) {
+    addNotice(
+      ctx,
+      `${degradedRosterClause('house', houseErr)}, and committee ${systemCode} was not found in the current Senate committee roster, so committee members were omitted.`,
+    );
+  } else if (senateErr) {
+    addNotice(
+      ctx,
+      `${degradedRosterClause('senate', senateErr)}, and committee ${systemCode} was not found in the current House Clerk committee roster, so committee members were omitted.`,
+    );
+  } else {
+    addNotice(
+      ctx,
+      `Committee ${systemCode} was not found in the current House Clerk or Senate committee rosters, so member assignments were omitted.`,
+    );
+  }
+  return detail;
+}
 
 /** What a `committeeCode` value outside the code shape names among the roster rows in scope. */
 type CommitteeResolution =

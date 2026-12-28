@@ -17,6 +17,12 @@ import {
   useFakeClock,
 } from '../../../helpers/budget-fixtures.js';
 import { committeeListRoutes, losingRow } from '../../../helpers/committee-lists.js';
+import {
+  HOUSE_FIXTURE_XML,
+  HOUSE_TRUNCATED_TWO_RECORD_XML,
+  SENATE_FIXTURE_XML,
+  SENATE_UNAUTHORIZED_HTML,
+} from '../../../services/committee-membership/fixtures.js';
 
 vi.mock('@/services/congress-api/congress-api-service.js', () => ({
   getCongressApi: vi.fn(),
@@ -35,6 +41,13 @@ import {
   normalizeForMatch,
 } from '@/mcp-server/tools/definitions/committee-lookup.tool.js';
 import { invalidFilterErrorContract } from '@/mcp-server/tools/tool-helpers.js';
+import {
+  DEFAULT_HOUSE_ROSTER_URL,
+  DEFAULT_SENATE_ROSTER_URL,
+  getCommitteeMembership,
+  initCommitteeMembership,
+  ROSTER_ENRICHMENT_WAIT_MS,
+} from '@/services/committee-membership/committee-membership-service.js';
 import { getCongressApi } from '@/services/congress-api/congress-api-service.js';
 
 /** The real API client, for the cases where the call budget across chained requests is under test. */
@@ -79,6 +92,7 @@ describe('committeeLookupTool', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    initCommitteeMembership();
     vi.mocked(getCongressApi).mockReturnValue({ ...mockApi } as any);
   });
 
@@ -122,6 +136,34 @@ describe('committeeLookupTool', () => {
     const result = await committeeLookupTool.handler(input, ctx);
     expect(result.committee).toEqual({ name: 'Judiciary' });
     expect(mockApi.getCommittee).toHaveBeenCalledWith('house', 'hsju00', ctx);
+  });
+
+  it('returns historical committee detail without members, membersAsOf, or notice', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      mockApi.getCommittee.mockResolvedValue({
+        committee: {
+          systemCode: 'hsed00',
+          isCurrent: false,
+          type: 'Standing',
+          history: [{ officialName: 'Committee on Education and Labor' }],
+        },
+      });
+      const result = await runToolContract(committeeLookupTool, {
+        operation: 'get',
+        chamber: 'house',
+        committeeCode: 'hsed00',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      const sc = result.structuredContent as Record<string, unknown>;
+      expect((sc.committee as Record<string, unknown>).members).toBeUndefined();
+      expect(sc.membersAsOf).toBeUndefined();
+      expect(sc.notice).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('throws when get is missing chamber or committeeCode', async () => {
@@ -2030,6 +2072,7 @@ describe('committeeLookupTool', () => {
     }
 
     beforeEach(() => {
+      initCommitteeMembership();
       vi.mocked(getCongressApi).mockReturnValue(new CongressApiService());
     });
     afterEach(() => {
@@ -2089,23 +2132,39 @@ describe('committeeLookupTool', () => {
       detail(code, 'Indian Affairs Committee', current);
 
     it('prefers the sole verified current same-name match and reuses its detail', async () => {
+      const senateRosterRoute = '/legislative/LIS_MEMBER/cvc_member_data.xml';
       const { result, text, hits } = await call(
         { operation: 'get', committeeCode: 'indian affairs' },
         {
           [INDIAN_HISTORY_HOUSE]: indian('n80146651', false),
           [INDIAN_HISTORY_SENATE]: indian('n79043125', false),
           [INDIAN_CURRENT]: indian('slia00', true),
+          [senateRosterRoute]: new Response(SENATE_FIXTURE_XML, {
+            status: 200,
+            headers: { 'content-type': 'text/xml' },
+          }),
         },
       );
       expect(result.structuredContent).toMatchObject({
-        committee: { systemCode: 'slia00', isCurrent: true },
+        committee: {
+          systemCode: 'slia00',
+          isCurrent: true,
+          members: [
+            expect.objectContaining({ bioguideId: 'M001153', role: 'chair', chamber: 'senate' }),
+            expect.objectContaining({ bioguideId: 'H001082', chamber: 'senate' }),
+          ],
+        },
+        membersAsOf: { senate: '2026-12-28' },
       });
       expect(text).toContain('slia00');
+      expect(text).toContain('**Members (2):**');
+      expect(text).toContain('**Members as of:** Senate 2026-12-28');
       expect(hits).toEqual({
         ...CROSS_CHAMBER_HITS,
         [INDIAN_HISTORY_HOUSE]: 1,
         [INDIAN_HISTORY_SENATE]: 1,
         [INDIAN_CURRENT]: 1,
+        [senateRosterRoute]: 1,
       });
     });
 
@@ -2881,6 +2940,7 @@ describe('committeeLookupTool', () => {
     });
 
     beforeEach(() => {
+      initCommitteeMembership();
       vi.mocked(getCongressApi).mockReturnValue(new CongressApiService());
     });
     afterEach(() => {
@@ -3412,5 +3472,463 @@ describe('committee name matching up to the default request body limit', () => {
     };
     expect(await growthToBodyLimit(get)).toBeLessThan(256);
     expect(api.getCommittee).not.toHaveBeenCalled();
+  });
+});
+
+describe('committee roster enrichment (#167)', () => {
+  const mockApi = {
+    listCommittees: vi.fn(),
+    getCommittee: vi.fn(),
+    getCommitteeSubResource: vi.fn(),
+  };
+
+  function stubXmlFeeds(overrides?: {
+    house?: Response | (() => Response | Promise<Response>);
+    senate?: Response | (() => Response | Promise<Response>);
+  }) {
+    const calls = { house: 0, senate: 0 };
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target === DEFAULT_HOUSE_ROSTER_URL) {
+        calls.house++;
+        const reply = overrides?.house;
+        if (typeof reply === 'function') return reply();
+        if (reply) return reply.clone();
+        return new Response(HOUSE_FIXTURE_XML, {
+          status: 200,
+          headers: { 'content-type': 'text/xml' },
+        });
+      }
+      if (target === DEFAULT_SENATE_ROSTER_URL) {
+        calls.senate++;
+        const reply = overrides?.senate;
+        if (typeof reply === 'function') return reply();
+        if (reply) return reply.clone();
+        return new Response(SENATE_FIXTURE_XML, {
+          status: 200,
+          headers: { 'content-type': 'text/xml' },
+        });
+      }
+      throw new Error(`unexpected fetch URL: ${target} (aborted=${String(init?.signal?.aborted)})`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return { calls, fetchMock };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    initCommitteeMembership();
+    vi.mocked(getCongressApi).mockReturnValue({ ...mockApi } as any);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('enriches current House committee and subcommittee on both surfaces using House XML only', async () => {
+    const { calls } = stubXmlFeeds();
+    mockApi.getCommittee.mockResolvedValue({
+      committee: {
+        systemCode: 'hsju00',
+        isCurrent: true,
+        type: 'Standing',
+        history: [{ officialName: 'Committee on the Judiciary' }],
+      },
+    });
+
+    const result = await runToolContract(committeeLookupTool, {
+      operation: 'get',
+      committeeCode: 'hsju00',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(calls).toEqual({ house: 1, senate: 0 });
+    expect(result.structuredContent).toMatchObject({
+      committee: {
+        systemCode: 'hsju00',
+        members: [
+          {
+            bioguideId: 'J000289',
+            name: 'Jim Jordan',
+            party: 'R',
+            state: 'OH',
+            chamber: 'house',
+            rank: 1,
+            role: 'chair',
+          },
+          {
+            bioguideId: 'R000606',
+            name: 'Jamie Raskin',
+            party: 'D',
+            state: 'MD',
+            chamber: 'house',
+            rank: 1,
+            role: 'ranking member',
+          },
+          {
+            bioguideId: 'K000401',
+            name: 'Kevin Kiley',
+            party: 'I',
+            state: 'CA',
+            chamber: 'house',
+            rank: 14,
+          },
+        ],
+      },
+      membersAsOf: { house: '2026-12-03' },
+    });
+    const text = contentText(result);
+    expect(text).toContain('**Members (3):**');
+    expect(text).toContain('Jim Jordan (R-OH, house, ID: J000289, rank 1, chair)');
+    expect(text).toContain('Jamie Raskin (D-MD, house, ID: R000606, rank 1, ranking member)');
+    expect(text).toContain('**Members as of:** House 2026-12-03');
+
+    // House select subcommittee (`hlig01`) hits the cached House XML with 0 additional fetches
+    mockApi.getCommittee.mockResolvedValue({
+      committee: {
+        systemCode: 'hlig01',
+        isCurrent: true,
+        type: 'Subcommittee',
+        parent: { systemCode: 'hlig00' },
+        history: [{ officialName: 'Central Intelligence Agency Subcommittee' }],
+      },
+    });
+    const subResult = await runToolContract(committeeLookupTool, {
+      operation: 'get',
+      committeeCode: 'hlig01',
+    });
+    expect(subResult.isError).toBeFalsy();
+    expect(calls).toEqual({ house: 1, senate: 0 });
+    expect(subResult.structuredContent).toMatchObject({
+      committee: {
+        members: [
+          expect.objectContaining({ bioguideId: 'F000466', role: 'chair', rank: 1 }),
+          expect.objectContaining({ bioguideId: 'L000585', role: 'vice chair', rank: 2 }),
+          expect.objectContaining({ bioguideId: 'C001091', rank: 2 }),
+        ],
+      },
+      membersAsOf: { house: '2026-12-03' },
+    });
+  });
+
+  it('enriches current full Senate committee including co-chairs using Senate XML only', async () => {
+    const { calls } = stubXmlFeeds();
+    mockApi.getCommittee.mockResolvedValue({
+      committee: {
+        systemCode: 'scnc00',
+        isCurrent: true,
+        type: 'Other',
+        history: [
+          { officialName: 'United States Senate Caucus on International Narcotics Control' },
+        ],
+      },
+    });
+
+    const result = await runToolContract(committeeLookupTool, {
+      operation: 'get',
+      committeeCode: 'scnc00',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(calls).toEqual({ house: 0, senate: 1 });
+    const sc = result.structuredContent as {
+      committee: { members: Array<{ bioguideId: string; role?: string }> };
+      membersAsOf: { senate?: string };
+    };
+    expect(sc.membersAsOf).toEqual({ senate: '2026-12-28' });
+    expect(sc.committee.members.filter((m) => m.role === 'chair').map((m) => m.bioguideId)).toEqual(
+      ['C001056', 'W000802'],
+    );
+    expect(contentText(result)).toContain('**Members as of:** Senate 2026-12-28');
+  });
+
+  it('fetches both feeds concurrently for full Joint committees and handles partial feeds (jcse00 and feed failure)', async () => {
+    const { calls } = stubXmlFeeds();
+    mockApi.getCommittee.mockResolvedValue({
+      committee: {
+        systemCode: 'jsec00',
+        isCurrent: true,
+        type: 'Joint',
+        history: [{ officialName: 'Joint Economic Committee' }],
+      },
+    });
+
+    const fullJoint = await runToolContract(committeeLookupTool, {
+      operation: 'get',
+      committeeCode: 'jsec00',
+    });
+    expect(fullJoint.isError).toBeFalsy();
+    expect(calls).toEqual({ house: 1, senate: 1 });
+    expect(fullJoint.structuredContent).toMatchObject({
+      committee: {
+        members: [
+          expect.objectContaining({ bioguideId: 'S001183', chamber: 'house', role: 'chair' }),
+          expect.objectContaining({
+            bioguideId: 'H001076',
+            chamber: 'senate',
+            role: 'ranking member',
+          }),
+          expect.objectContaining({ bioguideId: 'B001292', chamber: 'house', rank: 7 }),
+          expect.objectContaining({ bioguideId: 'K000367', chamber: 'senate' }),
+        ],
+      },
+      membersAsOf: { house: '2026-12-03', senate: '2026-12-28' },
+    });
+    expect(contentText(fullJoint)).toContain(
+      '**Members as of:** House 2026-12-03, Senate 2026-12-28',
+    );
+
+    // `jcse00` is absent from House XML, present in Senate XML -> partial members + senate asOf + notice
+    mockApi.getCommittee.mockResolvedValue({
+      committee: {
+        systemCode: 'jcse00',
+        isCurrent: true,
+        type: 'Commission or Caucus',
+        history: [{ officialName: 'Commission on Security and Cooperation in Europe' }],
+      },
+    });
+    const jcse = await runToolContract(committeeLookupTool, {
+      operation: 'get',
+      committeeCode: 'jcse00',
+    });
+    expect(jcse.isError).toBeFalsy();
+    expect(jcse.structuredContent).toMatchObject({
+      committee: {
+        members: [
+          expect.objectContaining({ bioguideId: 'B001236', chamber: 'senate' }),
+          expect.objectContaining({ bioguideId: 'W000802', chamber: 'senate' }),
+        ],
+      },
+      membersAsOf: { senate: '2026-12-28' },
+      notice: expect.stringContaining('not listed in the current House Clerk committee roster'),
+    });
+    expect(contentText(jcse)).toContain('**Members as of:** Senate 2026-12-28');
+
+    // Joint committee when Senate feed fails 403 -> House members only + house asOf + notice
+    initCommitteeMembership();
+    stubXmlFeeds({
+      senate: new Response(SENATE_UNAUTHORIZED_HTML, {
+        status: 403,
+        headers: { 'content-type': 'text/html' },
+      }),
+    });
+    mockApi.getCommittee.mockResolvedValue({
+      committee: {
+        systemCode: 'jsec00',
+        isCurrent: true,
+        type: 'Joint',
+        history: [{ officialName: 'Joint Economic Committee' }],
+      },
+    });
+    const partialFail = await runToolContract(committeeLookupTool, {
+      operation: 'get',
+      committeeCode: 'jsec00',
+    });
+    expect(partialFail.isError).toBeFalsy();
+    expect(partialFail.structuredContent).toMatchObject({
+      committee: {
+        members: [
+          expect.objectContaining({ bioguideId: 'S001183', chamber: 'house' }),
+          expect.objectContaining({ bioguideId: 'B001292', chamber: 'house' }),
+        ],
+      },
+      membersAsOf: { house: '2026-12-03' },
+      notice: expect.stringContaining('returning House members only'),
+    });
+
+    // Joint committee absent from BOTH feeds -> omit members and emit notice
+    initCommitteeMembership();
+    stubXmlFeeds();
+    mockApi.getCommittee.mockResolvedValue({
+      committee: {
+        systemCode: 'jszz00',
+        isCurrent: true,
+        type: 'Joint',
+        history: [{ officialName: 'Unlisted Joint Committee' }],
+      },
+    });
+    const neither = await runToolContract(committeeLookupTool, {
+      operation: 'get',
+      committeeCode: 'jszz00',
+    });
+    expect(neither.isError).toBeFalsy();
+    const neitherSc = neither.structuredContent as Record<string, unknown>;
+    expect((neitherSc.committee as Record<string, unknown>).members).toBeUndefined();
+    expect(neitherSc.membersAsOf).toBeUndefined();
+    expect(neitherSc.notice).toContain('House Clerk or Senate committee rosters');
+  });
+
+  it('makes zero XML requests and emits a scope notice for current Senate and Joint subcommittees', async () => {
+    const { calls } = stubXmlFeeds();
+
+    // Senate subcommittee (`type: 'Subcommittee'`)
+    mockApi.getCommittee.mockResolvedValue({
+      committee: {
+        systemCode: 'ssju04',
+        isCurrent: true,
+        type: 'Subcommittee',
+        parent: { systemCode: 'ssju00' },
+        history: [{ officialName: 'Subcommittee on the Constitution' }],
+      },
+    });
+    const senateSub = await runToolContract(committeeLookupTool, {
+      operation: 'get',
+      committeeCode: 'ssju04',
+    });
+    expect(senateSub.isError).toBeFalsy();
+    expect(calls).toEqual({ house: 0, senate: 0 });
+    expect((senateSub.structuredContent as Record<string, unknown>).membersAsOf).toBeUndefined();
+    expect((senateSub.structuredContent as { notice?: string }).notice).toContain(
+      'Senate subcommittees',
+    );
+    expect(contentText(senateSub)).toContain('full committees only');
+
+    // Joint subcommittee (`type: 'Joint'` with `parent` set)
+    mockApi.getCommittee.mockResolvedValue({
+      committee: {
+        systemCode: 'jsec01',
+        isCurrent: true,
+        type: 'Joint',
+        parent: { systemCode: 'jsec00' },
+        history: [{ officialName: 'International Economic Policy Subcommittee' }],
+      },
+    });
+    const jointSub = await runToolContract(committeeLookupTool, {
+      operation: 'get',
+      committeeCode: 'jsec01',
+    });
+    expect(jointSub.isError).toBeFalsy();
+    expect(calls).toEqual({ house: 0, senate: 0 });
+    expect((jointSub.structuredContent as { notice?: string }).notice).toContain(
+      'Joint subcommittees',
+    );
+  });
+
+  it('uses the resolved chamber when readCommittee falls back from a prefix chamber to the roster chamber', async () => {
+    const { calls } = stubXmlFeeds();
+    // `jsat00` prefix is 'j' (joint), 404s in joint, roster lists it in senate -> reads Senate XML only
+    mockApi.listCommittees.mockResolvedValue({
+      data: [{ systemCode: 'jsat00', name: 'Joint Atomic Energy', chamber: 'Senate' }],
+      pagination: { count: 1, nextOffset: null },
+    });
+    mockApi.getCommittee.mockImplementation(async (chamber: string) => {
+      if (chamber === 'joint') {
+        const { notFound } = await import('@cyanheads/mcp-ts-core/errors');
+        throw notFound('not in joint');
+      }
+      return {
+        committee: {
+          systemCode: 'ssju00',
+          isCurrent: true,
+          type: 'Standing',
+          history: [{ officialName: 'Committee on the Judiciary' }],
+        },
+      };
+    });
+
+    const result = await runToolContract(committeeLookupTool, {
+      operation: 'get',
+      committeeCode: 'jsat00',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(calls).toEqual({ house: 0, senate: 1 });
+    expect(result.structuredContent).toMatchObject({
+      membersAsOf: { senate: '2026-12-28' },
+    });
+  });
+
+  it('degrades with notice on truncated XML and 5 s wait timeout, and propagates caller abort and programmer errors', async () => {
+    // 1. Truncated XML degrades with notice
+    stubXmlFeeds({
+      house: new Response(HOUSE_TRUNCATED_TWO_RECORD_XML, {
+        status: 200,
+        headers: { 'content-type': 'text/xml' },
+      }),
+    });
+    mockApi.getCommittee.mockResolvedValue({
+      committee: {
+        systemCode: 'hsju00',
+        isCurrent: true,
+        type: 'Standing',
+        history: [{ officialName: 'Committee on the Judiciary' }],
+      },
+    });
+    const truncated = await runToolContract(committeeLookupTool, {
+      operation: 'get',
+      committeeCode: 'hsju00',
+    });
+    expect(truncated.isError).toBeFalsy();
+    expect(
+      (
+        (truncated.structuredContent as Record<string, unknown>).committee as Record<
+          string,
+          unknown
+        >
+      ).members,
+    ).toBeUndefined();
+    expect((truncated.structuredContent as { notice?: string }).notice).toContain(
+      'House Clerk committee roster XML was unavailable',
+    );
+
+    // 2. 5 s enrichment wait expiry degrades cleanly
+    initCommitteeMembership();
+    useFakeClock();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (url, init) =>
+          new Promise((_r, reject) => {
+            const s = init?.signal;
+            s?.addEventListener('abort', () => reject(s.reason), { once: true });
+            void url;
+          }),
+      ),
+    );
+    const timedOutCall = track(
+      runToolContract(committeeLookupTool, { operation: 'get', committeeCode: 'hsju00' }),
+    );
+    await vi.advanceTimersByTimeAsync(ROSTER_ENRICHMENT_WAIT_MS);
+    await timedOutCall.done;
+    vi.useRealTimers();
+    expect(timedOutCall.state.value?.isError).toBeFalsy();
+    expect(
+      (timedOutCall.state.value?.structuredContent as { notice?: string } | undefined)?.notice,
+    ).toContain('did not arrive in time');
+
+    // 3. Caller abort propagates as RequestCancelled
+    initCommitteeMembership();
+    const controller = new AbortController();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string | URL, init?: RequestInit) => {
+        queueMicrotask(() => controller.abort());
+        return new Promise<Response>((_r, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+      }),
+    );
+    const aborted = await runToolContract(
+      committeeLookupTool,
+      { operation: 'get', committeeCode: 'hsju00' },
+      { context: { signal: controller.signal } },
+    );
+    expect(aborted.isError).toBe(true);
+    expect(aborted.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+
+    // 4. Programmer error propagates instead of silently degrading
+    initCommitteeMembership();
+    vi.spyOn(getCommitteeMembership(), 'getCommitteeMembers').mockRejectedValue(
+      new TypeError('unexpected internal bug'),
+    );
+    const ctx = createMockContext({ errors: committeeLookupTool.errors });
+    await expect(
+      committeeLookupTool.handler(
+        committeeLookupTool.input.parse({ operation: 'get', committeeCode: 'hsju00' }),
+        ctx,
+      ),
+    ).rejects.toThrow(TypeError);
   });
 });

@@ -1,7 +1,7 @@
 /**
  * @fileoverview One time budget for every upstream request a tool call or
  * resource read makes, shared by `CongressApiService`, `SenateVoteService`,
- * `CongressDocumentsService`, and `GovInfoService`.
+ * `CommitteeMembershipService`, `CongressDocumentsService`, and `GovInfoService`.
  *
  * MCP SDK clients give up on a request after 60 seconds by default. A call can
  * chain several upstream requests — a lookup before a document fetch, a roster
@@ -47,6 +47,28 @@ export const CALL_BUDGET_MS = 50_000;
 
 /** Declared once in `congressErrorContracts`, which every tool carries. */
 const UPSTREAM_TIMEOUT = 'upstream_timeout';
+
+/**
+ * Remaining milliseconds in `call`'s upstream budget, capped at
+ * {@link CALL_BUDGET_MS} so a clock step backwards cannot hand a request more,
+ * or `undefined` when unbudgeted.
+ */
+export function remainingBudgetMs(call: Context | undefined): number | undefined {
+  if (call === undefined) return;
+  return Math.min(Date.parse(call.timestamp) + CALL_BUDGET_MS - Date.now(), CALL_BUDGET_MS);
+}
+
+/**
+ * Read the finite, non-negative numeric `retryAfter` (whole seconds) that
+ * `@cyanheads/mcp-ts-core` HTTP helpers place on `error.data`, or `undefined`
+ * when absent or invalid. Services spread this onto rewrapped transient and
+ * 429 errors so `withRetry` and `toolResult` honor upstream `Retry-After`.
+ */
+export function readRetryAfter(error: unknown): number | undefined {
+  if (!(error instanceof McpError)) return;
+  const value = error.data?.retryAfter;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
 
 /** What one attempt gets: the signal to thread into its I/O and its clamped timeout. */
 export interface BudgetedAttempt {
@@ -101,9 +123,9 @@ export async function withCallBudget<T>(
     return fn({ signal, timeoutMs: Math.min(attemptTimeoutMs, remainingMs) });
   };
 
-  if (call === undefined) return withRetry(run, retry);
+  const remainingMs = remainingBudgetMs(call);
+  if (remainingMs === undefined) return withRetry(run, retry);
 
-  const remainingMs = Date.parse(call.timestamp) + CALL_BUDGET_MS - Date.now();
   if (!(remainingMs > 0)) {
     if (retry.signal?.aborted) {
       throw requestCancelled(`${upstream} was not asked for ${request}: the call was cancelled.`);
@@ -112,8 +134,7 @@ export async function withCallBudget<T>(
   }
 
   try {
-    /** Capped at the budget so a clock step backwards cannot hand a request more. */
-    return await withRetry(run, { ...retry, deadlineMs: Math.min(remainingMs, CALL_BUDGET_MS) });
+    return await withRetry(run, { ...retry, deadlineMs: remainingMs });
   } catch (error) {
     /**
      * The clock usually ends a clamped attempt through its signal, which

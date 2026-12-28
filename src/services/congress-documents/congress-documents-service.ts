@@ -44,7 +44,7 @@ import {
   fetchWithTimeout,
   requestContextService,
 } from '@cyanheads/mcp-ts-core/utils';
-import { type BudgetedAttempt, withCallBudget } from '@/services/call-budget.js';
+import { type BudgetedAttempt, readRetryAfter, withCallBudget } from '@/services/call-budget.js';
 import { type BodyCapture, DocumentBodyCache } from './document-body-cache.js';
 import { createStreamingExtractor, type ExtractedWindow } from './extract-text-stream.js';
 import type { DocumentContent, DocumentSearchMiss, FetchDocumentParams } from './types.js';
@@ -285,11 +285,13 @@ export class CongressDocumentsService {
         { cause: error },
       );
     }
+    const retryAfter = readRetryAfter(error);
     /** Keep the document-specific message; the framework redacts the cause's URL. */
     return serviceUnavailable(
       'Unable to retrieve the document from Congress.gov.',
       {
         reason: DOCUMENT_FETCH_FAILED,
+        ...(retryAfter === undefined ? {} : { retryAfter }),
         ...(error.data?.retryable === false ? { retryable: false } : {}),
       },
       { cause: error },

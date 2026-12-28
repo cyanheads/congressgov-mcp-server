@@ -1253,3 +1253,155 @@ describe('bill action roll vote pointer rendering (issue #102)', () => {
     expect(text).not.toContain('House Roll Vote');
   });
 });
+
+describe('formatCommittees and formatMembers detail characterization (#167)', () => {
+  it('renders committee detail without a Members section when members is absent', () => {
+    const text = textOf(
+      formatCommittees({
+        committee: {
+          systemCode: 'hsju00',
+          isCurrent: false,
+          type: 'Standing',
+          history: [{ officialName: 'Committee on the Judiciary' }],
+        },
+      }),
+    );
+    expect(text).toContain('# Committee on the Judiciary');
+    expect(text).toContain('**systemCode:** hsju00');
+    expect(text).not.toContain('**Members');
+  });
+
+  it('renders member detail without a Committees section when committees is absent', () => {
+    const text = textOf(
+      formatMembers({
+        member: {
+          bioguideId: 'O000167',
+          directOrderName: 'Barack Obama',
+          state: 'Illinois',
+          currentMember: false,
+          terms: [{ chamber: 'Senate', startYear: 2005, endYear: 2008 }],
+        },
+      }),
+    );
+    expect(text).toContain('# Barack Obama');
+    expect(text).toContain('**ID:** O000167');
+    expect(text).toContain('**Currently Serving:** false');
+    expect(text).not.toContain('**Committees');
+  });
+});
+
+describe('formatCommittees — committee.members rendering (#167)', () => {
+  it('renders committee members with role, rank, chamber, party, state, bioguideId, escaping, and unnamed fields', () => {
+    const text = textOf(
+      formatCommittees({
+        committee: {
+          systemCode: 'jsec00',
+          isCurrent: true,
+          type: 'Joint',
+          history: [{ officialName: 'Joint Economic Committee' }],
+          members: [
+            {
+              bioguideId: 'S001183',
+              name: 'David Schweikert',
+              party: 'R',
+              state: 'AZ',
+              chamber: 'house',
+              rank: 1,
+              role: 'chair',
+            },
+            {
+              bioguideId: 'H001076',
+              name: 'Margaret *Wood* [Hassan]',
+              party: 'D',
+              state: 'NH',
+              chamber: 'senate',
+              role: 'ranking member',
+              note: 'seniority tie',
+            },
+            {
+              bioguideId: 'A000375',
+              name: 'Jodey C. Arrington',
+              party: 'R',
+              state: 'TX',
+              chamber: 'house',
+              rank: 2,
+            },
+          ],
+        },
+      }),
+    );
+    expect(text).toContain('# Joint Economic Committee');
+    expect(text).toContain('**Members (3):**');
+    expect(text).toContain('- David Schweikert (R-AZ, house, ID: S001183, rank 1, chair)');
+    expect(text).toContain(
+      '- Margaret \\*Wood\\* \\[Hassan\\] (D-NH, senate, ID: H001076, ranking member) — note: seniority tie',
+    );
+    expect(text).toContain('- Jodey C. Arrington (R-TX, house, ID: A000375, rank 2)');
+    expect(text).not.toContain('**members** (3):');
+  });
+
+  it('renders an explicit empty Members section when members is []', () => {
+    const text = textOf(
+      formatCommittees({
+        committee: {
+          systemCode: 'hsju00',
+          isCurrent: true,
+          history: [{ officialName: 'Committee on the Judiciary' }],
+          members: [],
+        },
+      }),
+    );
+    expect(text).toContain('**Members (0):** None');
+  });
+});
+
+describe('formatMembers — member.committees rendering (#167)', () => {
+  it('renders committees and House subcommittees with parentSystemCode, rank, role, escaping, and unnamed fields', () => {
+    const text = textOf(
+      formatMembers({
+        member: {
+          bioguideId: 'F000466',
+          directOrderName: 'Brian K. Fitzpatrick',
+          state: 'Pennsylvania',
+          currentMember: true,
+          committees: [
+            {
+              systemCode: 'hlig00',
+              name: 'Permanent Select Committee on *Intelligence*',
+              rank: 2,
+            },
+            {
+              systemCode: 'hlig01',
+              name: 'Central Intelligence Agency',
+              parentSystemCode: 'hlig00',
+              rank: 1,
+              role: 'chair',
+              extraNote: 'subcommittee lead',
+            },
+          ],
+        },
+      }),
+    );
+    expect(text).toContain('**Committees (2):**');
+    expect(text).toContain('- Permanent Select Committee on \\*Intelligence\\* (hlig00, rank 2)');
+    expect(text).toContain(
+      '- Central Intelligence Agency (hlig01, parent: hlig00, rank 1, chair) — extraNote: subcommittee lead',
+    );
+    expect(text).not.toContain('**committees** (2):');
+  });
+
+  it('renders an explicit empty Committees section when an in-roster member has committees: []', () => {
+    const text = textOf(
+      formatMembers({
+        member: {
+          bioguideId: 'P000197',
+          directOrderName: 'Nancy Pelosi',
+          state: 'California',
+          currentMember: true,
+          committees: [],
+        },
+      }),
+    );
+    expect(text).toContain('**Committees (0):** None');
+  });
+});

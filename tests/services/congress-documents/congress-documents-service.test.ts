@@ -1025,6 +1025,33 @@ describe('CongressDocumentsService', () => {
       expect(mockFetch).toHaveBeenCalledTimes(2);
     });
 
+    it('honors Retry-After on a transient 503 and fails fast with retryAfter when it outlasts the remaining budget', async () => {
+      mockFetch
+        .mockResolvedValueOnce(retryAfterResponse(503, 10))
+        .mockImplementationOnce(() => Promise.resolve(streamedResponse(preDoc('After wait.'))));
+      const start = Date.now();
+      const call = track(service.fetchDocument(window, createMockContext()));
+      await vi.advanceTimersByTimeAsync(CLIENT_TIMEOUT_MS);
+      expect(call.state.error).toBeUndefined();
+      expect(call.state.value?.text).toBe('After wait.');
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect((call.state.settledAt as number) - start).toBe(10_000);
+
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValueOnce(retryAfterResponse(503, 30));
+      const ctx = createMockContext();
+      const budgetStart = Date.now();
+      await vi.advanceTimersByTimeAsync(25_000);
+      const fastFail = track(service.fetchDocument(window, ctx));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fastFail.state.settledAt).toBe(budgetStart + 25_000);
+      expect(fastFail.state.error).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'document_fetch_failed', retryAfter: 30 },
+      });
+      expect(mockFetch).toHaveBeenCalledOnce();
+    });
+
     it.each([
       ['headers never arrive', () => stalledHeadersFetch],
       ['the body stalls after its headers', () => stalledBodyFetch(preDoc('SEC. 1.'))],

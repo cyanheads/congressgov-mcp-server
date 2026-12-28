@@ -1,9 +1,9 @@
 /**
- * @fileoverview GovInfo `CHRG` collection client for printed hearing titles and
- * issue dates. Kept isolated from `CongressApiService` so GovInfo calls never
- * spend Congress.gov's rate-limit bucket, while reusing `CONGRESS_API_KEY` via
- * the `X-Api-Key` header only and sharing each call's 50-second budget
- * (`call-budget.ts`).
+ * @fileoverview GovInfo client for printed hearing titles (`GET /collections/CHRG`)
+ * and full-text congressional document search (`POST /search`). Kept isolated from
+ * `CongressApiService` so GovInfo calls never spend Congress.gov's rate-limit
+ * bucket, while reusing `CONGRESS_API_KEY` via the `X-Api-Key` header only and
+ * sharing each call's 50-second budget (`call-budget.ts`).
  *
  * Each congress's `CHRG` listing is walked once via cursor pagination
  * (`pageSize=1000`, `offsetMark=*`), parsed into a `jacketNumber -> metadata`
@@ -11,6 +11,10 @@
  * for the same congress share one in-flight load whose `AbortController` fires
  * only when its last waiter leaves; every returned map is cloned so caller
  * mutations cannot corrupt cached entries.
+ *
+ * `searchDocuments` posts translated queries to `POST /search` with explicit
+ * `sorts`, `resultLevel: 'default'`, opaque cursor validation, and parsed
+ * Congress.gov chaining identifiers.
  *
  * @module services/govinfo/govinfo-service
  */
@@ -33,11 +37,25 @@ import {
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
-import { CALL_BUDGET_MS, type CallBudgetOptions, withCallBudget } from '@/services/call-budget.js';
+import {
+  CALL_BUDGET_MS,
+  type CallBudgetOptions,
+  readRetryAfter,
+  remainingBudgetMs,
+  withCallBudget,
+} from '@/services/call-budget.js';
+import {
+  buildGovInfoSearchRequest,
+  encodeSearchCursor,
+  type GovInfoSearchHitIdentifiers,
+  type GovInfoSearchRequestParams,
+  parseGovInfoHitIdentifiers,
+} from '@/services/govinfo/search-query.js';
 import { ordinal } from '@/utils/congress-calendar.js';
 
 const DEFAULT_BASE_URL = 'https://api.govinfo.gov';
 const COLLECTION_PATH = '/collections/CHRG/1970-01-01T00:00:00Z';
+const SEARCH_PATH = '/search';
 const PAGE_SIZE = 1000;
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const ATTEMPT_TIMEOUT_MS = 10_000;
@@ -69,14 +87,45 @@ const RATE_LIMITED_RECOVERY = {
   hint: 'Follow Retry-After when supplied; otherwise wait and reduce request frequency. GovInfo enforces a separate quota from Congress.gov (DEMO_KEY allows 10 requests/hour; valid upstream response headers govern registered keys, documented up to 36,000/hour for GovInfo keys).',
 } as const;
 
-const UPSTREAM_ERROR_RECOVERY = {
+const HEARING_UPSTREAM_ERROR_RECOVERY = {
   hint: 'Retry after a short delay; GovInfo may be temporarily degraded. Omit filter to browse un-enriched Congress.gov hearing rows.',
 } as const;
+
+const SEARCH_UPSTREAM_ERROR_RECOVERY = {
+  hint: 'Retry after a short delay; GovInfo search may be temporarily degraded. Narrow the query or collection filter, or browse Congress.gov directly with congressgov_bill_lookup, congressgov_daily_record, congressgov_committee_reports, or congressgov_hearings.',
+} as const;
+
+type RecoveryHint = { readonly hint: string };
 
 /** Metadata attached to a matching Congress.gov printed hearing list row. */
 export interface GovInfoHearingMeta {
   dateIssued?: string;
   title?: string;
+}
+
+/** One matched legislative document returned by {@link GovInfoService.searchDocuments}. */
+export interface GovInfoSearchHit extends GovInfoSearchHitIdentifiers {
+  collectionCode: string;
+  dateIssued?: string;
+  granuleId?: string;
+  packageId: string;
+  title?: string;
+}
+
+/** Paginated result returned by {@link GovInfoService.searchDocuments}. */
+export interface GovInfoSearchResult {
+  data: GovInfoSearchHit[];
+  pagination: {
+    count: number;
+    nextCursor?: string;
+  };
+}
+
+/** Raw parsed page returned by GovInfo `POST /search`. */
+interface SearchPage {
+  readonly count: number;
+  readonly offsetMark: string | null;
+  readonly results: readonly Record<string, unknown>[];
 }
 
 /** Options controlling how long one caller waits on a GovInfo load. */
@@ -176,7 +225,8 @@ export class GovInfoService {
       throw enrichmentWaitExpired(congress, maxWaitMs);
     }
 
-    if (ctx !== undefined && !(Date.parse(ctx.timestamp) + CALL_BUDGET_MS - Date.now() > 0)) {
+    const remainingMs = remainingBudgetMs(ctx);
+    if (remainingMs !== undefined && !(remainingMs > 0)) {
       await withCallBudget(
         async () => undefined,
         this.waitBudgetOptions(congress, ctx, waitSignal),
@@ -186,6 +236,109 @@ export class GovInfoService {
     const load = this.loads.get(congress) ?? this.startLoad(congress);
     const data = await this.waitFor(load, congress, ctx, waitSignal, maxWaitMs);
     return cloneTitleMap(data);
+  }
+
+  /**
+   * Full-text search across GovInfo's `BILLS`, `CREC`, `CRPT`, and `CHRG`
+   * collections via `POST /search`. Validates and translates the query, date
+   * bounds, and opaque cursor before issuing any upstream HTTP request.
+   */
+  async searchDocuments(
+    params: GovInfoSearchRequestParams,
+    ctx?: Context,
+  ): Promise<GovInfoSearchResult> {
+    if (ctx?.signal?.aborted) {
+      throw requestCancelled('The GovInfo document search was cancelled.');
+    }
+
+    const request = buildGovInfoSearchRequest(params);
+    const url = new URL(`${this.baseUrl}${SEARCH_PATH}`);
+    const body = JSON.stringify({
+      query: request.govinfoQuery,
+      pageSize: request.pageSize,
+      offsetMark: request.offsetMark,
+      resultLevel: 'default',
+      sorts:
+        request.sort === 'newest'
+          ? [{ field: 'publishdate', sortOrder: 'DESC' }]
+          : [{ field: 'score', sortOrder: 'DESC' }],
+    });
+
+    const operation = 'GovInfoService POST /search';
+    const context = this.requestContext(ctx, operation);
+    const page = await withCallBudget(
+      async (attempt) => {
+        let text: string;
+        try {
+          /** Reject 3xx redirects so `X-Api-Key` can never follow a hop to another origin. */
+          const response = await fetchWithTimeout(url, attempt.timeoutMs, context, {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+              'X-Api-Key': this.apiKey,
+            },
+            body,
+            redirect: 'error',
+            signal: attempt.signal,
+          });
+          text = await response.text();
+        } catch (error) {
+          if (error instanceof McpError && error.code === JsonRpcErrorCode.RequestCancelled) {
+            throw error;
+          }
+          if (ctx?.signal?.aborted) {
+            throw requestCancelled('The GovInfo document search was cancelled.', undefined, {
+              cause: error,
+            });
+          }
+          if (attempt.signal.aborted) {
+            throw error;
+          }
+          throw classifyGovInfoError(error, SEARCH_UPSTREAM_ERROR_RECOVERY, attempt.timeoutMs);
+        }
+        return parseSearchPage(text);
+      },
+      {
+        call: ctx,
+        attemptTimeoutMs: ATTEMPT_TIMEOUT_MS,
+        upstream: 'GovInfo',
+        request: 'the document search',
+        recovery: SEARCH_UPSTREAM_ERROR_RECOVERY,
+        operation,
+        context,
+        maxRetries: MAX_ATTEMPTS - 1,
+        baseDelayMs: BASE_BACKOFF_MS,
+        ...(ctx?.signal ? { signal: ctx.signal } : {}),
+        isTransient: (error: unknown) =>
+          !(error instanceof McpError && error.code === JsonRpcErrorCode.RateLimited) &&
+          defaultIsTransient(error),
+      },
+    );
+
+    const data: GovInfoSearchHit[] = page.results.map((row) => toSearchHit(row));
+    const seen = request.priorSeen + data.length;
+    const hasNext =
+      page.offsetMark !== null &&
+      page.offsetMark !== request.offsetMark &&
+      data.length > 0 &&
+      data.length >= request.pageSize &&
+      seen < page.count;
+    const nextCursor = hasNext
+      ? encodeSearchCursor({
+          offsetMark: page.offsetMark as string,
+          fingerprint: request.fingerprint,
+          seen,
+        })
+      : undefined;
+
+    return {
+      data,
+      pagination: {
+        count: page.count,
+        ...(nextCursor !== undefined ? { nextCursor } : {}),
+      },
+    };
   }
 
   private startLoad(congress: number): SharedLoad {
@@ -252,7 +405,7 @@ export class GovInfoService {
       attemptTimeoutMs: CALL_BUDGET_MS,
       upstream: 'GovInfo',
       request: `the hearing titles for the ${ordinal(congress)} Congress`,
-      recovery: UPSTREAM_ERROR_RECOVERY,
+      recovery: HEARING_UPSTREAM_ERROR_RECOVERY,
       operation,
       context: this.requestContext(ctx, operation),
       maxRetries: 0,
@@ -377,7 +530,11 @@ export class GovInfoService {
     try {
       parsed = new URL(nextPage);
     } catch (error) {
-      throw invalidGovInfoResponse('GovInfo returned a malformed nextPage link.', { cause: error });
+      throw invalidGovInfoResponse(
+        'GovInfo returned a malformed nextPage link.',
+        HEARING_UPSTREAM_ERROR_RECOVERY,
+        { cause: error },
+      );
     }
     if (parsed.origin !== this.origin) {
       throw invalidGovInfoResponse(
@@ -414,7 +571,7 @@ export class GovInfoService {
           ) {
             throw error;
           }
-          throw classifyGovInfoError(error);
+          throw classifyGovInfoError(error, HEARING_UPSTREAM_ERROR_RECOVERY, ATTEMPT_TIMEOUT_MS);
         }
         return parseCollectionPage(text);
       },
@@ -443,25 +600,32 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function invalidGovInfoResponse(message: string, options?: { cause: unknown }): McpError {
+function invalidGovInfoResponse(
+  message: string,
+  recovery: RecoveryHint = HEARING_UPSTREAM_ERROR_RECOVERY,
+  options?: { cause: unknown },
+): McpError {
   return serviceUnavailable(
     message,
-    { reason: 'upstream_error', retryable: false, recovery: UPSTREAM_ERROR_RECOVERY },
+    { reason: 'upstream_error', retryable: false, recovery },
     options,
   );
 }
 
-function parseCollectionPage(text: string): CollectionPage {
+function parseGovInfoJson(text: string, recovery: RecoveryHint): unknown {
   const trimmed = text.trim();
   if (!trimmed || HTML_RESPONSE_RE.test(trimmed)) {
-    throw invalidGovInfoResponse('GovInfo returned invalid JSON.');
+    throw invalidGovInfoResponse('GovInfo returned invalid JSON.', recovery);
   }
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed);
+    return JSON.parse(trimmed);
   } catch (error) {
-    throw invalidGovInfoResponse('GovInfo returned invalid JSON.', { cause: error });
+    throw invalidGovInfoResponse('GovInfo returned invalid JSON.', recovery, { cause: error });
   }
+}
+
+function parseCollectionPage(text: string): CollectionPage {
+  const parsed = parseGovInfoJson(text, HEARING_UPSTREAM_ERROR_RECOVERY);
   if (
     !isPlainRecord(parsed) ||
     !Array.isArray(parsed.packages) ||
@@ -474,6 +638,62 @@ function parseCollectionPage(text: string): CollectionPage {
     throw invalidGovInfoResponse('GovInfo returned an unexpected nextPage value.');
   }
   return { packages: parsed.packages, nextPage };
+}
+
+function parseSearchPage(text: string): SearchPage {
+  const parsed = parseGovInfoJson(text, SEARCH_UPSTREAM_ERROR_RECOVERY);
+  if (
+    !isPlainRecord(parsed) ||
+    typeof parsed.count !== 'number' ||
+    !Number.isSafeInteger(parsed.count) ||
+    parsed.count < 0 ||
+    !Array.isArray(parsed.results) ||
+    !parsed.results.every(isPlainRecord)
+  ) {
+    throw invalidGovInfoResponse(
+      'GovInfo returned an unexpected document search response.',
+      SEARCH_UPSTREAM_ERROR_RECOVERY,
+    );
+  }
+  const rawMark = parsed.offsetMark;
+  if (rawMark !== undefined && rawMark !== null && typeof rawMark !== 'string') {
+    throw invalidGovInfoResponse(
+      'GovInfo returned an unexpected offsetMark value.',
+      SEARCH_UPSTREAM_ERROR_RECOVERY,
+    );
+  }
+  const offsetMark = typeof rawMark === 'string' && rawMark.length > 0 ? rawMark : null;
+  return { count: parsed.count, offsetMark, results: parsed.results };
+}
+
+function toSearchHit(row: Record<string, unknown>): GovInfoSearchHit {
+  const collectionCode = typeof row.collectionCode === 'string' ? row.collectionCode.trim() : '';
+  const packageId = typeof row.packageId === 'string' ? row.packageId.trim() : '';
+  if (!collectionCode || !packageId) {
+    throw invalidGovInfoResponse(
+      'GovInfo returned a document search hit without collectionCode or packageId.',
+      SEARCH_UPSTREAM_ERROR_RECOVERY,
+    );
+  }
+  const granuleId =
+    typeof row.granuleId === 'string' && row.granuleId.trim().length > 0
+      ? row.granuleId.trim()
+      : undefined;
+  const title =
+    typeof row.title === 'string' && row.title.trim().length > 0 ? row.title : undefined;
+  const dateIssued =
+    typeof row.dateIssued === 'string' && row.dateIssued.trim().length > 0
+      ? row.dateIssued.trim()
+      : undefined;
+  const parsed = parseGovInfoHitIdentifiers(collectionCode, packageId, granuleId);
+  return {
+    collectionCode,
+    packageId,
+    ...(granuleId !== undefined ? { granuleId } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(dateIssued !== undefined ? { dateIssued } : {}),
+    ...parsed,
+  };
 }
 
 function readUpstreamBody(error: McpError): string | undefined {
@@ -495,9 +715,14 @@ function readGatewayKeyCode(body: string | undefined): string | undefined {
   }
 }
 
-function classifyGovInfoError(error: unknown): McpError {
+function classifyGovInfoError(
+  error: unknown,
+  recovery: RecoveryHint,
+  attemptTimeoutMs: number,
+): McpError {
   const mcp = error instanceof McpError ? error : undefined;
   const status = typeof mcp?.data?.status === 'number' ? mcp.data.status : undefined;
+  const retryAfter = readRetryAfter(mcp);
   const suffix = status !== undefined ? ` (HTTP ${status})` : '';
   const opts = { cause: error };
 
@@ -525,8 +750,7 @@ function classifyGovInfoError(error: unknown): McpError {
   }
 
   if (mcp?.code === JsonRpcErrorCode.RateLimited || status === 429) {
-    const retryAfter = typeof mcp?.data?.retryAfter === 'string' ? mcp.data.retryAfter : undefined;
-    const asked = retryAfter === undefined ? '' : `, Retry-After ${retryAfter}`;
+    const asked = retryAfter === undefined ? '' : `, Retry-After ${retryAfter} s`;
     return rateLimited(
       `GovInfo API quota reached (HTTP 429${asked}). GovInfo enforces a separate quota from Congress.gov, shared across clients using the same key or demo IP (DEMO_KEY is limited to 10 requests/hour).`,
       {
@@ -542,7 +766,7 @@ function classifyGovInfoError(error: unknown): McpError {
   if (status !== undefined && status >= 400 && status < 500) {
     return serviceUnavailable(
       `GovInfo returned an unexpected client error (HTTP ${status}).`,
-      { status, reason: 'upstream_error', retryable: false, recovery: UPSTREAM_ERROR_RECOVERY },
+      { status, reason: 'upstream_error', retryable: false, recovery },
       opts,
     );
   }
@@ -557,7 +781,7 @@ function classifyGovInfoError(error: unknown): McpError {
         ...(status !== undefined ? { status } : {}),
         reason: 'upstream_error',
         retryable: false,
-        recovery: UPSTREAM_ERROR_RECOVERY,
+        recovery,
       },
       opts,
     );
@@ -566,16 +790,17 @@ function classifyGovInfoError(error: unknown): McpError {
   if (mcp?.code === JsonRpcErrorCode.Timeout) {
     return timeout(
       status === undefined
-        ? `GovInfo did not complete the request within the ${ATTEMPT_TIMEOUT_MS}-millisecond deadline.`
+        ? `GovInfo did not complete the request within the ${attemptTimeoutMs}-millisecond deadline.`
         : `GovInfo returned a timeout response (HTTP ${status}).`,
       {
         ...(status !== undefined ? { status } : {}),
         reason: 'upstream_timeout',
         retryable: true,
+        ...(retryAfter === undefined ? {} : { retryAfter }),
         ...(mcp.data?.errorSource === 'FetchSignalTimeout'
           ? { errorSource: 'FetchSignalTimeout' }
           : {}),
-        recovery: UPSTREAM_ERROR_RECOVERY,
+        recovery,
       },
       opts,
     );
@@ -586,8 +811,9 @@ function classifyGovInfoError(error: unknown): McpError {
     {
       ...(status !== undefined ? { status } : {}),
       reason: 'upstream_error',
+      ...(retryAfter === undefined ? {} : { retryAfter }),
       ...(mcp?.data?.retryable === false ? { retryable: false } : {}),
-      recovery: UPSTREAM_ERROR_RECOVERY,
+      recovery,
     },
     opts,
   );
@@ -597,7 +823,7 @@ function enrichmentWaitExpired(congress: number, maxWaitMs: number): McpError {
   const seconds = Math.max(0, maxWaitMs) / 1000;
   return timeout(
     `GovInfo did not return hearing titles for the ${ordinal(congress)} Congress within the ${seconds}-second enrichment wait.`,
-    { reason: 'upstream_timeout', retryable: true, recovery: UPSTREAM_ERROR_RECOVERY },
+    { reason: 'upstream_timeout', retryable: true, recovery: HEARING_UPSTREAM_ERROR_RECOVERY },
   );
 }
 

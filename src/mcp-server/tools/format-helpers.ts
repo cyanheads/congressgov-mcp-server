@@ -27,6 +27,7 @@
  * @module mcp-server/tools/format-helpers
  */
 
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { decodeCharacterReferences } from '@/utils/character-references.js';
 import { ordinal } from '@/utils/congress-calendar.js';
 
@@ -822,6 +823,19 @@ const DAILY_RECORD_ROW_KEYS = new Set([
   'url',
 ]);
 
+/** Render optional per-member vote position and formal-party tally on `list` rows (#165). */
+function formatMemberVotePosition(item: Record<string, unknown>): string | undefined {
+  const voteCast = s(item, 'voteCast');
+  const partyYeas = s(item, 'partyYeas');
+  const partyNays = s(item, 'partyNays');
+  const tally = join(
+    [partyYeas ? `${partyYeas} Yea` : undefined, partyNays ? `${partyNays} Nay` : undefined],
+    ', ',
+  );
+  const line = join([f('Vote Cast', voteCast), f('Party Tally', tally)]);
+  return line || undefined;
+}
+
 /** House roll call votes. */
 function renderRollVoteItem(item: Record<string, unknown>, i: number): string {
   const roll = s(item, 'rollCallNumber');
@@ -837,12 +851,16 @@ function renderRollVoteItem(item: Record<string, unknown>, i: number): string {
   const updated = s(item, 'updateDate');
   const sourceUrl = s(item, 'sourceDataURL');
   const url = s(item, 'url');
+  const question = s(item, 'question');
+  const title = s(item, 'title');
 
   const legRef = legType && legNum ? `${legType} ${legNum}` : undefined;
   const rollLabel = roll ? `Roll ${roll}` : 'Roll call';
   const headingLeft = legRef ? `${rollLabel}: ${legRef}` : rollLabel;
   const heading = result ? `${headingLeft} — ${result}` : headingLeft;
   const lines = [`### ${i + 1}. ${heading}`];
+
+  if (question) lines.push(`**Question:** ${question}`);
 
   const meta = join([
     f('Congress', congress),
@@ -853,6 +871,9 @@ function renderRollVoteItem(item: Record<string, unknown>, i: number): string {
     f('Updated', updated),
   ]);
   if (meta) lines.push(meta);
+  const memberVote = formatMemberVotePosition(item);
+  if (memberVote) lines.push(memberVote);
+  if (title) lines.push(title);
   if (legislationUrl) lines.push(`**Legislation URL:** ${legislationUrl}`);
   if (url) lines.push(`**URL:** ${url}`);
   if (sourceUrl) lines.push(`**Source Data URL:** ${sourceUrl}`);
@@ -874,6 +895,11 @@ const ROLL_VOTE_ROW_KEYS = new Set([
   'updateDate',
   'sourceDataURL',
   'url',
+  'question',
+  'title',
+  'voteCast',
+  'partyYeas',
+  'partyNays',
 ]);
 
 /** Bill legislative actions. */
@@ -1472,6 +1498,9 @@ function renderSenateVoteItem(item: Record<string, unknown>, i: number): string 
   ]);
   if (meta) lines.push(meta);
 
+  const memberVote = formatMemberVotePosition(item);
+  if (memberVote) lines.push(memberVote);
+
   const title = s(item, 'title');
   if (title) lines.push(title);
   lines.push(...senateMattersBlock(item.matters, (matter) => senateMenuMatterLine(matter, item)));
@@ -1612,6 +1641,9 @@ const SENATE_VOTE_ROW_KEYS = new Set([
   'nays',
   'title',
   'matters',
+  'voteCast',
+  'partyYeas',
+  'partyNays',
 ]);
 
 /** One Senate member's position — uses the feed's pre-formatted "Baldwin (D-WI)" label. */
@@ -1940,6 +1972,37 @@ const HEADER_CRS_KEYS = new Set([
   'relatedMaterialsNextOffset',
 ]);
 
+/** Inline-escaped compact field lookup for roster and committee-assignment lines. */
+function esc(obj: unknown, ...path: string[]): string | undefined {
+  const val = s(obj, ...path);
+  return val ? escapeMarkdownInline(val) : undefined;
+}
+
+/** Format one member committee assignment line with escaping and unnamed-field preservation. */
+function renderMemberCommitteeItem(row: Record<string, unknown>): string {
+  const name = esc(row, 'name');
+  const code = esc(row, 'systemCode');
+  const parent = esc(row, 'parentSystemCode');
+  const role = esc(row, 'role');
+  const details = [
+    name && code ? code : undefined,
+    parent ? `parent: ${parent}` : undefined,
+    typeof row.rank === 'number' ? `rank ${row.rank}` : undefined,
+    role,
+  ].filter(Boolean);
+  const head = name ?? code ?? 'Unknown';
+  const curated = details.length > 0 ? `${head} (${details.join(', ')})` : head;
+  return `- ${withUnnamedFields(row, curated, MEMBER_COMMITTEE_ROW_KEYS)}`;
+}
+
+const MEMBER_COMMITTEE_ROW_KEYS = new Set([
+  'systemCode',
+  'name',
+  'parentSystemCode',
+  'rank',
+  'role',
+]);
+
 /** Member detail. */
 function renderMemberDetail(item: Record<string, unknown>): string {
   const name =
@@ -2004,6 +2067,22 @@ function renderMemberDetail(item: Record<string, unknown>): string {
     }
   }
 
+  if (Array.isArray(item.committees)) {
+    const committees = item.committees;
+    if (committees.length === 0) {
+      lines.push('\n**Committees (0):** None');
+    } else {
+      lines.push(`\n**Committees (${committees.length}):**`);
+      for (const entry of committees) {
+        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+          lines.push(renderMemberCommitteeItem(entry as Record<string, unknown>));
+        } else {
+          lines.push(`- ${escapeMarkdownInline(String(entry))}`);
+        }
+      }
+    }
+  }
+
   const subResources: string[] = [];
   for (const key of ['sponsoredLegislation', 'cosponsoredLegislation']) {
     const sub = item[key] as Record<string, unknown> | undefined;
@@ -2041,6 +2120,7 @@ const HEADER_MEMBER_KEYS = new Set([
   'terms',
   'partyHistory',
   'leadership',
+  'committees',
   'sponsoredLegislation',
   'cosponsoredLegislation',
   'url',
@@ -2475,6 +2555,50 @@ function extractCommitteeName(committee: Record<string, unknown>): string | unde
   return s(history[0], 'officialName') ?? s(history[0], 'libraryOfCongressName');
 }
 
+const COMMITTEE_MEMBER_ROW_KEYS = new Set([
+  'bioguideId',
+  'name',
+  'party',
+  'state',
+  'chamber',
+  'rank',
+  'role',
+]);
+const COMMITTEE_MEMBERS_SKIP = new Set(['members']);
+
+/** Format one committee roster member line with escaping and unnamed-field preservation. */
+function renderCommitteeMemberItem(row: Record<string, unknown>): string {
+  const name = esc(row, 'name');
+  const bioguideId = esc(row, 'bioguideId');
+  const partyState = join([esc(row, 'party'), esc(row, 'state')], '-');
+  const chamber = esc(row, 'chamber');
+  const role = esc(row, 'role');
+  const details = [
+    partyState || undefined,
+    chamber,
+    name && bioguideId ? `ID: ${bioguideId}` : undefined,
+    typeof row.rank === 'number' ? `rank ${row.rank}` : undefined,
+    role,
+  ].filter(Boolean);
+  const head = name ?? bioguideId ?? 'Unknown';
+  const curated = details.length > 0 ? `${head} (${details.join(', ')})` : head;
+  return `- ${withUnnamedFields(row, curated, COMMITTEE_MEMBER_ROW_KEYS)}`;
+}
+
+/** Format `committee.members` as a dedicated section on committee detail responses. */
+function renderCommitteeMembersSection(members: readonly unknown[]): string {
+  if (members.length === 0) return '**Members (0):** None';
+  const lines = [`**Members (${members.length}):**`];
+  for (const entry of members) {
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      lines.push(renderCommitteeMemberItem(entry as Record<string, unknown>));
+    } else {
+      lines.push(`- ${escapeMarkdownInline(String(entry))}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 /** Committee browse, detail, and sub-resources (bills, reports, nominations). */
 export function formatCommittees(result: Record<string, unknown>): TextBlock[] {
   if (Array.isArray(result.data)) {
@@ -2490,7 +2614,14 @@ export function formatCommittees(result: Record<string, unknown>): TextBlock[] {
   if (result.committee != null) {
     const committee = result.committee as Record<string, unknown>;
     const name = extractCommitteeName(committee);
-    const body = renderDetail(committee);
+    const hasMembers = Array.isArray(committee.members);
+    const detail = hasMembers
+      ? renderDetailRest(committee, COMMITTEE_MEMBERS_SKIP)
+      : renderDetail(committee);
+    const membersBlock = hasMembers
+      ? renderCommitteeMembersSection(committee.members as unknown[])
+      : '';
+    const body = [detail, membersBlock].filter(Boolean).join('\n\n');
     return tb(name ? `# ${name}\n\n${body}` : body);
   }
   return tb(renderDetail(result));

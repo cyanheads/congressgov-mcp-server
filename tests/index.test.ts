@@ -20,6 +20,9 @@ const state = vi.hoisted(() => ({
   close: vi.fn().mockResolvedValue(undefined),
   runSync: vi.fn(),
   init: vi.fn(),
+  initVoteviewSource: vi.fn(),
+  initSenateVoteService: vi.fn(),
+  initCommitteeMembership: vi.fn(),
   initGovInfo: vi.fn(),
   schedule: vi.fn().mockResolvedValue(undefined),
   start: vi.fn(),
@@ -40,9 +43,22 @@ vi.mock('@/services/congress-api/congress-api-service.js', () => ({
   initCongressApi: vi.fn(),
   getCongressApi: vi.fn(),
 }));
+vi.mock('@/services/senate-lis/voteview-source.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/services/senate-lis/voteview-source.js')>();
+  return {
+    ...actual,
+    initVoteviewSource: state.initVoteviewSource,
+    getVoteviewSource: vi.fn(),
+    peekVoteviewSource: vi.fn(),
+  };
+});
 vi.mock('@/services/senate-lis/senate-vote-service.js', () => ({
-  initSenateVoteService: vi.fn(),
+  initSenateVoteService: state.initSenateVoteService,
   getSenateVoteService: vi.fn(),
+}));
+vi.mock('@/services/committee-membership/committee-membership-service.js', () => ({
+  initCommitteeMembership: state.initCommitteeMembership,
+  getCommitteeMembership: vi.fn(),
 }));
 vi.mock('@/services/congress-documents/congress-documents-service.js', () => ({
   initCongressDocuments: vi.fn(),
@@ -66,10 +82,22 @@ describe('application lifecycle', () => {
     await import('@/index.js');
   });
   const core = { config: { mcpTransportType: 'http' } } as CoreServices;
-  it('leaves the mirror uninitialized when disabled and initializes GovInfo', async () => {
+  it('leaves the mirror uninitialized when disabled and initializes shared services in order', async () => {
     await state.app?.setup?.(core);
     expect(state.init).not.toHaveBeenCalled();
+    expect(state.initVoteviewSource).toHaveBeenCalledOnce();
+    expect(state.initSenateVoteService).toHaveBeenCalledOnce();
+    expect(state.initVoteviewSource.mock.invocationCallOrder[0]).toBeLessThan(
+      state.initSenateVoteService.mock.invocationCallOrder[0]!,
+    );
+    expect(state.initCommitteeMembership).toHaveBeenCalledOnce();
     expect(state.initGovInfo).toHaveBeenCalledOnce();
+  });
+  it('registers all 14 tools including always-on congressgov_search_documents', () => {
+    const names = state.app?.tools?.map((t) => t.name) ?? [];
+    expect(names).toHaveLength(14);
+    expect(names).toContain('congressgov_search_documents');
+    expect(names).toContain('congressgov_search_bills');
   });
   it('initializes an enabled mirror and its configured refresh schedule', async () => {
     state.config.mirrorEnabled = true;
